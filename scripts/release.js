@@ -132,7 +132,7 @@ function resolveFmAccessPccPath() {
   if (!existsSync(join(FM_ACCESS_PCC_PATH, "package.json"))) {
     throw new Error(
       `fm-access-pcc not found at ${FM_ACCESS_PCC_PATH}. ` +
-        "Run pnpm install (https://github.com/tariqwest/fm-access-PCC/releases/download/v0.2.0/fm-access-pcc-0.2.0.tgz) " +
+        "Run pnpm install (https://github.com/tariqwest/fm-access-pcc/releases/download/v2.0.0/fm-access-pcc-2.0.0.tgz) " +
         "or set FM_ACCESS_PCC_PATH.",
     );
   }
@@ -159,7 +159,7 @@ function ensureAppleFmSdkBuilt(sdkPath) {
 }
 
 function ensureFmAccessPccBuilt(pccPath) {
-  const entry = join(pccPath, "dist", "core", "index.js");
+  const entry = join(pccPath, "dist", "index.js");
   if (existsSync(entry)) return;
   logStep("Building fm-access-pcc artifacts...");
   runPkgScript(pccPath, "build");
