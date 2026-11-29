@@ -15,8 +15,8 @@ importers:
         specifier: ^0.1.6
         version: 0.1.6
       fm-access-pcc:
-        specifier: https://github.com/tariqwest/fm-access-PCC/releases/download/v0.2.1/fm-access-pcc-0.2.1.tgz
-        version: https://github.com/tariqwest/fm-access-PCC/releases/download/v0.2.1/fm-access-pcc-0.2.1.tgz
+        specifier: https://github.com/tariqwest/fm-access-pcc/releases/download/v2.0.0/fm-access-pcc-2.0.0.tgz
+        version: https://github.com/tariqwest/fm-access-pcc/releases/download/v2.0.0/fm-access-pcc-2.0.0.tgz
       hono:
         specifier: ^4.6.14
         version: 4.12.25
@@ -340,9 +340,9 @@ packages:
     engines: {node: '>=18'}
     hasBin: true
 
-  fm-access-pcc@https://github.com/tariqwest/fm-access-PCC/releases/download/v0.2.1/fm-access-pcc-0.2.1.tgz:
-    resolution: {tarball: https://github.com/tariqwest/fm-access-PCC/releases/download/v0.2.1/fm-access-pcc-0.2.1.tgz}
-    version: 0.2.1
+  fm-access-pcc@https://github.com/tariqwest/fm-access-pcc/releases/download/v2.0.0/fm-access-pcc-2.0.0.tgz:
+    resolution: {tarball: https://github.com/tariqwest/fm-access-pcc/releases/download/v2.0.0/fm-access-pcc-2.0.0.tgz}
+    version: 2.0.0
     engines: {bun: '>=1.0.0'}
     os: [darwin]
 
@@ -353,10 +353,6 @@ packages:
 
   hono@4.12.25:
     resolution: {integrity: sha512-2NFaIyNVgJmBs/ecmtGzlmluTFs5cHEWGTdu0t1HBwYzoGXOL5nUQBRMXsXWla5i4KkG//QMzVP88m1+I3fdAQ==}
-    engines: {node: '>=16.9.0'}
-
-  hono@4.13.1:
-    resolution: {integrity: sha512-kdJoFVv2xmayw6cY09H7AbMJMt8Jn5jdlEdXsP7AGBdF2DIptVlKlOLKXP41yPip4/a3yQPv9gVcJYI8YY04dw==}
     engines: {node: '>=16.9.0'}
 
   javascript-apple-fm-sdk@https://github.com/tariqwest/javascript-apple-fm-sdk/releases/download/v0.1.0/javascript-apple-fm-sdk-0.1.0.tgz:
@@ -609,20 +605,15 @@ snapshots:
       '@esbuild/win32-ia32': 0.28.1
       '@esbuild/win32-x64': 0.28.1
 
-  fm-access-pcc@https://github.com/tariqwest/fm-access-PCC/releases/download/v0.2.1/fm-access-pcc-0.2.1.tgz:
+  fm-access-pcc@https://github.com/tariqwest/fm-access-pcc/releases/download/v2.0.0/fm-access-pcc-2.0.0.tgz:
     dependencies:
-      hono: 4.13.1
       uuid: 14.0.1
       zod: 4.4.3
-    optionalDependencies:
-      node-pty: 1.1.0
 
   fsevents@2.3.3:
     optional: true
 
   hono@4.12.25: {}
-
-  hono@4.13.1: {}
 
   javascript-apple-fm-sdk@https://github.com/tariqwest/javascript-apple-fm-sdk/releases/download/v0.1.0/javascript-apple-fm-sdk-0.1.0.tgz:
     dependencies:

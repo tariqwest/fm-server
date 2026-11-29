@@ -115,7 +115,7 @@ There is no separate “child library” extracted from this repo; the public np
 - Apple Silicon (M1+)
 - Apple Intelligence enabled in System Settings
 - Node.js 20+
-- Dependencies are pinned to GitHub **release tarballs** (`javascript-apple-fm-sdk@v0.1.0`, `fm-access-pcc@v0.2.0`)
+- Dependencies are pinned to GitHub **release tarballs** (`javascript-apple-fm-sdk@v0.1.0`, `fm-access-pcc@v2.0.0`)
 
 ## Install
 
@@ -131,7 +131,7 @@ From source:
 git clone https://github.com/tariqwest/fm-server.git
 cd fm-server
 pnpm install   # pulls https://github.com/tariqwest/javascript-apple-fm-sdk/releases/download/v0.1.0/javascript-apple-fm-sdk-0.1.0.tgz
-               # and https://github.com/tariqwest/fm-access-pcc/releases/download/v0.2.0/fm-access-pcc-0.2.0.tgz
+               # and https://github.com/tariqwest/fm-access-pcc/releases/download/v2.0.0/fm-access-pcc-2.0.0.tgz
 pnpm run build
 ```
 
@@ -293,7 +293,7 @@ HTTP client
 
 The adapter layer in `src/server/sdk/` maps OpenAI parameters to `GenerationOptions`, SDK errors to `AfmError`, and streaming snapshots to SSE deltas (on-device path).
 
-The PCC adapter in `src/server/pcc/` wraps `fm-access-pcc`'s `respond()` function, converting its output to the same `InferenceRespondResult`/`InferenceStreamEvent` shapes.
+The PCC adapter in `src/server/pcc/` wraps `fm-access-pcc`'s `respond()` function, converting its output to the same `InferenceRespondResult`/`InferenceStreamEvent` shapes. Generation uses Terminal-hosted `fm serve` exclusively; the v2 library does not fall back to legacy CLI transports. PCC accepts `temperature`, `max_tokens`, and `seed` for compatibility, but does not apply them to generation.
 
 | Module | Role |
 |--------|------|
