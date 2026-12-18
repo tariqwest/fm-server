@@ -26,7 +26,7 @@ export interface AppConfig {
   inference: InferenceService;
   /** Opt in to the SDK backend for requests using model `system`. */
   useSdkForSystem?: boolean;
-  /** Backend context-window override. Defaults to SDK-reported size for SDK, 32000 for PCC. */
+  /** Context-window override. Defaults to SDK-reported size for SDK, 4096 for PCC. */
   contextWindow?: number;
   /** Maximum number of recent user/assistant turns to retain during compaction (default 4). */
   contextMaxRecentTurns?: number;
@@ -110,7 +110,7 @@ export function createApp(config: AppConfig): Hono {
           object: "model",
           created: 1719792000,
           owned_by: "apple",
-          context_window: 4096,
+          context_window: config.contextWindow ?? 4096,
           supported_parameters: sharedParams,
           unsupported_parameters: unsupported,
           notes:
@@ -165,8 +165,10 @@ export function createApp(config: AppConfig): Hono {
     for (const [name, value] of [
       ["x_context_output_reserve", request.x_context_output_reserve],
       ["x_context_max_turns", request.x_context_max_turns],
+      ["contextOutputReserve", config.contextOutputReserve],
+      ["contextMaxRecentTurns", config.contextMaxRecentTurns],
     ] as const) {
-      if (value != null && value <= 0) {
+      if (value != null && (!Number.isInteger(value) || value <= 0)) {
         return c.json(
           {
             error: {
@@ -199,7 +201,7 @@ export function createApp(config: AppConfig): Hono {
     let prepared: Awaited<ReturnType<typeof prepareBudgetedContext>>;
     try {
       const contextWindow =
-        config.contextWindow ?? (backend === "onDevice" ? config.inference.contextSize : 32000);
+        config.contextWindow ?? (backend === "onDevice" ? config.inference.contextSize : 4096);
       const outputReserve =
         request.x_context_output_reserve ??
         request.max_tokens ??

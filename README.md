@@ -70,7 +70,7 @@ const app = createApp({ inference, token: process.env.FM_SERVER_TOKEN });
 | `port` | `11434` | Listen port. |
 | `token` | `null` | Bearer token requirement; `null` or omitted disables authentication. |
 | `useSdkForSystem` | `false` | Opt into the on-device SDK for requests whose model ID is `system`. |
-| `contextWindow` | SDK-reported / `32000` for PCC | Override the selected backend's context window. |
+| `contextWindow` | SDK-reported / `4096` for PCC | Override the selected backend's context window. |
 | `contextMaxRecentTurns` | `4` | Recent user/assistant turns retained when compaction is needed. |
 | `contextOutputReserve` | `512` | Output tokens reserved when `max_tokens` is not provided. |
 | `mcpServers` | `[]` | Local stdio MCP servers whose tools are made available to requests. |

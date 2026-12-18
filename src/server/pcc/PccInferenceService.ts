@@ -5,7 +5,7 @@
 // InferenceService so that Session and app.ts can treat both backends uniformly.
 // ============================================================================
 
-import { respond as fmRespond } from "fm-access-pcc";
+import { countTokens as fmCountTokens, respond as fmRespond } from "fm-access-pcc";
 import { FinishReason, FinishReasonResolver } from "../chat/FinishReasonResolver.js";
 import type { InferenceRespondResult, InferenceStreamEvent } from "../sdk/InferenceService.js";
 
@@ -15,12 +15,9 @@ export interface PccRespondOptions {
   seed?: number;
 }
 
-/**
- * Rough token estimate for PCC responses. The fm CLI doesn't expose token
- * counts for PCC, so we use a ~4 chars/token heuristic (GPT-family average).
- */
-function estimateTokens(text: string): number {
-  return Math.max(1, Math.ceil(text.length / 4));
+async function countTokens(text: string, instructions?: string): Promise<number> {
+  const result = await fmCountTokens(text, instructions ? { instructions } : undefined);
+  return result.count;
 }
 
 export const PccInferenceService = {
@@ -35,8 +32,10 @@ export const PccInferenceService = {
       stream: false,
     });
 
-    const promptTokens = estimateTokens(prompt + (instructions ?? ""));
-    const completionTokens = estimateTokens(result.text);
+    const [promptTokens, completionTokens] = await Promise.all([
+      countTokens(prompt, instructions),
+      countTokens(result.text),
+    ]);
     const finishReason = FinishReason.openAIValue(
       FinishReasonResolver.resolve({
         hasToolCalls: false,
@@ -78,8 +77,10 @@ export const PccInferenceService = {
       yield { kind: "delta", text: chunk.text };
     }
 
-    const promptTokens = estimateTokens(prompt + (instructions ?? ""));
-    const completionTokens = estimateTokens(fullContent);
+    const [promptTokens, completionTokens] = await Promise.all([
+      countTokens(prompt, instructions),
+      countTokens(fullContent),
+    ]);
     const finishReason = FinishReason.openAIValue(
       FinishReasonResolver.resolve({
         hasToolCalls: false,
