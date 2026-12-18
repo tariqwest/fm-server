@@ -24,6 +24,8 @@ export interface AppConfig {
   token?: string | null;
   /** In-process javascript-apple-fm-sdk inference service. */
   inference: InferenceService;
+  /** Opt in to the SDK backend for requests using model `system`. */
+  useSdkForSystem?: boolean;
   /** Optional set of MCP servers whose tools are injected when the client sent none. */
   mcpClients?: McpStdioClient[];
   /** Debug log function. */
@@ -153,7 +155,7 @@ export function createApp(config: AppConfig): Hono {
       );
     }
 
-    const backend = ModelBackend.fromModelName(request.model);
+    const backend = ModelBackend.resolve(request.model, config.useSdkForSystem);
 
     // Inject MCP-discovered tools when the client sent none. The flag tells us
     // whether to auto-execute resulting tool calls (true only when MCP injected
@@ -215,7 +217,7 @@ export function createApp(config: AppConfig): Hono {
 
     const requestId = `chatcmpl-${cryptoRandomId()}`;
     const created = Math.floor(Date.now() / 1000);
-    const modelName = ModelBackend.canonicalModelID(backend);
+    const modelName = request.model.trim().toLowerCase();
     // When the client asked for JSON output, strip any markdown fences off
     // the model's response. Apple's on-device model sometimes wraps JSON in
     // ```json ... ``` despite our explicit instructions otherwise.

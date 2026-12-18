@@ -11,9 +11,6 @@ importers:
       '@hono/node-server':
         specifier: ^1.13.7
         version: 1.19.14(hono@4.12.25)
-      citty:
-        specifier: ^0.1.6
-        version: 0.1.6
       fm-access-pcc:
         specifier: https://github.com/tariqwest/fm-access-pcc/releases/download/v2.0.0/fm-access-pcc-2.0.0.tgz
         version: https://github.com/tariqwest/fm-access-pcc/releases/download/v2.0.0/fm-access-pcc-2.0.0.tgz
@@ -45,9 +42,6 @@ importers:
       esbuild:
         specifier: 0.28.1
         version: 0.28.1
-      tsx:
-        specifier: ^4.23.11
-        version: 4.23.11
       typescript:
         specifier: ^5.7.2
         version: 5.9.3
@@ -346,11 +340,6 @@ packages:
     engines: {bun: '>=1.0.0'}
     os: [darwin]
 
-  fsevents@2.3.3:
-    resolution: {integrity: sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw==}
-    engines: {node: ^8.16.0 || ^10.6.0 || >=11.0.0}
-    os: [darwin]
-
   hono@4.12.25:
     resolution: {integrity: sha512-2NFaIyNVgJmBs/ecmtGzlmluTFs5cHEWGTdu0t1HBwYzoGXOL5nUQBRMXsXWla5i4KkG//QMzVP88m1+I3fdAQ==}
     engines: {node: '>=16.9.0'}
@@ -404,11 +393,6 @@ packages:
 
   thread-stream@3.2.0:
     resolution: {integrity: sha512-zLBvqpwr4Esa0kRjcrzGU6zL25lePWaCLMx0RQFrmteozIfeNdaMLpG5U7PeHzvlFkAWaRKA9/KVW4F60iB+qw==}
-
-  tsx@4.23.11:
-    resolution: {integrity: sha512-Ry2oTEUnhBdeEdWIztY8kf3/nBGnPnjMLVGL0YfdRXMORuPER5NlKmayqxtxRxwB1xBN+RivRaJfe7PM1rtiyw==}
-    engines: {node: '>=18.0.0'}
-    hasBin: true
 
   typescript@5.9.3:
     resolution: {integrity: sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==}
@@ -610,9 +594,6 @@ snapshots:
       uuid: 14.0.1
       zod: 4.4.3
 
-  fsevents@2.3.3:
-    optional: true
-
   hono@4.12.25: {}
 
   javascript-apple-fm-sdk@https://github.com/tariqwest/javascript-apple-fm-sdk/releases/download/v0.1.0/javascript-apple-fm-sdk-0.1.0.tgz:
@@ -664,12 +645,6 @@ snapshots:
   thread-stream@3.2.0:
     dependencies:
       real-require: 0.2.0
-
-  tsx@4.23.11:
-    dependencies:
-      esbuild: 0.28.1
-    optionalDependencies:
-      fsevents: 2.3.3
 
   typescript@5.9.3: {}
 

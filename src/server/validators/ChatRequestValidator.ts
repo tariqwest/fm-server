@@ -83,13 +83,13 @@ export const ChatRequestValidator = {
       case "invalidLastRole":
         return "Last message must have role 'user' or 'tool'";
       case "imageContent":
-        return "Image content is not supported by the Apple on-device model";
+        return "Image content is not supported by the configured inference backend";
       case "invalidParameterValue":
         return f.detail;
       case "invalidModel":
         return (
           `The model '${f.model}' does not exist. Available models: ` +
-          "'system' (on-device), 'pcc' (Private Cloud Compute)."
+          "'system' (PCC by default), 'pcc' (Private Cloud Compute)."
         );
     }
   },

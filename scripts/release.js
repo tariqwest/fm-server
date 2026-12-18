@@ -184,7 +184,11 @@ function bundlePrebuiltPackage(deployDir, version) {
   mkdirSync(deployDir, { recursive: true });
 
   cpSync(join(ROOT_DIR, "dist"), join(deployDir, "dist"), { recursive: true });
-  cpSync(join(ROOT_DIR, "bin"), join(deployDir, "bin"), { recursive: true });
+  mkdirSync(join(deployDir, "bin"), { recursive: true });
+  cpSync(
+    join(ROOT_DIR, "bin", "fm-server-server.js"),
+    join(deployDir, "bin", "fm-server-server.js"),
+  );
 
   // Vendor javascript-apple-fm-sdk (includes native .node binary)
   const vendorSdkDir = join(deployDir, "vendor", "javascript-apple-fm-sdk");
@@ -206,7 +210,6 @@ function bundlePrebuiltPackage(deployDir, version) {
     name: rootPkg.name,
     version,
     type: "module",
-    bin: rootPkg.bin,
     engines: rootPkg.engines,
     os: rootPkg.os,
     cpu: rootPkg.cpu,
@@ -233,7 +236,7 @@ function generateFormula(version, sha256) {
   const url = `https://github.com/${REPO}/releases/download/v${version}/fm-server-prebuilt-arm64-apple-darwin-${version}.tar.gz`;
 
   return `class FmServer < Formula
-  desc "Apple Foundation Models for Node.js — OpenAI-compatible HTTP server + CLI"
+  desc "Apple Foundation Models for Node.js — OpenAI-compatible HTTP API server"
   homepage "https://github.com/${REPO}"
   url "${url}"
   sha256 "${sha256}"
@@ -271,15 +274,15 @@ function generateFormula(version, sha256) {
       chmod 0755, helper
     end
 
-    (bin/"fm-server").write <<~EOS
+    (bin/"fm-server-server").write <<~EOS
       #!/bin/bash
-      exec "\#{Formula["node"].opt_bin}/node" "\#{libexec}/bin/fm-server.js" "$@"
+      exec "#{Formula["node"].opt_bin}/node" "#{libexec}/bin/fm-server-server.js"
     EOS
-    chmod 0755, bin/"fm-server"
+    chmod 0755, bin/"fm-server-server"
   end
 
   service do
-    run [opt_bin/"fm-server", "serve"]
+    run [opt_bin/"fm-server-server"]
     keep_alive true
     log_path var/"log/fm-server.log"
     error_log_path var/"log/fm-server-error.log"
@@ -295,10 +298,8 @@ function generateFormula(version, sha256) {
         - Apple Silicon (M1+)
         - Apple Intelligence enabled in System Settings
 
-      To start the server manually:
-        fm-server serve
-
-      Default port: 11434 (override with --port or FM_SERVER_PORT)
+      The service launcher reads FM_SERVER_HOST (default 127.0.0.1),
+      FM_SERVER_PORT (default 11434), and FM_SERVER_TOKEN (optional).
 
       To run as a background service (auto-starts at login):
         brew services start fm-server
@@ -311,7 +312,7 @@ function generateFormula(version, sha256) {
   end
 
   test do
-    assert_match "fm-server", shell_output("\#{bin}/fm-server --help")
+    assert_predicate bin/"fm-server-server", :exist?
   end
 end
 `;
@@ -510,7 +511,6 @@ async function main() {
         "## Highlights",
         "- On-device backend via `javascript-apple-fm-sdk`",
         "- PCC backend via `fm-access-pcc`",
-        "- Bun-first tooling with Node/tsx entry (`src/entry.ts`)",
         "",
         "## Requirements",
         "- macOS 26+ (macOS 27+ for PCC)",

@@ -6,7 +6,7 @@ Release process for fm-server, including Homebrew tap publication.
 
 Semantic versioning: `MAJOR.MINOR.PATCH`
 
-- **MAJOR**: Breaking changes to the API or CLI interface
+- **MAJOR**: Breaking changes to the API interface
 - **MINOR**: New features
 - **PATCH**: Bug fixes and minor improvements
 
@@ -25,9 +25,9 @@ A single script (`scripts/release.js`) handles the entire release:
 
 1. Bumps the version in `package.json` (skipped during `--dry-run`)
 2. Builds the project (`pnpm run build`)
-3. Bundles prebuilt tarball with vendored javascript-apple-fm-sdk + fm-access-pcc
-4. Creates GitHub release + uploads artifact (via `gh` CLI)
-5. Generates and publishes Homebrew formula to tap
+3. Bundles the compiled API, Homebrew-only server launcher, and vendored runtime dependencies
+4. Creates the GitHub release and uploads the artifact using `gh`
+5. Generates and publishes the Homebrew formula to the tap
 
 ### Version Bump
 
@@ -74,9 +74,12 @@ Skips bumping, building, uploading, and tap publishing. Uses the current version
 
 ## Homebrew Tap
 
-Users install via:
+Users install and start the Homebrew service via:
 
 ```bash
 brew tap tariqwest/tap
 brew install fm-server
+brew services start fm-server
 ```
+
+The service launcher reads `FM_SERVER_HOST` (default `127.0.0.1`), `FM_SERVER_PORT` (default `11434`), and optional `FM_SERVER_TOKEN`. To embed the server in an application, use the package API (`startServer()` or `createApp()`). The package does not provide a general-purpose CLI.

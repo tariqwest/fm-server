@@ -1,6 +1,6 @@
 // ============================================================================
-// server.ts — @hono/node-server bootstrap. Exposes startServer() so the
-// umbrella CLI can spin up the API on a chosen port/host.
+// server.ts — @hono/node-server bootstrap. Exposes startServer() for
+// embedding the API in an application with a chosen port and host.
 // ============================================================================
 
 import { type ServerType, serve } from "@hono/node-server";
@@ -24,6 +24,8 @@ export interface StartOptions {
   token?: string | null;
   /** Local stdio-MCP servers whose tools are injected when the client sent none. */
   mcpServers?: McpServerSpec[];
+  /** Opt in to the on-device SDK backend for requests using model `system`. */
+  useSdkForSystem?: boolean;
   /** Debug log callback. */
   debug?: (msg: string) => void;
 }
@@ -41,14 +43,20 @@ export async function startServer(opts: StartOptions): Promise<RunningServer> {
     (s) => new McpStdioClient({ command: s.command, args: s.args, debug }),
   );
 
-  const app = createApp({ inference, token: opts.token, debug, mcpClients });
+  const app = createApp({
+    inference,
+    token: opts.token,
+    debug,
+    mcpClients,
+    useSdkForSystem: opts.useSdkForSystem,
+  });
 
   const port = opts.port ?? 11434;
   const hostname = opts.host ?? "127.0.0.1";
 
   return new Promise<RunningServer>((resolve) => {
     const server: ServerType = serve({ fetch: app.fetch, port, hostname }, () => {
-      debug(`fm-server listening on http://${hostname}:${port} (backend: javascript-apple-fm-sdk)`);
+      debug(`fm-server listening on http://${hostname}:${port} (backend: ${opts.useSdkForSystem ? "javascript-apple-fm-sdk for system, PCC otherwise" : "Private Cloud Compute"})`);
       resolve({
         stop: () =>
           new Promise<void>((res) => {

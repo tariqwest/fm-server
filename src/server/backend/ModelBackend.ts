@@ -8,7 +8,13 @@
 export type ModelBackend = "onDevice" | "privateCloudCompute";
 
 export const ModelBackend = {
-  default: "onDevice" as ModelBackend,
+  default: "privateCloudCompute" as ModelBackend,
+
+  /** Select the implementation backend independently from the requested model ID. */
+  resolve(model: string | null | undefined, useSdkForSystem = false): ModelBackend {
+    const raw = model?.trim().toLowerCase() ?? "";
+    return raw === "system" && useSdkForSystem ? "onDevice" : "privateCloudCompute";
+  },
 
   canonicalModelID(b: ModelBackend): string {
     return b === "onDevice" ? "system" : "pcc";
@@ -18,22 +24,8 @@ export const ModelBackend = {
     return b === "onDevice" ? "on-device" : "Private Cloud Compute";
   },
 
-  /**
-   * Parse a request's `model` field into a backend choice.
-   *
-   * Unknown values fall back to `onDevice`: OpenAI clients routinely hard-code
-   * model ids like `gpt-4`, and fm-server has always served them locally rather
-   * than rejecting the request. PCC is strictly opt-in via the documented
-   * aliases.
-   */
+  /** Compatibility helper: model IDs are not backend selections. */
   fromModelName(name: string | null | undefined): ModelBackend {
-    const raw = name?.trim().toLowerCase() ?? "";
-    if (raw === "") return "onDevice";
-    switch (raw) {
-      case "pcc":
-        return "privateCloudCompute";
-      default:
-        return "onDevice";
-    }
+    return ModelBackend.resolve(name);
   },
 } as const;

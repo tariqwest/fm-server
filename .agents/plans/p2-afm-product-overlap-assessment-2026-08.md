@@ -1,4 +1,6 @@
-# P2 product overlap with afm — assessment in fm-server
+# Historical assessment: P2 product overlap with afm
+
+> Historical planning note from 2026-08-08. CLI references describe a former product surface and are not current fm-server functionality. The current product is an API-only server with a minimal Homebrew service launcher.
 
 **Date:** 2026-08-08  
 **Source:** P2 from `javascript-apple-fm-sdk/.agents/plans/upstream-integration-analysis-2026-08.md`, evaluated in **fm-server**.
@@ -7,25 +9,26 @@
 
 P2 in the upstream SDK plan is product overlap with `afm` without forking Swift (interop docs, optional OpenAI serve, schema/tool dry-run, point UI at afm, monitor adapters/PCC). Assess what that means for fm-server and what remains to do here vs in the SDK.
 
-## Current state
+## State at time of assessment
 
-fm-server already is the JS-native OpenAI-compatible surface over Apple Foundation Models:
+At the time of this assessment, fm-server was the JS-native OpenAI-compatible surface over Apple Foundation Models:
 
 - `system` via javascript-apple-fm-sdk (in-process)
 - `pcc` via fm-access-pcc (`fm` CLI / `fm serve`)
-- Hono `/v1/*`, streaming, auth, MCP tool injection, Homebrew, CLI (`serve`, `respond`, `chat`, `schema` generate, etc.)
+- Hono `/v1/*`, streaming, auth, MCP tool injection, and Homebrew service packaging
+- Former CLI commands (`serve`, `respond`, `chat`, and schema generation) have since been removed.
 
 ## P2 checklist vs fm-server
 
 ### 8 — Interop doc: in-process SDK vs afm serve
 
-**Status:** Addressed in README (2026-08-08)
+**Historical status:** Addressed in README (2026-08-08)
 
 Added **When to use what** covering SDK, fm-server, fm-access-pcc, and afm (`afm serve` / `afm serve --ui`).
 
 ### 9 — Optional OpenAI-compatible mini-server / thin package
 
-**Status:** Done (exceeded)
+**Historical status:** Done (exceeded)
 
 This package *is* that product (`startServer` / `createApp`, Homebrew). Not a future SDK example.
 
@@ -33,27 +36,27 @@ This package *is* that product (`startServer` / `createApp`, Homebrew). Not a fu
 
 ### 10 — Schema/tool dry-run validate (afm tool validate / schema run)
 
-**Status:** Partial / deferred
+**Historical status:** Partial / deferred
 
-- Runtime: tools + `response_format` (`json_object` / `json_schema`); request validation on chat completions
-- CLI: `fm-server schema` generates schemas; **no** dry-run `tool validate` / `schema validate` without inference
-- Explicitly deferred for now (CLI piece not pursued in the follow-up that shipped the README section)
+- Runtime support at the time included tools + `response_format` (`json_object` / `json_schema`) and chat request validation.
+- The former CLI schema-generation and validation commands are not part of the current API-only product.
+- CLI work was deferred at the time; the former CLI surface has since been removed.
 
 ### 11 — Point UI users at afm serve --ui; do not rebuild workbench
 
-**Status:** Addressed in README
+**Historical status:** Addressed in README
 
 No workbench in-tree (correct). README points advanced UI users at afm.
 
 ### 12 — Monitor adapters/PCC; only via C FFI when available
 
-**Status:** Partially superseded / correct split
+**Historical status:** Partially superseded / correct split
 
 - On-device adapters: still wait on `foundation-models-c` (SDK concern)
 - **PCC already productized** in fm-server via fm-access-pcc — not N-API, intentional package split
 - Do not block fm-server PCC on C FFI; do not reimplement afm bridge / Foundation Lab signing in Node
 
-## Recommended positioning (stack)
+## Historical recommended positioning (stack)
 
 | Need | Use |
 |------|-----|
@@ -68,7 +71,7 @@ No workbench in-tree (correct). README points advanced UI users at afm.
 - Dep path still `../javascript-apple-fm-sdk` vs analysis under `javascript-apple-fm-sdk` — naming/path hygiene
 - Zod remains v3 here; Zod 4 is P3 on the SDK plan
 
-## Explicit non-goals (fm-server)
+## Historical explicit non-goals (fm-server)
 
 - Workbench UI
 - Reimplementing afm bridge / Foundation Lab signing
@@ -77,11 +80,11 @@ No workbench in-tree (correct). README points advanced UI users at afm.
 
 ## Bottom line
 
-In **fm-server**, P2 is largely **already shipped as the product** (item 9). Remaining value was **positioning docs** (8, 11) — done in README. Optional schema/tool dry-run CLI (10) remains backlog if desired later. For **javascript-apple-fm-sdk**, rewrite P2 item 9 to point at fm-server.
+In the historical assessment, P2 was considered largely shipped (item 9). The current package remains focused on the OpenAI-compatible HTTP API; CLI schema/tool helpers are outside its scope. For **javascript-apple-fm-sdk**, rewrite P2 item 9 to point at fm-server.
 
 ## Follow-ups (optional backlog)
 
-1. Optional: `schema validate` / `tool validate` CLI dry-run without inference
-2. Upstream SDK plan edit: canonical OpenAI serve = fm-server
+1. Historical idea: schema/tool validation helpers (not part of the current product scope)
+2. Historical follow-up: upstream SDK plan edit to reference fm-server as its canonical HTTP API
 3. Image content / multimodal parity decision vs SDK
 4. Package path/name alignment with javascript-apple-fm-sdk when ready

@@ -1,5 +1,19 @@
 import { describe, it, expect } from "bun:test";
 import { ChatRequestValidator } from "../../src/server/validators/ChatRequestValidator.js";
+import { ModelBackend } from "../../src/server/backend/ModelBackend.js";
+
+describe("ModelBackend routing policy", () => {
+  it("defaults both supported model IDs to PCC", () => {
+    expect(ModelBackend.resolve("system")).toBe("privateCloudCompute");
+    expect(ModelBackend.resolve("pcc")).toBe("privateCloudCompute");
+    expect(ModelBackend.default).toBe("privateCloudCompute");
+  });
+
+  it("uses the SDK only when explicitly enabled for system", () => {
+    expect(ModelBackend.resolve("system", true)).toBe("onDevice");
+    expect(ModelBackend.resolve("pcc", true)).toBe("privateCloudCompute");
+  });
+});
 
 describe("ChatRequestValidator", () => {
   it("accepts pcc model", () => {

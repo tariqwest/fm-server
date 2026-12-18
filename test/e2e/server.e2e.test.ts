@@ -109,7 +109,7 @@ describeE2E("E2E: fm-server serve", () => {
     expect(body.data.map((m: { id: string }) => m.id)).toContain("pcc");
   });
 
-  it("chat completions endpoint accepts requests", async () => {
+  it("chat completions endpoint routes system to PCC by default", async () => {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5000);
 

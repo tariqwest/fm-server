@@ -4,15 +4,12 @@ Guide for AI agents working in this repository.
 
 ## Project summary
 
-**fm-server** is a single-package Node.js app that exposes Apple Foundation Models through:
-
-1. An OpenAI-compatible HTTP server (Hono)
-2. A CLI binary (`fm-server`)
+**fm-server** is a single-package Node.js API server exposing Apple Foundation Models through an OpenAI-compatible HTTP interface built with Hono. This is a server/API package, not a general-purpose command-line application. Its minimal server-only launcher exists only for Homebrew service management and has no subcommands.
 
 Two inference backends:
 
-- **`system`** (on-device) — runs in-process via [`javascript-apple-fm-sdk`](https://github.com/tariqwest/javascript-apple-fm-sdk)
-- **`pcc`** (Private Cloud Compute) — wraps the macOS `fm` CLI / `fm serve` via [`fm-access-pcc`](https://github.com/tariqwest/fm-access-PCC)
+- **`system`** — Private Cloud Compute by default; optionally the in-process `javascript-apple-fm-sdk` backend when configured with `useSdkForSystem: true`.
+- **`pcc`** — Private Cloud Compute via `fm-access-pcc`; always uses PCC.
 
 - **Repo:** https://github.com/tariqwest/fm-server
 - **Package name:** `fm-server` (version in `package.json`)
@@ -21,9 +18,6 @@ Two inference backends:
 ## Architecture
 
 ```
-src/cli/          Terminal commands (citty)
-    └─ imports ► src/server/index.ts (public API)
-
 src/server/
     app.ts        Hono routes: /health, /v1/models, /v1/chat/completions
     server.ts     @hono/node-server bootstrap (startServer)
@@ -54,7 +48,6 @@ HTTP request
 ### Session strategy
 
 - **HTTP:** one session per `/v1/chat/completions` request (both backends)
-- **CLI `chat`:** on-device reuses a single `LanguageModelSession` across REPL turns; PCC uses `fm-access-pcc`'s `createChatSession()`
 - Multi-turn HTTP history is folded into text by `ContextManager` (Transcript API not yet wired)
 
 ### Streaming
@@ -76,13 +69,9 @@ HTTP request
 | `src/server/session/ContextManager.ts` | Message folding → instructions + prompt |
 | `src/server/validators/ChatRequestValidator.ts` | Model/param validation |
 | `src/server/errors/AfmError.ts` | Error taxonomy + HTTP status mapping |
-| `src/cli/main.ts` | CLI entry (citty subcommands) |
-| `src/cli/commands/` | Individual CLI commands |
-| `src/cli/inference.ts` | `createInference()` helper for CLI |
-| `src/entry.ts` | Bun/tsx CLI entry (no compile) |
-| `bin/fm-server.js` | Bin shim → `dist/cli/main.js` |
-| `test/unit/` | Vitest unit tests |
-| `test/e2e/` | Live CLI/server tests (require native SDK) |
+| `bin/fm-server-server.js` | Minimal server-only launcher for service packaging |
+| `test/unit/` | Bun unit tests |
+| `test/e2e/` | Live HTTP server tests (require native SDK) |
 | `scripts/release.js` | Release + Homebrew formula pipeline |
 
 ## Public API
@@ -107,30 +96,30 @@ import {
 } from "fm-server";
 ```
 
-CLI commands import from `../../server/index.js` (relative), not from the package name.
 
 ## Pinned sibling dependencies
 
 | Package | Spec |
 |---------|------|
 | `javascript-apple-fm-sdk` | `https://github.com/tariqwest/javascript-apple-fm-sdk/releases/download/v0.1.0/javascript-apple-fm-sdk-0.1.0.tgz` |
-| `fm-access-pcc` | `https://github.com/tariqwest/fm-access-PCC/releases/download/v0.2.0/fm-access-pcc-0.2.0.tgz` |
+| `fm-access-pcc` | `https://github.com/tariqwest/fm-access-pcc/releases/download/v2.0.0/fm-access-pcc-2.0.0.tgz` |
 
 Release packaging vendors from `node_modules` (or optional path overrides).
 
 ## Commands
 
 ```bash
-pnpm install          # installs pinned GH release tarballs (sdk v0.1.0, fm-access-pcc v0.2.0)
-pnpm run build        # tsc → dist/
-bun test              # bun:test (unit + e2e)
-bun run test:e2e      # e2e only
+pnpm install          # installs pinned GitHub release tarballs
+pnpm run build        # compile TypeScript to dist/
 pnpm run typecheck
+bun test              # unit and HTTP e2e tests
+bun run test:unit     # unit tests only
+bun run test:e2e      # HTTP e2e only
 bun run ci            # typecheck + bun test
-pnpm run release      # GitHub release + Homebrew tap (needs GITHUB_TOKEN)
+pnpm run release      # GitHub release + Homebrew tap (requires gh auth)
 ```
 
-E2E tests call `isNativeAvailable()` from `javascript-apple-fm-sdk` and skip when bindings are missing.
+HTTP e2e tests call `isNativeAvailable()` from `javascript-apple-fm-sdk` and skip when native bindings are unavailable.
 
 ## Conventions
 
@@ -138,8 +127,8 @@ E2E tests call `isNativeAvailable()` from `javascript-apple-fm-sdk` and skip whe
 - **TypeScript** — strict mode, `src/` → `dist/` mirroring
 - **Lint/format** — Biome (`pnpm run check`)
 - **Errors** — SDK errors flow through `SdkErrorMapper` → `AfmError` → OpenAI JSON envelope
-- **Model IDs** — `system` (on-device) and `pcc` (Private Cloud Compute) accepted; others rejected with 400
-- **Logging prefix** — CLI messages use `fm-server:` on stderr
+- **Model IDs** — `system` and `pcc` use PCC by default; `system` may opt into the on-device SDK; others rejected with 400
+- Do not add CLI subcommands or general-purpose CLI features; this repository is focused on the server/API interface.
 
 ## SDK error → HTTP status
 
@@ -166,10 +155,9 @@ E2E tests call `isNativeAvailable()` from `javascript-apple-fm-sdk` and skip whe
 | On-device inference | `src/server/sdk/InferenceService.ts` |
 | PCC inference | `src/server/pcc/PccInferenceService.ts` |
 | SDK error mapping | `src/server/sdk/SdkErrorMapper.ts` |
-| New CLI command | `src/cli/commands/` + register in `src/cli/main.ts` |
 | MCP tool injection | `src/server/mcp/McpClient.ts`, `src/server/app.ts` |
 
-After edits: `pnpm run build && pnpm test && pnpm run typecheck`.
+After edits: `pnpm run build && bun test && pnpm run typecheck`.
 
 ## Release
 
