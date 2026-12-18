@@ -13,6 +13,7 @@ import type { McpStdioClient } from "./mcp/McpClient.js";
 import { ChatCompletionRequest, type OpenAITool } from "./openai/index.js";
 import type { InferenceService } from "./sdk/InferenceService.js";
 import { prepareBudgetedContext } from "./session/ContextBudget.js";
+import { type PromptCompressionMode, compressMessages } from "./session/PromptCompressor.js";
 import { Session } from "./session/Session.js";
 import { JSONFenceStripper } from "./tools/JSONFenceStripper.js";
 import { ToolCallHandler } from "./tools/ToolCallHandler.js";
@@ -32,6 +33,8 @@ export interface AppConfig {
   contextMaxRecentTurns?: number;
   /** Default output-token reservation when max_tokens is omitted (default 512). */
   contextOutputReserve?: number;
+  /** Pre-budget prompt compression mode (default "off"). */
+  contextCompression?: PromptCompressionMode;
   /** Optional set of MCP servers whose tools are injected when the client sent none. */
   mcpClients?: McpStdioClient[];
   /** Debug log function. */
@@ -207,8 +210,15 @@ export function createApp(config: AppConfig): Hono {
         request.max_tokens ??
         config.contextOutputReserve ??
         512;
+      const compression = request.x_context_compression ?? config.contextCompression ?? "off";
+      const compressed = compressMessages(request.messages, compression);
+      if (compressed.stats.messagesChanged > 0) {
+        debug(
+          `context compression (${compression}): ${compressed.stats.messagesChanged} messages changed; ${compressed.stats.charsBefore} → ${compressed.stats.charsAfter} chars`,
+        );
+      }
       prepared = await prepareBudgetedContext({
-        messages: request.messages,
+        messages: compressed.messages,
         tools: effectiveTools,
         injectToolInstructions: effectiveTools != null && effectiveTools.length > 0,
         responseFormat: request.response_format,

@@ -143,6 +143,7 @@ export const ChatCompletionRequest = z.object({
   x_context_strategy: z.enum(["none", "compact"]).optional(),
   x_context_max_turns: z.number().int().positive().optional(),
   x_context_output_reserve: z.number().int().positive().optional(),
+  x_context_compression: z.enum(["off", "lite", "filler"]).optional(),
 });
 export type ChatCompletionRequest = z.infer<typeof ChatCompletionRequest>;
 

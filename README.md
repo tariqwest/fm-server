@@ -73,6 +73,7 @@ const app = createApp({ inference, token: process.env.FM_SERVER_TOKEN });
 | `contextWindow` | SDK-reported / `4096` for PCC | Override the selected backend's context window. |
 | `contextMaxRecentTurns` | `4` | Recent user/assistant turns retained when compaction is needed. |
 | `contextOutputReserve` | `512` | Output tokens reserved when `max_tokens` is not provided. |
+| `contextCompression` | `off` | Pre-budget prompt compression: `off`, `lite` (whitespace/duplicate cleanup), or `filler` (lite + filler phrasing removal). Override per request with `x_context_compression`. |
 | `mcpServers` | `[]` | Local stdio MCP servers whose tools are made available to requests. |
 | `debug` | no-op | Optional debug log callback. |
 
