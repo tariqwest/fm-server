@@ -12,7 +12,7 @@ import { AfmError } from "./errors/AfmError.js";
 import type { McpStdioClient } from "./mcp/McpClient.js";
 import { ChatCompletionRequest, type OpenAITool } from "./openai/index.js";
 import type { InferenceService } from "./sdk/InferenceService.js";
-import { makeContext } from "./session/ContextManager.js";
+import { prepareBudgetedContext } from "./session/ContextBudget.js";
 import { Session } from "./session/Session.js";
 import { JSONFenceStripper } from "./tools/JSONFenceStripper.js";
 import { ToolCallHandler } from "./tools/ToolCallHandler.js";
@@ -26,6 +26,12 @@ export interface AppConfig {
   inference: InferenceService;
   /** Opt in to the SDK backend for requests using model `system`. */
   useSdkForSystem?: boolean;
+  /** Backend context-window override. Defaults to SDK-reported size for SDK, 32000 for PCC. */
+  contextWindow?: number;
+  /** Maximum number of recent user/assistant turns to retain during compaction (default 4). */
+  contextMaxRecentTurns?: number;
+  /** Default output-token reservation when max_tokens is omitted (default 512). */
+  contextOutputReserve?: number;
   /** Optional set of MCP servers whose tools are injected when the client sent none. */
   mcpClients?: McpStdioClient[];
   /** Debug log function. */
@@ -156,6 +162,22 @@ export function createApp(config: AppConfig): Hono {
     }
 
     const backend = ModelBackend.resolve(request.model, config.useSdkForSystem);
+    for (const [name, value] of [
+      ["x_context_output_reserve", request.x_context_output_reserve],
+      ["x_context_max_turns", request.x_context_max_turns],
+    ] as const) {
+      if (value != null && value <= 0) {
+        return c.json(
+          {
+            error: {
+              message: `Parameter '${name}' must be a positive integer`,
+              type: "invalid_request_error",
+            },
+          },
+          400,
+        );
+      }
+    }
 
     // Inject MCP-discovered tools when the client sent none. The flag tells us
     // whether to auto-execute resulting tool calls (true only when MCP injected
@@ -173,24 +195,42 @@ export function createApp(config: AppConfig): Hono {
     const resolved = ToolResolution.resolve(request.tools ?? null, mcpTools);
     const effectiveTools = resolved.tools ?? undefined;
 
-    // Multi-turn: ContextManager folds system + history + final turn into a
-    // pair of (instructions, finalPrompt) the helper-side LanguageModelSession
-    // can consume. The full Transcript-API port lands when the helper grows
-    // an op for sending native entries; until then this textual flattening
-    // is the source of truth.
-    let prepared: ReturnType<typeof makeContext>;
+    // Prepare and budget the full folded context before opening an inference session.
+    let prepared: Awaited<ReturnType<typeof prepareBudgetedContext>>;
     try {
-      prepared = makeContext({
+      const contextWindow =
+        config.contextWindow ?? (backend === "onDevice" ? config.inference.contextSize : 32000);
+      const outputReserve =
+        request.x_context_output_reserve ??
+        request.max_tokens ??
+        config.contextOutputReserve ??
+        512;
+      prepared = await prepareBudgetedContext({
         messages: request.messages,
         tools: effectiveTools,
         injectToolInstructions: effectiveTools != null && effectiveTools.length > 0,
         responseFormat: request.response_format,
+        contextWindow,
+        outputReserve,
+        maxRecentTurns: request.x_context_max_turns ?? config.contextMaxRecentTurns,
+        strategy: request.x_context_strategy ?? "compact",
+        countTokens:
+          backend === "onDevice"
+            ? (prompt, instructions) => config.inference.tokenCountForPrompt(prompt, instructions)
+            : undefined,
       });
+      if (prepared.compactedMessages > 0) {
+        debug(
+          `context compacted: ${prepared.compactedMessages} history messages removed; ${prepared.promptTokens}/${contextWindow - prepared.outputReserve} prompt tokens estimated`,
+        );
+      }
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      debug(`context preparation failed: ${message}`);
       return c.json(
         {
           error: {
-            message: err instanceof Error ? err.message : String(err),
+            message,
             type: "invalid_request_error",
           },
         },

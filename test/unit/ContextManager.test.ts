@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { prepareBudgetedContext } from "../../src/server/session/ContextBudget.js";
 import { makeContext } from "../../src/server/session/ContextManager.js";
 
 describe("ContextManager.makeContext — basic shapes", () => {
@@ -74,6 +75,60 @@ describe("ContextManager.makeContext — tool turns", () => {
     });
     expect(out.instructions).toContain("Tool Calling Format");
     expect(out.instructions).toContain("(search)");
+  });
+});
+
+describe("ContextBudget", () => {
+  test("preserves the latest turn and compacts older history to fit", async () => {
+    const messages = [
+      { role: "user" as const, content: "old secret" },
+      { role: "assistant" as const, content: "old answer" },
+      { role: "user" as const, content: "recent question" },
+      { role: "assistant" as const, content: "recent answer" },
+      { role: "user" as const, content: "current question" },
+    ];
+    const result = await prepareBudgetedContext({
+      messages,
+      contextWindow: 76,
+      outputReserve: 10,
+      maxRecentTurns: 1,
+      strategy: "compact",
+      countTokens: async (prompt, instructions) =>
+        Math.ceil(`${instructions ?? ""} ${prompt}`.length / 2) +
+        (instructions?.includes("old secret") ? 20 : 0),
+    });
+    expect(result.finalPrompt).toBe("current question");
+    expect(result.instructions).toContain("recent question");
+    expect(result.compactedMessages).toBeGreaterThan(0);
+    expect(result.promptTokens).toBeLessThanOrEqual(66);
+  });
+
+  test("rejects an oversized mandatory prompt after compaction", async () => {
+    await expect(
+      prepareBudgetedContext({
+        messages: [{ role: "user", content: "a prompt that cannot fit" }],
+        contextWindow: 5,
+        outputReserve: 2,
+        strategy: "compact",
+        countTokens: async () => 10,
+      }),
+    ).rejects.toThrow("exceeds the input budget");
+  });
+
+  test("none strategy rejects instead of dropping history", async () => {
+    await expect(
+      prepareBudgetedContext({
+        messages: [
+          { role: "user", content: "earlier" },
+          { role: "assistant", content: "answer" },
+          { role: "user", content: "current" },
+        ],
+        contextWindow: 20,
+        outputReserve: 5,
+        strategy: "none",
+        countTokens: async () => 30,
+      }),
+    ).rejects.toThrow("exceeds the input budget");
   });
 });
 

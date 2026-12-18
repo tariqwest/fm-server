@@ -140,9 +140,9 @@ export const ChatCompletionRequest = z.object({
   frequency_penalty: z.number().optional(),
   user: z.string().optional(),
   // fm-server extensions (X-prefix to avoid colliding with future OpenAI fields).
-  x_context_strategy: z.string().optional(),
-  x_context_max_turns: z.number().int().optional(),
-  x_context_output_reserve: z.number().int().optional(),
+  x_context_strategy: z.enum(["none", "compact"]).optional(),
+  x_context_max_turns: z.number().int().positive().optional(),
+  x_context_output_reserve: z.number().int().positive().optional(),
 });
 export type ChatCompletionRequest = z.infer<typeof ChatCompletionRequest>;
 

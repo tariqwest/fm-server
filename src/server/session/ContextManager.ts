@@ -14,11 +14,12 @@
 // ============================================================================
 
 import type { OpenAIMessage, OpenAITool, ResponseFormat } from "../openai/index.js";
-import { ToolCallHandler } from "../tools/ToolCallHandler.js";
 import { messageText } from "../openai/index.js";
+import { ToolCallHandler } from "../tools/ToolCallHandler.js";
 
 export interface MakeSessionInput {
   messages: OpenAIMessage[];
+  historySummary?: string;
   tools?: OpenAITool[] | null;
   /** When true, tool-output instructions are injected into the system prompt. */
   injectToolInstructions?: boolean;
@@ -98,6 +99,9 @@ export function makeContext(input: MakeSessionInput): PreparedSession {
   if (input.responseFormat) {
     const json = renderResponseFormatPrompt(input.responseFormat);
     if (json) parts.push(json);
+  }
+  if (input.historySummary) {
+    parts.push(`Earlier conversation summary:\n${input.historySummary}`);
   }
   if (history.length > 0) {
     parts.push("Conversation so far:");

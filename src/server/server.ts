@@ -26,6 +26,12 @@ export interface StartOptions {
   mcpServers?: McpServerSpec[];
   /** Opt in to the on-device SDK backend for requests using model `system`. */
   useSdkForSystem?: boolean;
+  /** Backend context-window override (PCC defaults to 32000). */
+  contextWindow?: number;
+  /** Maximum recent turns retained during context compaction (default 4). */
+  contextMaxRecentTurns?: number;
+  /** Default output-token reservation when `max_tokens` is omitted (default 512). */
+  contextOutputReserve?: number;
   /** Debug log callback. */
   debug?: (msg: string) => void;
 }
@@ -49,6 +55,9 @@ export async function startServer(opts: StartOptions): Promise<RunningServer> {
     debug,
     mcpClients,
     useSdkForSystem: opts.useSdkForSystem,
+    contextWindow: opts.contextWindow,
+    contextMaxRecentTurns: opts.contextMaxRecentTurns,
+    contextOutputReserve: opts.contextOutputReserve,
   });
 
   const port = opts.port ?? 11434;
@@ -56,7 +65,9 @@ export async function startServer(opts: StartOptions): Promise<RunningServer> {
 
   return new Promise<RunningServer>((resolve) => {
     const server: ServerType = serve({ fetch: app.fetch, port, hostname }, () => {
-      debug(`fm-server listening on http://${hostname}:${port} (backend: ${opts.useSdkForSystem ? "javascript-apple-fm-sdk for system, PCC otherwise" : "Private Cloud Compute"})`);
+      debug(
+        `fm-server listening on http://${hostname}:${port} (backend: ${opts.useSdkForSystem ? "javascript-apple-fm-sdk for system, PCC otherwise" : "Private Cloud Compute"})`,
+      );
       resolve({
         stop: () =>
           new Promise<void>((res) => {

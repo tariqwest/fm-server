@@ -3,9 +3,9 @@
 // ============================================================================
 
 import {
-  isNativeAvailable,
   SystemLanguageModel,
   SystemLanguageModelUnavailableReason,
+  isNativeAvailable,
 } from "javascript-apple-fm-sdk";
 import type { ModelAvailability } from "../backend/ModelAvailability.js";
 
@@ -18,9 +18,7 @@ export class ModelProvider {
 
   static create(): ModelProvider {
     if (!isNativeAvailable()) {
-      throw new Error(
-        "javascript-apple-fm-sdk native bindings are not available on this platform",
-      );
+      throw new Error("javascript-apple-fm-sdk native bindings are not available on this platform");
     }
     return new ModelProvider(new SystemLanguageModel());
   }
@@ -40,10 +38,7 @@ export class ModelProvider {
   }
 
   async tokenCountForPrompt(text: string, instructions?: string): Promise<number> {
-    if (instructions) {
-      return this.model.tokenCount(undefined, { instructions });
-    }
-    return this.model.tokenCount(text);
+    return this.model.tokenCount(text, instructions ? { instructions } : undefined);
   }
 
   async tokenCountForInstructions(instructions: string): Promise<number> {
