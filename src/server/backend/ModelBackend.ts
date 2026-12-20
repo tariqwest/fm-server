@@ -6,14 +6,37 @@
 // ============================================================================
 
 export type ModelBackend = "onDevice" | "privateCloudCompute";
+export type ModelID = "system" | "pcc";
+
+export interface ModelRoute {
+  backend: ModelBackend;
+  /** Underlying model ID to send to the selected backend (including PCC). */
+  model: ModelID;
+}
 
 export const ModelBackend = {
   default: "privateCloudCompute" as ModelBackend,
 
+  /** Normalize a supported model ID, or null when it is not accepted. */
+  normalizeModelID(model: string | null | undefined): ModelID | null {
+    const raw = model?.trim().toLowerCase();
+    return raw === "system" || raw === "pcc" ? raw : null;
+  },
+
   /** Select the implementation backend independently from the requested model ID. */
   resolve(model: string | null | undefined, useSdkForSystem = false): ModelBackend {
-    const raw = model?.trim().toLowerCase() ?? "";
-    return raw === "system" && useSdkForSystem ? "onDevice" : "privateCloudCompute";
+    return ModelBackend.resolveRoute(model, useSdkForSystem).backend;
+  },
+
+  /**
+   * Resolve both the implementation backend and the underlying model ID.
+   * PCC requests preserve the requested model ID (`system` vs `pcc`).
+   */
+  resolveRoute(model: string | null | undefined, useSdkForSystem = false): ModelRoute {
+    const id = ModelBackend.normalizeModelID(model) ?? "pcc";
+    const backend: ModelBackend =
+      id === "system" && useSdkForSystem ? "onDevice" : "privateCloudCompute";
+    return { backend, model: id };
   },
 
   canonicalModelID(b: ModelBackend): string {

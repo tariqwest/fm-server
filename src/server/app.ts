@@ -93,6 +93,8 @@ export function createApp(config: AppConfig): Hono {
       "response_format",
     ];
     const unsupported = ["logprobs", "n", "stop", "presence_penalty", "frequency_penalty"];
+    const systemContextWindow =
+      config.contextWindow ?? (config.useSdkForSystem ? config.inference.contextSize : 4096);
     return c.json({
       object: "list",
       data: [
@@ -101,11 +103,12 @@ export function createApp(config: AppConfig): Hono {
           object: "model",
           created: 1719792000,
           owned_by: "apple",
-          context_window: config.inference.contextSize,
+          context_window: systemContextWindow,
           supported_parameters: sharedParams,
           unsupported_parameters: unsupported,
           notes:
-            "Apple on-device model via javascript-apple-fm-sdk (FoundationModels). " +
+            "Apple Foundation Models system model. Routed to fm-access-pcc model 'system' " +
+            "through PCC by default, or on-device via javascript-apple-fm-sdk when useSdkForSystem is enabled. " +
             "Unsupported parameters are rejected with 400 when present (except n=1 and logprobs=false).",
         },
         {
@@ -117,7 +120,7 @@ export function createApp(config: AppConfig): Hono {
           supported_parameters: sharedParams,
           unsupported_parameters: unsupported,
           notes:
-            "Apple Private Cloud Compute model via fm CLI (fm-access-pcc). " +
+            "Apple Private Cloud Compute model via fm CLI (fm-access-pcc model 'pcc'). " +
             "Runs inference on Apple's private cloud infrastructure.",
         },
       ],
@@ -164,7 +167,8 @@ export function createApp(config: AppConfig): Hono {
       );
     }
 
-    const backend = ModelBackend.resolve(request.model, config.useSdkForSystem);
+    const route = ModelBackend.resolveRoute(request.model, config.useSdkForSystem);
+    const backend = route.backend;
     for (const [name, value] of [
       ["x_context_output_reserve", request.x_context_output_reserve],
       ["x_context_max_turns", request.x_context_max_turns],
@@ -253,7 +257,7 @@ export function createApp(config: AppConfig): Hono {
 
     let session: Session;
     try {
-      session = await Session.open(config.inference, backend, instructions);
+      session = await Session.open(config.inference, backend, instructions, route.model);
     } catch (err) {
       const classified = AfmError.classify(err);
       return c.json(
@@ -269,7 +273,7 @@ export function createApp(config: AppConfig): Hono {
 
     const requestId = `chatcmpl-${cryptoRandomId()}`;
     const created = Math.floor(Date.now() / 1000);
-    const modelName = request.model.trim().toLowerCase();
+    const modelName = route.model;
     // When the client asked for JSON output, strip any markdown fences off
     // the model's response. Apple's on-device model sometimes wraps JSON in
     // ```json ... ``` despite our explicit instructions otherwise.

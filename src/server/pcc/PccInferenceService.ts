@@ -5,7 +5,7 @@
 // InferenceService so that Session and app.ts can treat both backends uniformly.
 // ============================================================================
 
-import { countTokens as fmCountTokens, respond as fmRespond } from "fm-access-pcc";
+import { type FmModel, countTokens as fmCountTokens, respond as fmRespond } from "fm-access-pcc";
 import { FinishReason, FinishReasonResolver } from "../chat/FinishReasonResolver.js";
 import type { InferenceRespondResult, InferenceStreamEvent } from "../sdk/InferenceService.js";
 
@@ -15,88 +15,101 @@ export interface PccRespondOptions {
   seed?: number;
 }
 
-async function countTokens(text: string, instructions?: string): Promise<number> {
-  const result = await fmCountTokens(text, instructions ? { instructions } : undefined);
-  return result.count;
+export interface PccInferenceClient {
+  respond: typeof fmRespond;
+  countTokens: typeof fmCountTokens;
 }
 
-export const PccInferenceService = {
-  async respond(
-    prompt: string,
-    instructions?: string,
-    options?: PccRespondOptions,
-  ): Promise<InferenceRespondResult> {
-    const result = await fmRespond(prompt, {
-      model: "pcc",
-      instructions,
-      stream: false,
-    });
+export function createPccInferenceService(
+  client: PccInferenceClient = { respond: fmRespond, countTokens: fmCountTokens },
+) {
+  async function countTokens(text: string, instructions?: string): Promise<number> {
+    const result = await client.countTokens(text, instructions ? { instructions } : undefined);
+    return result.count;
+  }
 
-    const [promptTokens, completionTokens] = await Promise.all([
-      countTokens(prompt, instructions),
-      countTokens(result.text),
-    ]);
-    const finishReason = FinishReason.openAIValue(
-      FinishReasonResolver.resolve({
-        hasToolCalls: false,
-        completionTokens,
-        maxTokens: options?.maxTokens,
-      }),
-    );
+  return {
+    async respond(
+      prompt: string,
+      instructions: string | undefined,
+      model: FmModel,
+      options?: PccRespondOptions,
+    ): Promise<InferenceRespondResult> {
+      const result = await client.respond(prompt, {
+        model,
+        instructions,
+        stream: false,
+      });
 
-    return {
-      content: result.text,
-      finishReason,
-      usage: {
-        promptTokens,
-        completionTokens,
-        totalTokens: promptTokens + completionTokens,
-      },
-    };
-  },
+      const [promptTokens, completionTokens] = await Promise.all([
+        countTokens(prompt, instructions),
+        countTokens(result.text),
+      ]);
+      const finishReason = FinishReason.openAIValue(
+        FinishReasonResolver.resolve({
+          hasToolCalls: false,
+          completionTokens,
+          maxTokens: options?.maxTokens,
+        }),
+      );
 
-  async *stream(
-    prompt: string,
-    instructions?: string,
-    options?: PccRespondOptions,
-    signal?: AbortSignal,
-  ): AsyncGenerator<InferenceStreamEvent, void, void> {
-    const chunks = fmRespond(prompt, {
-      model: "pcc",
-      instructions,
-      stream: true,
-    });
+      return {
+        content: result.text,
+        finishReason,
+        usage: {
+          promptTokens,
+          completionTokens,
+          totalTokens: promptTokens + completionTokens,
+        },
+      };
+    },
 
-    let fullContent = "";
+    async *stream(
+      prompt: string,
+      instructions: string | undefined,
+      model: FmModel,
+      options?: PccRespondOptions,
+      signal?: AbortSignal,
+    ): AsyncGenerator<InferenceStreamEvent, void, void> {
+      const chunks = client.respond(prompt, {
+        model,
+        instructions,
+        stream: true,
+      });
 
-    for await (const chunk of chunks) {
-      if (signal?.aborted) {
-        throw new Error("Request aborted");
+      let fullContent = "";
+
+      for await (const chunk of chunks) {
+        if (signal?.aborted) {
+          throw new Error("Request aborted");
+        }
+        fullContent += chunk.text;
+        yield { kind: "delta", text: chunk.text };
       }
-      fullContent += chunk.text;
-      yield { kind: "delta", text: chunk.text };
-    }
 
-    const [promptTokens, completionTokens] = await Promise.all([
-      countTokens(prompt, instructions),
-      countTokens(fullContent),
-    ]);
-    const finishReason = FinishReason.openAIValue(
-      FinishReasonResolver.resolve({
-        hasToolCalls: false,
-        completionTokens,
-        maxTokens: options?.maxTokens,
-      }),
-    );
+      const [promptTokens, completionTokens] = await Promise.all([
+        countTokens(prompt, instructions),
+        countTokens(fullContent),
+      ]);
+      const finishReason = FinishReason.openAIValue(
+        FinishReasonResolver.resolve({
+          hasToolCalls: false,
+          completionTokens,
+          maxTokens: options?.maxTokens,
+        }),
+      );
 
-    yield {
-      kind: "done",
-      finishReason,
-      usage: {
-        promptTokens,
-        completionTokens,
-        totalTokens: promptTokens + completionTokens,
-      },
-    };
-  },
-} as const;
+      yield {
+        kind: "done",
+        finishReason,
+        usage: {
+          promptTokens,
+          completionTokens,
+          totalTokens: promptTokens + completionTokens,
+        },
+      };
+    },
+  };
+}
+
+export const PccInferenceService = createPccInferenceService();

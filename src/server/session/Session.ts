@@ -6,7 +6,7 @@
 
 import type { LanguageModelSession } from "javascript-apple-fm-sdk";
 import { AfmError } from "../errors/AfmError.js";
-import type { ModelBackend } from "../backend/ModelBackend.js";
+import type { ModelBackend, ModelID } from "../backend/ModelBackend.js";
 import {
   InferenceService,
   type InferenceRespondResult,
@@ -27,23 +27,25 @@ export class Session {
     private readonly inference: InferenceService | null,
     private readonly sdkSession: LanguageModelSession | null,
     public readonly backend: ModelBackend,
-    private readonly instructions?: string,
+    private readonly instructions: string | undefined,
+    private readonly model: ModelID,
   ) {}
 
   static open(
     inference: InferenceService,
     backend: ModelBackend,
     instructions?: string,
+    model: ModelID = backend === "onDevice" ? "system" : "pcc",
   ): Session {
     if (backend === "privateCloudCompute") {
       // PCC sessions don't use the javascript-apple-fm-sdk LanguageModelSession.
       // fm-access-pcc drives fm serve / fm CLI per-call.
-      return new Session(null, null, backend, instructions);
+      return new Session(null, null, backend, instructions, model);
     }
 
     try {
       const sdkSession = inference.openSession(backend, instructions);
-      return new Session(inference, sdkSession, backend, instructions);
+      return new Session(inference, sdkSession, backend, instructions, model);
     } catch (err) {
       throw AfmError.classify(err);
     }
@@ -51,7 +53,7 @@ export class Session {
 
   async respond(prompt: string, options?: SessionOptions): Promise<SessionRespondResult> {
     if (this.backend === "privateCloudCompute") {
-      return PccInferenceService.respond(prompt, this.instructions, options);
+      return PccInferenceService.respond(prompt, this.instructions, this.model, options);
     }
     return this.inference!.respond(this.sdkSession!, prompt, options);
   }
@@ -62,7 +64,7 @@ export class Session {
     signal?: AbortSignal,
   ): AsyncGenerator<InferenceStreamEvent, void, void> {
     if (this.backend === "privateCloudCompute") {
-      yield* PccInferenceService.stream(prompt, this.instructions, options, signal);
+      yield* PccInferenceService.stream(prompt, this.instructions, this.model, options, signal);
       return;
     }
     yield* this.inference!.stream(this.sdkSession!, prompt, options, signal);

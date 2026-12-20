@@ -13,6 +13,25 @@ describe("ModelBackend routing policy", () => {
     expect(ModelBackend.resolve("system", true)).toBe("onDevice");
     expect(ModelBackend.resolve("pcc", true)).toBe("privateCloudCompute");
   });
+
+  it("preserves the requested underlying model for PCC routes", () => {
+    expect(ModelBackend.resolveRoute("system")).toEqual({
+      backend: "privateCloudCompute",
+      model: "system",
+    });
+    expect(ModelBackend.resolveRoute("pcc")).toEqual({
+      backend: "privateCloudCompute",
+      model: "pcc",
+    });
+    expect(ModelBackend.resolveRoute("system", true)).toEqual({
+      backend: "onDevice",
+      model: "system",
+    });
+    expect(ModelBackend.resolveRoute("pcc", true)).toEqual({
+      backend: "privateCloudCompute",
+      model: "pcc",
+    });
+  });
 });
 
 describe("ChatRequestValidator", () => {
