@@ -44,20 +44,26 @@
     "ci": "bun run typecheck && bun test --timeout 60000"
   },
   "dependencies": {
-    "@hono/node-server": "^1.13.7",
-    "hono": "^4.6.14",
-    "node-pty": "^1.1.0",
-    "zod": "^3.24.1",
+    "@hono/node-server": "^2.1.13",
+    "citty": "^0.2.2",
+    "fm-access-pcc": "https://github.com/tariqwest/fm-access-pcc/releases/download/v2.0.0/fm-access-pcc-2.0.0.tgz",
+    "hono": "^4.13.27",
     "javascript-apple-fm-sdk": "https://github.com/tariqwest/javascript-apple-fm-sdk/releases/download/v0.1.0/javascript-apple-fm-sdk-0.1.0.tgz",
-    "fm-access-pcc": "https://github.com/tariqwest/fm-access-pcc/releases/download/v2.0.0/fm-access-pcc-2.0.0.tgz"
+    "node-pty": "^1.1.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",
+    "@types/bun": "^1.3.14",
     "@types/node": "^20.17.10",
     "dotenv": "^17.4.2",
     "esbuild": "0.28.1",
-    "typescript": "^5.7.2",
-    "@types/bun": "^1.3.14"
+    "typescript": "^5.7.2"
   },
-  "packageManager": "pnpm@9.15.0"
+  "packageManager": "pnpm@9.15.0",
+  "pnpm": {
+    "overrides": {
+      "zod": "^4.6.7"
+    }
+  }
 }
