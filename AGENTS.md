@@ -127,7 +127,7 @@ HTTP e2e tests call `isNativeAvailable()` from `javascript-apple-fm-sdk` and ski
 - **TypeScript** — strict mode, `src/` → `dist/` mirroring
 - **Lint/format** — Biome (`pnpm run check`)
 - **Errors** — SDK errors flow through `SdkErrorMapper` → `AfmError` → OpenAI JSON envelope
-- **Model IDs and routes** — `system` and `pcc` use `fm-serve` by default; `system` may opt into the on-device SDK; others are rejected with 400
+- **Model IDs and routes** — `system` and `pcc` use `fm-serve` by default; `system` may opt into the on-device SDK; virtualization currently supports both model IDs on `fm-serve`; others are rejected with 400
 - Do not add CLI subcommands or general-purpose CLI features; this repository is focused on the server/API interface.
 
 ## SDK error → HTTP status

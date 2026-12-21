@@ -272,17 +272,20 @@ export function createApp(config: AppConfig): Hono {
         return { ...message, content: sections.filter(Boolean).join("\n\n") };
       });
       const translated = translateMessagesForFm(virtualMessages);
+      const countVirtualTokens = (text: string, instructions?: string) =>
+        cachedTokenizer.count(text, instructions);
       let contextTokens: number;
       try {
-        contextTokens = await cachedTokenizer.count(translated.prompt, translated.instructions);
+        contextTokens = await countVirtualTokens(translated.prompt, translated.instructions);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         debug(`virtualized token counting failed: ${message}`);
         return c.json({ error: { message, type: "invalid_request_error" } }, 400);
       }
+      const contextWindow = config.contextWindow ?? 4096;
       const outputReserve =
-        request.x_context_output_reserve ?? request.max_tokens ?? contextConfig.outputReserve;
-      if (contextTokens + outputReserve > contextConfig.contextWindow) {
+        request.x_context_output_reserve ?? request.max_tokens ?? config.contextOutputReserve ?? 512;
+      if (contextTokens + outputReserve > contextWindow) {
         return c.json(
           {
             error: {
