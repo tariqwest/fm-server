@@ -65,7 +65,8 @@ export class VirtualizedRunner {
         role: "system",
         content: `<proactive_memory>\n${proactive}\n</proactive_memory>`,
       };
-      processed = [...processed.filter((message) => message !== latestUser), expansion, latestUser];
+      const insertion = processed.indexOf(latestUser);
+      processed = [...processed.slice(0, insertion), expansion, ...processed.slice(insertion)];
     }
     const compacted = this.compactor.compact(processed, this.config.maxRecentTurns);
     const active = new Set(
