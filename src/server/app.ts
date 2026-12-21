@@ -347,6 +347,7 @@ export function createApp(config: AppConfig): Hono {
         maxTokens: request.max_tokens,
         seed: request.seed,
       });
+      const calls = request.tools?.length ? ToolCallHandler.detectToolCall(answer) : null;
       const completionTokens = await cachedTokenizer.count(answer);
       return c.json({
         id: `chatcmpl-${cryptoRandomId()}`,
@@ -356,15 +357,25 @@ export function createApp(config: AppConfig): Hono {
         choices: [
           {
             index: 0,
-            message: {
-              role: "assistant",
-              content: cleanVirtualContent(
-                answer,
-                request.response_format?.type === "json_object" ||
-                  request.response_format?.type === "json_schema",
-              ),
-            },
-            finish_reason: "stop",
+            message: calls?.length
+              ? {
+                  role: "assistant",
+                  content: null,
+                  tool_calls: calls.map((call) => ({
+                    id: call.id,
+                    type: "function",
+                    function: { name: call.name, arguments: call.argumentsString },
+                  })),
+                }
+              : {
+                  role: "assistant",
+                  content: cleanVirtualContent(
+                    ToolCallHandler.stripToolCallJSON(answer),
+                    request.response_format?.type === "json_object" ||
+                      request.response_format?.type === "json_schema",
+                  ),
+                },
+            finish_reason: calls?.length ? "tool_calls" : "stop",
             logprobs: null,
           },
         ],
