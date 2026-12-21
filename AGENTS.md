@@ -72,6 +72,8 @@ HTTP request
 | `src/server/errors/AfmError.ts` | Error taxonomy + HTTP status mapping |
 | `bin/fm-server-server.js` | Minimal server-only launcher for service packaging |
 | `test/unit/` | Bun unit tests |
+| `test/support/context-suite.ts` | Shared compression/virtualization prompt suite fixtures |
+| `test/eval/` | Opt-in live context suite scorecard (requires fm-serve) |
 | `test/e2e/` | Live HTTP server tests (require native SDK) |
 | `scripts/release.js` | Release + Homebrew formula pipeline |
 
@@ -117,11 +119,15 @@ pnpm run typecheck
 bun test              # unit and HTTP e2e tests
 bun run test:unit     # unit tests only
 bun run test:e2e      # HTTP e2e only
+bun run test:context-suite  # deterministic compression + virtualization fidelity suite
+bun run eval:context  # live context suite scorecard (requires fm-serve, FM_SERVER_EVAL=1)
 bun run ci            # typecheck + bun test
 pnpm run release      # GitHub release + Homebrew tap (requires gh auth)
 ```
 
 HTTP e2e tests call `isNativeAvailable()` from `javascript-apple-fm-sdk` and skip when native bindings are unavailable.
+
+The context suite lives in `test/support/context-suite.ts` (fixtures, seeded filler, answer scoring, optional `knownGaps` for documented live misses). `test/unit/ContextSuite.test.ts` asserts deterministic fact retention and reachability; `test/unit/ContextSuiteApp.test.ts` captures mocked `respond` arguments to check the virtualize and `ccr` HTTP paths; `test/eval/ContextSuite.eval.test.ts` is the opt-in live scorecard, reporting `yes`/`no`/`known` per case and mode and flagging known gaps that start passing.
 
 ## Conventions
 

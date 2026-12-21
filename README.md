@@ -163,7 +163,13 @@ Useful focused test commands:
 ```sh
 bun run test:unit
 bun run test:e2e
+bun run test:context-suite
+bun run eval:context
 ```
+
+`test:context-suite` runs the deterministic context-fidelity suite in `test/support/context-suite.ts`: needle retrieval at the head, middle, and tail of a long history, multiple spread facts, multi-hop tracing, aggregation, conflicting-fact recency, verbatim identifiers, abstention, and a realistic postmortem transcript. It asserts that facts survive `lite`/`filler` compression and stay reachable through virtualization and memory search, that absent information is never introduced, and that prepared context is reproducible. It needs no model access and runs in CI.
+
+`eval:context` runs the same suite against the live `system` model for `off`, `lite`, `filler`, and `virtualize`, printing per-case status, prompt tokens, compaction counts, latency, and an answer excerpt. It is skipped unless `FM_SERVER_EVAL=1` and fm-serve reports an available model; use `FM_SERVER_EVAL_CASE=<id>` to narrow the run and `FM_SERVER_EVAL_STRICT=1` to fail on unexpected misses. Statuses are `yes`, `no`, and `known`: `known` marks a documented limitation declared in the case's `knownGaps`, reported under "Known gaps" instead of failing the run, and flagged as a resolved gap once that mode starts passing. Today's single known gap is `aggregation-vendors/virtualize`: compaction folds the shipment rows into one artifact and proactive memory returns at most three sliced hits, so the model recounts three of four Meridian shipments. Treat results as a quality signal: the on-device model is small and occasionally answers the same prompt differently, and virtualization adds proactive-memory tokens on short contexts (it echoes retained turns, roughly 1.5x the uncompressed prompt in this suite).
 
 Live e2e tests require the native Foundation Models bindings and may skip when they are unavailable on the current machine.
 

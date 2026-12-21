@@ -18,6 +18,8 @@
     "test:watch": "bun test --watch --timeout 60000",
     "test:unit": "bun test test/unit --timeout 60000",
     "test:e2e": "bun test test/e2e/server.e2e.test.ts --timeout 60000",
+    "test:context-suite": "bun test test/unit/ContextSuite.test.ts --timeout 60000",
+    "eval:context": "FM_SERVER_EVAL=1 bun test test/eval --timeout 900000",
     "typecheck": "tsc --build",
     "clean": "tsc --build --clean && rm -rf dist",
     "format": "biome format --write .",
