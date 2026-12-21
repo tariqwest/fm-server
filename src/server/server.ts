@@ -4,7 +4,7 @@
 // ============================================================================
 
 import { type ServerType, serve } from "@hono/node-server";
-import { createApp } from "./app.js";
+import { closeAppContext, createApp } from "./app.js";
 import { McpStdioClient } from "./mcp/McpClient.js";
 import { InferenceService } from "./sdk/InferenceService.js";
 
@@ -26,12 +26,18 @@ export interface StartOptions {
   mcpServers?: McpServerSpec[];
   /** Opt in to the on-device SDK backend for requests using model `system`. */
   useSdkForSystem?: boolean;
-  /** Context-window override (defaults to SDK-reported size for SDK, 4096 for PCC). */
+  /** Context-window override (defaults to SDK-reported size for SDK, 32768 for PCC). */
   contextWindow?: number;
   /** Maximum recent turns retained during context compaction (default 4). */
   contextMaxRecentTurns?: number;
   /** Default output-token reservation when `max_tokens` is omitted (default 512). */
   contextOutputReserve?: number;
+  contextCacheDir?: string;
+  contextMaxRamMb?: number;
+  contextMaxDiskMb?: number;
+  contextWatermarkRatio?: number;
+  contextMaxInternalHops?: number;
+  contextCompression?: "off" | "lite" | "filler" | "ccr";
   /** Debug log callback. */
   debug?: (msg: string) => void;
 }
@@ -58,6 +64,12 @@ export async function startServer(opts: StartOptions): Promise<RunningServer> {
     contextWindow: opts.contextWindow,
     contextMaxRecentTurns: opts.contextMaxRecentTurns,
     contextOutputReserve: opts.contextOutputReserve,
+    contextCacheDir: opts.contextCacheDir,
+    contextMaxRamMb: opts.contextMaxRamMb,
+    contextMaxDiskMb: opts.contextMaxDiskMb,
+    contextWatermarkRatio: opts.contextWatermarkRatio,
+    contextMaxInternalHops: opts.contextMaxInternalHops,
+    contextCompression: opts.contextCompression,
   });
 
   const port = opts.port ?? 11434;
@@ -73,6 +85,7 @@ export async function startServer(opts: StartOptions): Promise<RunningServer> {
           new Promise<void>((res) => {
             server.close(async () => {
               await Promise.allSettled(mcpClients.map((c) => c.shutdown()));
+              closeAppContext(app);
               inference.shutdown();
               res();
             });

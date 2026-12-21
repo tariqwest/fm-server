@@ -8,6 +8,11 @@ import { streamSSE } from "hono/streaming";
 import { ModelBackend } from "./backend/ModelBackend.js";
 import { FinishReason, FinishReasonResolver } from "./chat/FinishReasonResolver.js";
 import { ToolResolution } from "./chat/ToolResolution.js";
+import { runVirtualizedPcc, translateMessagesForFm } from "./context/backend-adapter.js";
+import { resolveContextConfig } from "./context/config.js";
+import { ContextStore } from "./context/store.js";
+import { CachedTokenizer } from "./context/tokenizer.js";
+import { VirtualizedRunner } from "./context/virtualized-runner.js";
 import { AfmError } from "./errors/AfmError.js";
 import type { McpStdioClient } from "./mcp/McpClient.js";
 import { ChatCompletionRequest, type OpenAITool } from "./openai/index.js";
@@ -20,6 +25,8 @@ import { ToolCallHandler } from "./tools/ToolCallHandler.js";
 import { ChatRequestValidator } from "./validators/ChatRequestValidator.js";
 import { VERSION } from "./version.js";
 
+const contextCleanup = new WeakMap<Hono, () => void>();
+
 export interface AppConfig {
   /** Bearer token clients must present. Set to null/undefined to disable auth. */
   token?: string | null;
@@ -27,14 +34,19 @@ export interface AppConfig {
   inference: InferenceService;
   /** Opt in to the SDK backend for requests using model `system`. */
   useSdkForSystem?: boolean;
-  /** Context-window override. Defaults to SDK-reported size for SDK, 4096 for PCC. */
+  /** Context-window override. Defaults to SDK-reported size for SDK, 32768 for PCC. */
   contextWindow?: number;
   /** Maximum number of recent user/assistant turns to retain during compaction (default 4). */
   contextMaxRecentTurns?: number;
   /** Default output-token reservation when max_tokens is omitted (default 512). */
   contextOutputReserve?: number;
   /** Pre-budget prompt compression mode (default "off"). */
-  contextCompression?: PromptCompressionMode;
+  contextCompression?: PromptCompressionMode | "ccr";
+  contextCacheDir?: string;
+  contextMaxRamMb?: number;
+  contextMaxDiskMb?: number;
+  contextWatermarkRatio?: number;
+  contextMaxInternalHops?: number;
   /** Optional set of MCP servers whose tools are injected when the client sent none. */
   mcpClients?: McpStdioClient[];
   /** Debug log function. */
@@ -44,6 +56,11 @@ export interface AppConfig {
 export function createApp(config: AppConfig): Hono {
   const app = new Hono();
   const debug = config.debug ?? (() => {});
+  const contextConfig = resolveContextConfig(config);
+  const contextStore = new ContextStore(contextConfig);
+  const contextRunner = new VirtualizedRunner(contextStore, contextConfig);
+  const cachedTokenizer = new CachedTokenizer();
+  contextCleanup.set(app, () => contextRunner.close());
 
   // MARK: - Bearer auth
   app.use("*", async (c, next) => {
@@ -116,7 +133,7 @@ export function createApp(config: AppConfig): Hono {
           object: "model",
           created: 1719792000,
           owned_by: "apple",
-          context_window: config.contextWindow ?? 4096,
+          context_window: config.contextWindow ?? 32768,
           supported_parameters: sharedParams,
           unsupported_parameters: unsupported,
           notes:
@@ -204,17 +221,130 @@ export function createApp(config: AppConfig): Hono {
     const resolved = ToolResolution.resolve(request.tools ?? null, mcpTools);
     const effectiveTools = resolved.tools ?? undefined;
 
+    const strategy = request.x_context_strategy ?? "compact";
+    if (strategy === "virtualize") {
+      if (backend !== "privateCloudCompute") {
+        return c.json(
+          {
+            error: {
+              message: "The virtualize context strategy currently requires the PCC backend.",
+              type: "invalid_request_error",
+            },
+          },
+          400,
+        );
+      }
+      let virtual: ReturnType<VirtualizedRunner["prepare"]>;
+      try {
+        virtual = contextRunner.prepare(request.messages, effectiveTools ?? []);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        debug(`virtualized context preparation failed: ${message}`);
+        return c.json({ error: { message, type: "invalid_request_error" } }, 400);
+      }
+      const virtualMessages = virtual.messages.map((message) => {
+        if (message.role !== "system") return message;
+        const sections = [typeof message.content === "string" ? message.content : ""];
+        if (effectiveTools?.length) {
+          sections.push(
+            ToolCallHandler.buildOutputFormatInstructions(
+              virtual.tools.map((tool) => tool.function.name),
+            ),
+          );
+          sections.push(
+            ToolCallHandler.buildFallbackPrompt(
+              virtual.tools.map((tool) => ({
+                name: tool.function.name,
+                description: tool.function.description,
+                parametersJSON: tool.function.parameters
+                  ? JSON.stringify(tool.function.parameters)
+                  : undefined,
+              })),
+            ),
+          );
+        }
+        if (request.response_format?.type === "json_object")
+          sections.push("Respond with valid JSON only, without markdown fences.");
+        if (request.response_format?.type === "json_schema")
+          sections.push(
+            `Respond with JSON matching this schema: ${JSON.stringify(request.response_format.json_schema.schema)}`,
+          );
+        return { ...message, content: sections.filter(Boolean).join("\n\n") };
+      });
+      const translated = translateMessagesForFm(virtualMessages);
+      let contextTokens: number;
+      try {
+        contextTokens = await cachedTokenizer.count(translated.prompt, translated.instructions);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        debug(`virtualized token counting failed: ${message}`);
+        return c.json({ error: { message, type: "invalid_request_error" } }, 400);
+      }
+      const outputReserve =
+        request.x_context_output_reserve ?? request.max_tokens ?? contextConfig.outputReserve;
+      if (contextTokens + outputReserve > contextConfig.contextWindow) {
+        return c.json(
+          {
+            error: {
+              message: `Request context exceeds the virtualized input budget (${contextTokens} tokens).`,
+              type: "invalid_request_error",
+            },
+          },
+          400,
+        );
+      }
+      const virtualModel = route.model;
+      debug(
+        `virtualized context: compacted=${virtual.compactedMessages}, tools=${virtual.tools.length}, tokens=${contextTokens}`,
+      );
+      const answer = await runVirtualizedPcc(virtualMessages, virtualModel, c.req.raw.signal, {
+        temperature: request.temperature,
+        maxTokens: request.max_tokens,
+        seed: request.seed,
+      });
+      const completionTokens = await cachedTokenizer.count(answer);
+      return c.json({
+        id: `chatcmpl-${cryptoRandomId()}`,
+        object: "chat.completion",
+        created: Math.floor(Date.now() / 1000),
+        model: virtualModel,
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: "assistant",
+              content: cleanVirtualContent(
+                answer,
+                request.response_format?.type === "json_object" ||
+                  request.response_format?.type === "json_schema",
+              ),
+            },
+            finish_reason: "stop",
+            logprobs: null,
+          },
+        ],
+        usage: {
+          prompt_tokens: contextTokens,
+          completion_tokens: completionTokens,
+          total_tokens: contextTokens + completionTokens,
+        },
+      });
+    }
+
     // Prepare and budget the full folded context before opening an inference session.
     let prepared: Awaited<ReturnType<typeof prepareBudgetedContext>>;
     try {
       const contextWindow =
-        config.contextWindow ?? (backend === "onDevice" ? config.inference.contextSize : 4096);
+        config.contextWindow ?? (backend === "onDevice" ? config.inference.contextSize : 32768);
       const outputReserve =
         request.x_context_output_reserve ??
         request.max_tokens ??
         config.contextOutputReserve ??
         512;
-      const compression = request.x_context_compression ?? config.contextCompression ?? "off";
+      const compression: PromptCompressionMode =
+        request.x_context_compression === "ccr" || config.contextCompression === "ccr"
+          ? "off"
+          : (request.x_context_compression ?? config.contextCompression ?? "off");
       const compressed = compressMessages(request.messages, compression);
       if (compressed.stats.messagesChanged > 0) {
         debug(
@@ -229,7 +359,7 @@ export function createApp(config: AppConfig): Hono {
         contextWindow,
         outputReserve,
         maxRecentTurns: request.x_context_max_turns ?? config.contextMaxRecentTurns,
-        strategy: request.x_context_strategy ?? "compact",
+        strategy: request.x_context_strategy === "none" ? "none" : "compact",
         countTokens:
           backend === "onDevice"
             ? (prompt, instructions) => config.inference.tokenCountForPrompt(prompt, instructions)
@@ -519,6 +649,15 @@ export function createApp(config: AppConfig): Hono {
   });
 
   return app;
+}
+
+export function closeAppContext(app: Hono): void {
+  contextCleanup.get(app)?.();
+  contextCleanup.delete(app);
+}
+
+function cleanVirtualContent(content: string, wantsJson: boolean): string {
+  return wantsJson ? JSONFenceStripper.strip(content) : content;
 }
 
 function cryptoRandomId(): string {

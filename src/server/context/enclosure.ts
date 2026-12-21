@@ -1,0 +1,77 @@
+import type { OpenAITool } from "../openai/index.js";
+import type { ContextStore } from "./store.js";
+
+export const INTERNAL_TOOLS = ["ccr_inspect", "memory_search"] as const;
+
+export class BoundaryEnclosure {
+  constructor(private readonly store: ContextStore) {}
+
+  definitions(): OpenAITool[] {
+    return [
+      {
+        type: "function",
+        function: {
+          name: "ccr_inspect",
+          description: "Retrieve an evicted context artifact by id and optional line range.",
+          parameters: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              start: { type: "integer" },
+              end: { type: "integer" },
+              query: { type: "string" },
+            },
+            required: ["id"],
+          },
+        },
+      },
+      {
+        type: "function",
+        function: {
+          name: "memory_search",
+          description: "Search earlier context artifacts for relevant details.",
+          parameters: {
+            type: "object",
+            properties: { query: { type: "string" } },
+            required: ["query"],
+          },
+        },
+      },
+    ];
+  }
+
+  execute(name: string, args: string): string {
+    let value: Record<string, unknown>;
+    try {
+      value = JSON.parse(args) as Record<string, unknown>;
+    } catch {
+      return "Invalid JSON arguments";
+    }
+    if (name === "memory_search") {
+      const query = typeof value.query === "string" ? value.query : "";
+      return JSON.stringify(
+        this.store
+          .search(query, 5)
+          .map(({ id, body, score }) => ({ id, body: body.slice(0, 1800), score })),
+      );
+    }
+    if (name !== "ccr_inspect" || typeof value.id !== "string")
+      return "Unknown internal tool or missing id";
+    const body = this.store.get(value.id);
+    if (!body) return `Artifact '${value.id}' is not available`;
+    const lines = body.split("\n");
+    const start = Number.isInteger(value.start) ? Math.max(1, Number(value.start)) : 1;
+    const end = Number.isInteger(value.end)
+      ? Math.min(lines.length, Number(value.end))
+      : Math.min(lines.length, start + 100);
+    const selected = lines.slice(start - 1, Math.max(start, end));
+    const query = typeof value.query === "string" ? value.query : "";
+    const filtered = query
+      ? selected.filter((line) => line.toLowerCase().includes(query.toLowerCase()))
+      : selected;
+    return filtered
+      .map((line, index) => `${start + index}: ${line}`)
+      .join("\n")
+      .slice(0, 12_000);
+  }
+}

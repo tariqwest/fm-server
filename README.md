@@ -70,10 +70,15 @@ const app = createApp({ inference, token: process.env.FM_SERVER_TOKEN });
 | `port` | `11434` | Listen port. |
 | `token` | `null` | Bearer token requirement; `null` or omitted disables authentication. |
 | `useSdkForSystem` | `false` | Route `system` requests through the on-device SDK instead of PCC model `system`. |
-| `contextWindow` | SDK-reported / `4096` for PCC | Override the selected backend's context window. |
+| `contextWindow` | SDK-reported / `32768` for PCC | Override the selected backend's context window. |
 | `contextMaxRecentTurns` | `4` | Recent user/assistant turns retained when compaction is needed. |
 | `contextOutputReserve` | `512` | Output tokens reserved when `max_tokens` is not provided. |
 | `contextCompression` | `off` | Pre-budget prompt compression: `off`, `lite` (whitespace/duplicate cleanup), or `filler` (lite + filler phrasing removal). Override per request with `x_context_compression`. |
+| `contextCacheDir` | macOS `~/Library/Caches/fm-server` | Persistent CCR blobs and FTS index. Override with `FM_SERVER_CONTEXT_CACHE_DIR` or `XDG_CACHE_HOME`. |
+| `contextMaxRamMb` | `85` | Maximum in-memory artifact cache. |
+| `contextMaxDiskMb` | `300` | Maximum persistent artifact size; oldest artifacts are evicted first. |
+| `contextWatermarkRatio` | `0.68` | Reserved for high-watermark compaction policy. |
+| `contextMaxInternalHops` | `4` | Reserved for future intercepted retrieval/model hops. |
 | `mcpServers` | `[]` | Local stdio MCP servers whose tools are made available to requests. |
 | `debug` | no-op | Optional debug log callback. |
 
@@ -105,7 +110,7 @@ curl http://127.0.0.1:11434/v1/chat/completions \
 
 Set `"stream": true` for server-sent event responses. Supported request options include `temperature`, `max_tokens`, `seed`, `stream_options`, `tools`, `tool_choice`, and `response_format` (`json_object` or `json_schema`). Unsupported options and model IDs are rejected with `400`.
 
-Context budgeting is enabled by default. The server reserves `max_tokens` when supplied, otherwise 512 output tokens, and compacts older history to fit the remaining input budget while retaining the latest turn. Requests that still exceed the budget are rejected with `400`. PCC token usage is counted by `fm count-tokens` through `fm-serve-anywhere`; if counting fails, the request is rejected rather than falling back to an estimate. Configure `contextWindow` to a lower known-safe limit if appropriate. Per-request extensions: `x_context_strategy` (`compact` or `none`, default `compact`), `x_context_max_turns` (recent turns to retain), and `x_context_output_reserve` (output tokens reserved).
+Context budgeting is enabled by default. PCC advertises a 32,768-token window and reserves 6,000 output tokens for `virtualize`; regular requests reserve `max_tokens` when supplied, otherwise 512. PCC token usage is counted by `fm count-tokens` through `fm-serve-anywhere`; if counting fails, the request is rejected rather than falling back to an estimate. Per-request extensions: `x_context_strategy` (`compact`, `none`, or `virtualize`), `x_context_max_turns`, `x_context_output_reserve`, and `x_context_compression` (`off`, `lite`, `filler`, or `ccr`). `virtualize` is currently PCC-only and stores old context/tool outputs in a local SQLite FTS5-backed cache, applies deterministic CLI-output reductions, and proactively expands matching context. It makes a single PCC inference call: proxy-private retrieval-tool interception and streamed internal-hop keepalives are not enabled until the backend has an intercepted tool-call loop. The `ccr` compression label selects this virtualization-oriented handling and does not independently rewrite messages.
 
 ### Tool calling and MCP
 
