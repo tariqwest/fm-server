@@ -69,8 +69,8 @@ const app = createApp({ inference, token: process.env.FM_SERVER_TOKEN });
 | `host` | `127.0.0.1` | Bind address passed to the Node HTTP server. |
 | `port` | `11434` | Listen port. |
 | `token` | `null` | Bearer token requirement; `null` or omitted disables authentication. |
-| `useSdkForSystem` | `false` | Route `system` requests through the on-device SDK instead of PCC model `system`. |
-| `contextWindow` | SDK-reported / `32768` for PCC | Override the selected backend's context window. |
+| `useSdkForSystem` | `false` | Route `system` requests through the on-device SDK instead of the `fm-serve` backend. |
+| `contextWindow` | SDK-reported / `32768` for `fm-serve` | Override the selected backend's context window. |
 | `contextMaxRecentTurns` | `4` | Recent user/assistant turns retained when compaction is needed. |
 | `contextOutputReserve` | `512` | Output tokens reserved when `max_tokens` is not provided. |
 | `contextCompression` | `off` | Pre-budget prompt compression: `off`, `lite` (whitespace/duplicate cleanup), or `filler` (lite + filler phrasing removal). Override per request with `x_context_compression`. |
@@ -84,9 +84,9 @@ const app = createApp({ inference, token: process.env.FM_SERVER_TOKEN });
 
 ## Inference backends
 
-The accepted model IDs are `system` and `pcc`. Both route to FM Serve from Apple's FM binary' (`fm-serve-anywhere` -- a wrapper used to expose `fm serve` outside of Apple's official Terminal.app) by default, forwarding each request to its matching underlying model (`model: "system"` or `model: "pcc"`); the model ID is preserved in API responses. Set `useSdkForSystem: true` in `startServer` or `createApp` to route `system` requests through the in-process `javascript-apple-fm-sdk` on-device backend. `pcc` always uses PCC.
+The accepted model IDs are `system` and `pcc`. Both use the `fm-serve` backend (`fm-serve-anywhere`, which exposes `fm serve` outside Apple's official Terminal.app) by default, forwarding each request to its matching underlying model (`system` or `pcc`); the requested model ID is preserved in API responses. Set `useSdkForSystem: true` in `startServer` or `createApp` to route `system` requests through the in-process `javascript-apple-fm-sdk` on-device backend. The `pcc` model runs on Apple's Private Cloud Compute service.
 
-The PCC implementation uses `fm-serve-anywhere` and the macOS Foundation Models service. PCC availability requires macOS 27 or later and user signed-in to icloud Apple Intelligence turned on.
+The `fm-serve` backend uses `fm-serve-anywhere` and Apple's `fm` command. Its `pcc` model invokes Apple's Private Cloud Compute service; that model requires macOS 27 or later, Apple Intelligence, and an eligible signed-in account.
 
 ## HTTP API
 
@@ -110,7 +110,7 @@ curl http://127.0.0.1:11434/v1/chat/completions \
 
 Set `"stream": true` for server-sent event responses. Supported request options include `temperature`, `max_tokens`, `seed`, `stream_options`, `tools`, `tool_choice`, and `response_format` (`json_object` or `json_schema`). Unsupported options and model IDs are rejected with `400`.
 
-Context budgeting is enabled by default. PCC advertises a 32,768-token window and reserves 6,000 output tokens for `virtualize`; regular requests reserve `max_tokens` when supplied, otherwise 512. PCC token usage is counted by `fm count-tokens` through `fm-serve-anywhere`; if counting fails, the request is rejected rather than falling back to an estimate. Per-request extensions: `x_context_strategy` (`compact`, `none`, or `virtualize`), `x_context_max_turns`, `x_context_output_reserve`, and `x_context_compression` (`off`, `lite`, `filler`, or `ccr`). `virtualize` is currently PCC-only and stores old context/tool outputs in a local SQLite FTS5-backed cache, applies deterministic CLI-output reductions, and proactively expands matching context. It makes a single PCC inference call: proxy-private retrieval-tool interception and streamed internal-hop keepalives are not enabled until the backend has an intercepted tool-call loop. The `ccr` compression label selects this virtualization-oriented handling and does not independently rewrite messages.
+Context budgeting is enabled by default. The `pcc` model advertises a 32,768-token window and reserves 6,000 output tokens for `virtualize`; regular requests reserve `max_tokens` when supplied, otherwise 512. `fm-serve` token usage is counted by `fm count-tokens`; if counting fails, the request is rejected rather than falling back to an estimate. Per-request extensions: `x_context_strategy` (`compact`, `none`, or `virtualize`), `x_context_max_turns`, `x_context_output_reserve`, and `x_context_compression` (`off`, `lite`, `filler`, or `ccr`). `virtualize` currently requires the `fm-serve` backend and stores old context/tool outputs in a local SQLite FTS5-backed cache, applies deterministic CLI-output reductions, and proactively expands matching context. It makes a single `fm-serve` inference call: proxy-private retrieval-tool interception and streamed internal-hop keepalives are not enabled until the backend has an intercepted tool-call loop. The `ccr` compression label selects this virtualization-oriented handling and does not independently rewrite messages.
 
 ### Tool calling and MCP
 

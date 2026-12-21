@@ -8,7 +8,7 @@ import { streamSSE } from "hono/streaming";
 import { ModelBackend } from "./backend/ModelBackend.js";
 import { FinishReason, FinishReasonResolver } from "./chat/FinishReasonResolver.js";
 import { ToolResolution } from "./chat/ToolResolution.js";
-import { runVirtualizedPcc, translateMessagesForFm } from "./context/backend-adapter.js";
+import { runVirtualizedFmServe, translateMessagesForFm } from "./context/backend-adapter.js";
 import { resolveContextConfig } from "./context/config.js";
 import { ContextStore } from "./context/store.js";
 import { CachedTokenizer } from "./context/tokenizer.js";
@@ -34,7 +34,7 @@ export interface AppConfig {
   inference: InferenceService;
   /** Opt in to the SDK backend for requests using model `system`. */
   useSdkForSystem?: boolean;
-  /** Context-window override. Defaults to SDK-reported size for SDK, 32768 for PCC. */
+  /** Context-window override. Defaults to SDK-reported size for SDK, 32768 for fm-serve. */
   contextWindow?: number;
   /** Maximum number of recent user/assistant turns to retain during compaction (default 4). */
   contextMaxRecentTurns?: number;
@@ -124,8 +124,8 @@ export function createApp(config: AppConfig): Hono {
           supported_parameters: sharedParams,
           unsupported_parameters: unsupported,
           notes:
-            "Apple Foundation Models system model. Routed to fm-serve-anywhere model 'system' " +
-            "through PCC by default, or on-device via javascript-apple-fm-sdk when useSdkForSystem is enabled. " +
+"Apple Foundation Models system model. Routed to fm-serve-anywhere model 'system' " +
+            "through the fm-serve backend by default, or on-device via javascript-apple-fm-sdk when useSdkForSystem is enabled. " +
             "Unsupported parameters are rejected with 400 when present (except n=1 and logprobs=false).",
         },
         {
@@ -137,8 +137,8 @@ export function createApp(config: AppConfig): Hono {
           supported_parameters: sharedParams,
           unsupported_parameters: unsupported,
           notes:
-            "Apple Private Cloud Compute model via fm CLI (fm-serve-anywhere model 'pcc'). " +
-            "Runs inference on Apple's private cloud infrastructure.",
+"The `pcc` model on the fm-serve backend, invoked via fm-serve-anywhere and Apple's fm CLI. " +
+            "Runs inference on Apple's Private Cloud Compute infrastructure.",
         },
       ],
     });
@@ -223,11 +223,11 @@ export function createApp(config: AppConfig): Hono {
 
     const strategy = request.x_context_strategy ?? "compact";
     if (strategy === "virtualize") {
-      if (backend !== "privateCloudCompute") {
+      if (backend !== "fmServe") {
         return c.json(
           {
             error: {
-              message: "The virtualize context strategy currently requires the PCC backend.",
+              message: "The virtualize context strategy currently requires the fm-serve backend.",
               type: "invalid_request_error",
             },
           },
@@ -297,7 +297,7 @@ export function createApp(config: AppConfig): Hono {
       debug(
         `virtualized context: compacted=${virtual.compactedMessages}, tools=${virtual.tools.length}, tokens=${contextTokens}`,
       );
-      const answer = await runVirtualizedPcc(virtualMessages, virtualModel, c.req.raw.signal, {
+      const answer = await runVirtualizedFmServe(virtualMessages, virtualModel, c.req.raw.signal, {
         temperature: request.temperature,
         maxTokens: request.max_tokens,
         seed: request.seed,

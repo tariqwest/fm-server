@@ -213,7 +213,7 @@ export const AfmError = {
    * No-op for on-device.
    */
   reclassifyForBackend(e: AfmError, backend: ModelBackend): AfmError {
-    if (backend !== "privateCloudCompute") return e;
+    if (backend !== "fmServe") return e;
     if (e.kind === "unknown") {
       const trimmed = e.message.trim();
       return {

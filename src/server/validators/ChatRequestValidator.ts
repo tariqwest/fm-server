@@ -89,7 +89,7 @@ export const ChatRequestValidator = {
       case "invalidModel":
         return (
           `The model '${f.model}' does not exist. Available models: ` +
-          "'system' (PCC by default), 'pcc' (Private Cloud Compute)."
+          "'system' (fm-serve by default), 'pcc' (fm-serve model)."
         );
     }
   },

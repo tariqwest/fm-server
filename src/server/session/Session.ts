@@ -1,6 +1,6 @@
 // ============================================================================
 // Session.ts — Per-request session wrapper. Dispatches to either the on-device
-// InferenceService (javascript-apple-fm-sdk) or PccInferenceService (fm-serve-anywhere) based on
+// InferenceService (javascript-apple-fm-sdk) or FmServeInferenceService (fm-serve-anywhere) based on
 // the requested ModelBackend.
 // ============================================================================
 
@@ -12,7 +12,7 @@ import {
   type InferenceRespondResult,
   type InferenceStreamEvent,
 } from "../sdk/InferenceService.js";
-import { PccInferenceService } from "../pcc/PccInferenceService.js";
+import { FmServeInferenceService } from "../fm-serve/FmServeInferenceService.js";
 
 export interface SessionOptions {
   temperature?: number;
@@ -37,8 +37,8 @@ export class Session {
     instructions?: string,
     model: ModelID = backend === "onDevice" ? "system" : "pcc",
   ): Session {
-    if (backend === "privateCloudCompute") {
-      // PCC sessions don't use the javascript-apple-fm-sdk LanguageModelSession.
+    if (backend === "fmServe") {
+      // fm-serve requests don't use the javascript-apple-fm-sdk LanguageModelSession.
       // fm-serve-anywhere drives fm serve / fm CLI per-call.
       return new Session(null, null, backend, instructions, model);
     }
@@ -52,8 +52,8 @@ export class Session {
   }
 
   async respond(prompt: string, options?: SessionOptions): Promise<SessionRespondResult> {
-    if (this.backend === "privateCloudCompute") {
-      return PccInferenceService.respond(prompt, this.instructions, this.model, options);
+    if (this.backend === "fmServe") {
+      return FmServeInferenceService.respond(prompt, this.instructions, this.model, options);
     }
     return this.inference!.respond(this.sdkSession!, prompt, options);
   }
@@ -63,8 +63,8 @@ export class Session {
     options?: SessionOptions,
     signal?: AbortSignal,
   ): AsyncGenerator<InferenceStreamEvent, void, void> {
-    if (this.backend === "privateCloudCompute") {
-      yield* PccInferenceService.stream(prompt, this.instructions, this.model, options, signal);
+    if (this.backend === "fmServe") {
+      yield* FmServeInferenceService.stream(prompt, this.instructions, this.model, options, signal);
       return;
     }
     yield* this.inference!.stream(this.sdkSession!, prompt, options, signal);

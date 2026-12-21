@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { countTokens } from "fm-serve-anywhere";
+import { countTokens as countFmServeTokens } from "fm-serve-anywhere";
 
 export class CachedTokenizer {
   private readonly counts = new Map<string, number>();
@@ -17,7 +17,7 @@ export class CachedTokenizer {
       this.counts.set(key, cached);
       return cached;
     }
-    const result = await countTokens(text, instructions ? { instructions } : undefined);
+    const result = await countFmServeTokens(text, instructions ? { instructions } : undefined);
     this.counts.set(key, result.count);
     if (this.counts.size > this.maxEntries) {
       const oldestKey = this.counts.keys().next().value;

@@ -25,7 +25,7 @@ export interface BudgetedContext extends PreparedSession {
 
 const SUMMARY_MAX_CHARS = 1200;
 
-export async function countPccTokens(prompt: string, instructions?: string): Promise<number> {
+export async function countFmServeTokens(prompt: string, instructions?: string): Promise<number> {
   const result = await fmCountTokens(prompt, instructions ? { instructions } : undefined);
   return result.count;
 }
@@ -34,7 +34,7 @@ export async function countPccTokens(prompt: string, instructions?: string): Pro
 export async function prepareBudgetedContext(
   options: ContextBudgetOptions,
 ): Promise<BudgetedContext> {
-  const count = options.countTokens ?? countPccTokens;
+  const count = options.countTokens ?? countFmServeTokens;
   if (!Number.isInteger(options.contextWindow) || options.contextWindow <= 0) {
     throw new Error("Context window must be a positive integer");
   }

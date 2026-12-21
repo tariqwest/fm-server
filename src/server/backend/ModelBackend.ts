@@ -1,21 +1,21 @@
 // ============================================================================
-// ModelBackend.ts — On-device vs Private Cloud Compute routing.
+// ModelBackend.ts — On-device SDK vs fm-serve backend routing.
 // Pure, no FoundationModels dependency. The Swift helper does the actual
 // dispatch; this type just records the user's choice and parses model-id
 // strings into one of the two backends.
 // ============================================================================
 
-export type ModelBackend = "onDevice" | "privateCloudCompute";
+export type ModelBackend = "onDevice" | "fmServe";
 export type ModelID = "system" | "pcc";
 
 export interface ModelRoute {
   backend: ModelBackend;
-  /** Underlying model ID to send to the selected backend (including PCC). */
+  /** Underlying model ID to send to the selected backend (`system` or `pcc`). */
   model: ModelID;
 }
 
 export const ModelBackend = {
-  default: "privateCloudCompute" as ModelBackend,
+  default: "fmServe" as ModelBackend,
 
   /** Normalize a supported model ID, or null when it is not accepted. */
   normalizeModelID(model: string | null | undefined): ModelID | null {
@@ -30,12 +30,12 @@ export const ModelBackend = {
 
   /**
    * Resolve both the implementation backend and the underlying model ID.
-   * PCC requests preserve the requested model ID (`system` vs `pcc`).
+   * fm-serve requests preserve the requested model ID (`system` vs `pcc`).
    */
   resolveRoute(model: string | null | undefined, useSdkForSystem = false): ModelRoute {
     const id = ModelBackend.normalizeModelID(model) ?? "pcc";
     const backend: ModelBackend =
-      id === "system" && useSdkForSystem ? "onDevice" : "privateCloudCompute";
+      id === "system" && useSdkForSystem ? "onDevice" : "fmServe";
     return { backend, model: id };
   },
 
@@ -44,7 +44,7 @@ export const ModelBackend = {
   },
 
   displayLabel(b: ModelBackend): string {
-    return b === "onDevice" ? "on-device" : "Private Cloud Compute";
+    return b === "onDevice" ? "on-device" : "fm-serve";
   },
 
   /** Compatibility helper: model IDs are not backend selections. */

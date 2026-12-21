@@ -42,7 +42,7 @@ function text(message: OpenAIMessage): string {
   return "";
 }
 
-export async function runVirtualizedPcc(
+export async function runVirtualizedFmServe(
   messages: OpenAIMessage[],
   model: FmModel,
   signal?: AbortSignal,

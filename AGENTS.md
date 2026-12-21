@@ -8,8 +8,8 @@ Guide for AI agents working in this repository.
 
 Two inference backends:
 
-- **`system`** — Private Cloud Compute by default; optionally the in-process `javascript-apple-fm-sdk` backend when configured with `useSdkForSystem: true`.
-- **`pcc`** — Private Cloud Compute via `fm-serve-anywhere`; always uses PCC.
+- **`fm-serve`** — Default route for both model IDs, `system` and `pcc`; provided by `fm-serve-anywhere`. The `pcc` model runs on Private Cloud Compute.
+- **On-device SDK** — Optional route for `system` when configured with `useSdkForSystem: true`.
 
 - **Repo:** https://github.com/tariqwest/fm-server
 - **Package name:** `fm-server` (version in `package.json`)
@@ -23,7 +23,7 @@ src/server/
     server.ts     @hono/node-server bootstrap (startServer)
     session/      Backend-dispatching session wrapper
     sdk/          javascript-apple-fm-sdk adapter (InferenceService, ModelProvider, …)
-    pcc/          fm-serve-anywhere adapter (PccInferenceService)
+    fm-serve/     fm-serve-anywhere adapter (FmServeInferenceService)
     mcp/          stdio MCP tool injection
     validators/   Request validation (model acceptance, unsupported params)
     errors/       AfmError taxonomy → OpenAI wire format
@@ -39,8 +39,8 @@ HTTP request
        ├─ onDevice:
        │    → InferenceService.respond() | .stream()
        │    → javascript-apple-fm-sdk LanguageModelSession
-       └─ privateCloudCompute:
-            → PccInferenceService.respond() | .stream()
+       └─ fmServe:
+            → FmServeInferenceService.respond() | .stream()
             → fm-serve-anywhere → fm serve / /usr/bin/fm CLI
   → Session.close()
 ```
@@ -53,7 +53,7 @@ HTTP request
 ### Streaming
 
 - **On-device:** `javascript-apple-fm-sdk` `streamResponse()` yields cumulative snapshots. `InferenceService.stream()` converts to deltas via `snapshot.slice(prev.length)` before emitting SSE chunks.
-- **PCC:** `fm-serve-anywhere`'s `respond()` with `stream: true` yields incremental text chunks directly.
+- **fm-serve:** `fm-serve-anywhere`'s `respond()` with `stream: true` yields incremental text chunks directly.
 
 ## Directory map
 
@@ -64,7 +64,7 @@ HTTP request
 | `src/server/index.ts` | Public exports (also `package.json` main) |
 | `src/server/version.ts` | Package version (single source of truth from `package.json`) |
 | `src/server/sdk/` | On-device SDK adapter layer (javascript-apple-fm-sdk) |
-| `src/server/pcc/PccInferenceService.ts` | PCC adapter (fm-serve-anywhere) |
+| `src/server/fm-serve/FmServeInferenceService.ts` | `fm-serve` adapter (fm-serve-anywhere) |
 | `src/server/session/Session.ts` | Backend-dispatching session wrapper |
 | `src/server/session/ContextManager.ts` | Message folding → instructions + prompt |
 | `src/server/validators/ChatRequestValidator.ts` | Model/param validation |
@@ -127,7 +127,7 @@ HTTP e2e tests call `isNativeAvailable()` from `javascript-apple-fm-sdk` and ski
 - **TypeScript** — strict mode, `src/` → `dist/` mirroring
 - **Lint/format** — Biome (`pnpm run check`)
 - **Errors** — SDK errors flow through `SdkErrorMapper` → `AfmError` → OpenAI JSON envelope
-- **Model IDs** — `system` and `pcc` use PCC by default; `system` may opt into the on-device SDK; others rejected with 400
+- **Model IDs and routes** — `system` and `pcc` use `fm-serve` by default; `system` may opt into the on-device SDK; others are rejected with 400
 - Do not add CLI subcommands or general-purpose CLI features; this repository is focused on the server/API interface.
 
 ## SDK error → HTTP status
@@ -153,7 +153,7 @@ HTTP e2e tests call `isNativeAvailable()` from `javascript-apple-fm-sdk` and ski
 | OpenAI request schema | `src/server/openai/index.ts` |
 | Validation rules | `src/server/validators/ChatRequestValidator.ts` |
 | On-device inference | `src/server/sdk/InferenceService.ts` |
-| PCC inference | `src/server/pcc/PccInferenceService.ts` |
+| fm-serve inference | `src/server/fm-serve/FmServeInferenceService.ts` |
 | SDK error mapping | `src/server/sdk/SdkErrorMapper.ts` |
 | MCP tool injection | `src/server/mcp/McpClient.ts`, `src/server/app.ts` |
 

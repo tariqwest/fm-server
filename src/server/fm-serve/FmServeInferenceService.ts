@@ -1,5 +1,5 @@
 // ============================================================================
-// PccInferenceService.ts — Adapter for Private Cloud Compute inference via
+// FmServeInferenceService.ts — Adapter for the fm-serve inference route via
 // fm-serve-anywhere. Wraps fm-serve-anywhere's respond() and streaming respond() into the same
 // InferenceRespondResult / InferenceStreamEvent shapes used by the on-device
 // InferenceService so that Session and app.ts can treat both backends uniformly.
@@ -9,19 +9,19 @@ import { type FmModel, countTokens as fmCountTokens, respond as fmRespond } from
 import { FinishReason, FinishReasonResolver } from "../chat/FinishReasonResolver.js";
 import type { InferenceRespondResult, InferenceStreamEvent } from "../sdk/InferenceService.js";
 
-export interface PccRespondOptions {
+export interface FmServeRespondOptions {
   temperature?: number;
   maxTokens?: number;
   seed?: number;
 }
 
-export interface PccInferenceClient {
+export interface FmServeInferenceClient {
   respond: typeof fmRespond;
   countTokens: typeof fmCountTokens;
 }
 
-export function createPccInferenceService(
-  client: PccInferenceClient = { respond: fmRespond, countTokens: fmCountTokens },
+export function createFmServeInferenceService(
+  client: FmServeInferenceClient = { respond: fmRespond, countTokens: fmCountTokens },
 ) {
   async function countTokens(text: string, instructions?: string): Promise<number> {
     const result = await client.countTokens(text, instructions ? { instructions } : undefined);
@@ -33,7 +33,7 @@ export function createPccInferenceService(
       prompt: string,
       instructions: string | undefined,
       model: FmModel,
-      options?: PccRespondOptions,
+      options?: FmServeRespondOptions,
     ): Promise<InferenceRespondResult> {
       const result = await client.respond(prompt, {
         model,
@@ -68,7 +68,7 @@ export function createPccInferenceService(
       prompt: string,
       instructions: string | undefined,
       model: FmModel,
-      options?: PccRespondOptions,
+      options?: FmServeRespondOptions,
       signal?: AbortSignal,
     ): AsyncGenerator<InferenceStreamEvent, void, void> {
       const chunks = client.respond(prompt, {
@@ -112,4 +112,4 @@ export function createPccInferenceService(
   };
 }
 
-export const PccInferenceService = createPccInferenceService();
+export const FmServeInferenceService = createFmServeInferenceService();

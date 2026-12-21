@@ -78,7 +78,7 @@ export async function startServer(opts: StartOptions): Promise<RunningServer> {
   return new Promise<RunningServer>((resolve) => {
     const server: ServerType = serve({ fetch: app.fetch, port, hostname }, () => {
       debug(
-        `fm-server listening on http://${hostname}:${port} (backend: ${opts.useSdkForSystem ? "javascript-apple-fm-sdk for system, PCC otherwise" : "Private Cloud Compute"})`,
+        `fm-server listening on http://${hostname}:${port} (backend: ${opts.useSdkForSystem ? "javascript-apple-fm-sdk for system, PCC otherwise" : "fm-serve"})`,
       );
       resolve({
         stop: () =>
