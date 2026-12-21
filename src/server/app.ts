@@ -128,7 +128,7 @@ export function createApp(config: AppConfig): Hono {
           supported_parameters: sharedParams,
           unsupported_parameters: unsupported,
           notes:
-"Apple Foundation Models system model. Routed to fm-serve-anywhere model 'system' " +
+            "Apple Foundation Models system model. Routed to fm-serve-anywhere model 'system' " +
             "through the fm-serve backend by default, or on-device via javascript-apple-fm-sdk when useSdkForSystem is enabled. " +
             "Unsupported parameters are rejected with 400 when present (except n=1 and logprobs=false).",
         },
@@ -141,7 +141,7 @@ export function createApp(config: AppConfig): Hono {
           supported_parameters: sharedParams,
           unsupported_parameters: unsupported,
           notes:
-"The `pcc` model on the fm-serve backend, invoked via fm-serve-anywhere and Apple's fm CLI. " +
+            "The `pcc` model on the fm-serve backend, invoked via fm-serve-anywhere and Apple's fm CLI. " +
             "Runs inference on Apple's Private Cloud Compute infrastructure.",
         },
       ],
@@ -326,7 +326,10 @@ export function createApp(config: AppConfig): Hono {
       }
       const contextWindow = config.contextWindow ?? 4096;
       const outputReserve =
-        request.x_context_output_reserve ?? request.max_tokens ?? config.contextOutputReserve ?? 512;
+        request.x_context_output_reserve ??
+        request.max_tokens ??
+        config.contextOutputReserve ??
+        512;
       if (contextTokens + outputReserve > contextWindow) {
         return c.json(
           {
@@ -342,49 +345,68 @@ export function createApp(config: AppConfig): Hono {
       debug(
         `virtualized context: compacted=${virtual.compactedMessages}, tools=${virtual.tools.length}, tokens=${contextTokens}`,
       );
-      const answer = await runVirtualizedFmServe(virtualMessages, virtualModel, c.req.raw.signal, {
-        temperature: request.temperature,
-        maxTokens: request.max_tokens,
-        seed: request.seed,
-      });
-      const calls = request.tools?.length ? ToolCallHandler.detectToolCall(answer) : null;
-      const completionTokens = await cachedTokenizer.count(answer);
-      return c.json({
-        id: `chatcmpl-${cryptoRandomId()}`,
-        object: "chat.completion",
-        created: Math.floor(Date.now() / 1000),
-        model: virtualModel,
-        choices: [
+      try {
+        const answer = await runVirtualizedFmServe(
+          virtualMessages,
+          virtualModel,
+          c.req.raw.signal,
           {
-            index: 0,
-            message: calls?.length
-              ? {
-                  role: "assistant",
-                  content: null,
-                  tool_calls: calls.map((call) => ({
-                    id: call.id,
-                    type: "function",
-                    function: { name: call.name, arguments: call.argumentsString },
-                  })),
-                }
-              : {
-                  role: "assistant",
-                  content: cleanVirtualContent(
-                    ToolCallHandler.stripToolCallJSON(answer),
-                    request.response_format?.type === "json_object" ||
-                      request.response_format?.type === "json_schema",
-                  ),
-                },
-            finish_reason: calls?.length ? "tool_calls" : "stop",
-            logprobs: null,
+            temperature: request.temperature,
+            maxTokens: request.max_tokens,
+            seed: request.seed,
           },
-        ],
-        usage: {
-          prompt_tokens: contextTokens,
-          completion_tokens: completionTokens,
-          total_tokens: contextTokens + completionTokens,
-        },
-      });
+        );
+        const calls = request.tools?.length ? ToolCallHandler.detectToolCall(answer) : null;
+        const completionTokens = await cachedTokenizer.count(answer);
+        return c.json({
+          id: `chatcmpl-${cryptoRandomId()}`,
+          object: "chat.completion",
+          created: Math.floor(Date.now() / 1000),
+          model: virtualModel,
+          choices: [
+            {
+              index: 0,
+              message: calls?.length
+                ? {
+                    role: "assistant",
+                    content: null,
+                    tool_calls: calls.map((call) => ({
+                      id: call.id,
+                      type: "function",
+                      function: { name: call.name, arguments: call.argumentsString },
+                    })),
+                  }
+                : {
+                    role: "assistant",
+                    content: cleanVirtualContent(
+                      ToolCallHandler.stripToolCallJSON(answer),
+                      request.response_format?.type === "json_object" ||
+                        request.response_format?.type === "json_schema",
+                    ),
+                  },
+              finish_reason: calls?.length ? "tool_calls" : "stop",
+              logprobs: null,
+            },
+          ],
+          usage: {
+            prompt_tokens: contextTokens,
+            completion_tokens: completionTokens,
+            total_tokens: contextTokens + completionTokens,
+          },
+        });
+      } catch (err) {
+        const classified = AfmError.classify(err);
+        debug(`virtualized completion error: ${AfmError.cliLabel(classified)}`);
+        return c.json(
+          {
+            error: {
+              message: AfmError.openAIMessage(classified),
+              type: AfmError.openAIType(classified),
+            },
+          },
+          AfmError.httpStatusCode(classified) as 400 | 429 | 500 | 503,
+        );
+      }
     }
 
     // Prepare and budget the full folded context before opening an inference session.
