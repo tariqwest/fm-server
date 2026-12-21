@@ -194,6 +194,22 @@ export const ModelsListResponse = z.object({
 });
 export type ModelsListResponse = z.infer<typeof ModelsListResponse>;
 
+// MARK: - Quota usage (/v1/quota-usage)
+
+export const QuotaUsageObject = z.object({
+  object: z.literal("quota_usage"),
+  model: z.enum(["system", "pcc"]),
+  status: z.enum(["available", "not_applicable", "unavailable"]),
+  usage: z.string(),
+});
+export type QuotaUsageObject = z.infer<typeof QuotaUsageObject>;
+
+export const QuotaUsageListResponse = z.object({
+  object: z.literal("list"),
+  data: z.array(QuotaUsageObject),
+});
+export type QuotaUsageListResponse = z.infer<typeof QuotaUsageListResponse>;
+
 // MARK: - Errors (the wire envelope)
 
 export const OpenAIError = z.object({

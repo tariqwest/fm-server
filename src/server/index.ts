@@ -14,6 +14,13 @@ export { ModelBackend } from "./backend/ModelBackend.js";
 export { ModelAvailability } from "./backend/ModelAvailability.js";
 export { AfmError } from "./errors/AfmError.js";
 export { Session, type SessionOptions, type SessionRespondResult } from "./session/Session.js";
+export {
+  createQuotaUsageService,
+  type FmServeQuotaClient,
+  type QuotaUsageEntry,
+  type QuotaUsageService,
+  type QuotaUsageStatus,
+} from "./quota/QuotaService.js";
 export { McpStdioClient } from "./mcp/McpClient.js";
 export {
   makeContext,

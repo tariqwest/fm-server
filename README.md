@@ -94,6 +94,7 @@ The `fm-serve` backend uses `fm-serve-anywhere` and Apple's `fm` command. Its `p
 | --- | --- | --- |
 | `GET` | `/health` | Unauthenticated liveness response with status, model ID, and package version. |
 | `GET` | `/v1/models` | Lists the supported model IDs and request parameters. |
+| `GET` | `/v1/quota-usage` | Reports per-model quota usage from `fm quota-usage`; optional `?model=system|pcc` filter. |
 | `POST` | `/v1/chat/completions` | OpenAI-compatible chat completions, including server-sent event streaming. |
 
 Example request (replace the token if authentication is enabled):
@@ -109,6 +110,24 @@ curl http://127.0.0.1:11434/v1/chat/completions \
 ```
 
 Set `"stream": true` for server-sent event responses. Supported request options include `temperature`, `max_tokens`, `seed`, `stream_options`, `tools`, `tool_choice`, and `response_format` (`json_object` or `json_schema`). Unsupported options and model IDs are rejected with `400`.
+
+Quota usage is available as an OpenAI-style list:
+
+```sh
+curl http://127.0.0.1:11434/v1/quota-usage?model=pcc \
+  -H 'Authorization: Bearer YOUR_TOKEN'
+```
+
+```json
+{
+  "object": "list",
+  "data": [
+    { "object": "quota_usage", "model": "pcc", "status": "available", "usage": "10%" }
+  ]
+}
+```
+
+`status` is `available`, `not_applicable` (for example the on-device model, which has no PCC quota), or `unavailable` (PCC needs an eligible Terminal-hosted context). Invalid model filters return `400`; a CLI failure returns `503` in the standard OpenAI error envelope. `getQuotaUsage()` from `fm-serve-anywhere` supplies the data, and the endpoint is protected by the same bearer-token authentication as the rest of `/v1`.
 
 Context budgeting is enabled by default. The `pcc` model advertises a 32,768-token window and reserves 6,000 output tokens for `virtualize`; regular requests reserve `max_tokens` when supplied, otherwise 512. `fm-serve` token usage is counted by `fm count-tokens`; if counting fails, the request is rejected rather than falling back to an estimate. Per-request extensions: `x_context_strategy` (`compact`, `none`, or `virtualize`), `x_context_max_turns`, `x_context_output_reserve`, and `x_context_compression` (`off`, `lite`, `filler`, or `ccr`). `virtualize` currently requires the `fm-serve` backend and stores old context/tool outputs in a local SQLite FTS5-backed cache, applies deterministic CLI-output reductions, and proactively expands matching context. It makes a single `fm-serve` inference call: proxy-private retrieval-tool interception and streamed internal-hop keepalives are not enabled until the backend has an intercepted tool-call loop. The `ccr` compression label selects this virtualization-oriented handling and does not independently rewrite messages.
 

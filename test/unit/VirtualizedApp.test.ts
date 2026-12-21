@@ -9,6 +9,8 @@ mock.module("fm-serve-anywhere", () => ({
     count: text.length + (options?.instructions?.length ?? 0),
   }),
   respond: async () => ({ text: "virtualized answer" }),
+  getQuotaUsage: async () => [],
+  fmServeAvailable: async () => [],
 }));
 
 const { closeAppContext, createApp } = await import("../../src/server/app.js");

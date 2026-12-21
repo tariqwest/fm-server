@@ -19,7 +19,7 @@ Two inference backends:
 
 ```
 src/server/
-    app.ts        Hono routes: /health, /v1/models, /v1/chat/completions
+    app.ts        Hono routes: /health, /v1/models, /v1/quota-usage, /v1/chat/completions
     server.ts     @hono/node-server bootstrap (startServer)
     session/      Backend-dispatching session wrapper
     sdk/          javascript-apple-fm-sdk adapter (InferenceService, ModelProvider, …)
@@ -65,6 +65,7 @@ HTTP request
 | `src/server/version.ts` | Package version (single source of truth from `package.json`) |
 | `src/server/sdk/` | On-device SDK adapter layer (javascript-apple-fm-sdk) |
 | `src/server/fm-serve/FmServeInferenceService.ts` | `fm-serve` adapter (fm-serve-anywhere) |
+| `src/server/quota/QuotaService.ts` | `fm quota-usage` adapter for `/v1/quota-usage` |
 | `src/server/session/Session.ts` | Backend-dispatching session wrapper |
 | `src/server/session/ContextManager.ts` | Message folding → instructions + prompt |
 | `src/server/validators/ChatRequestValidator.ts` | Model/param validation |
@@ -90,6 +91,7 @@ import {
   AfmError,
   ModelBackend,
   ModelAvailability,
+  createQuotaUsageService,
   McpStdioClient,
   makeContext,
   VERSION,
@@ -150,6 +152,7 @@ HTTP e2e tests call `isNativeAvailable()` from `javascript-apple-fm-sdk` and ski
 | Task | Where to edit |
 |------|---------------|
 | New HTTP route | `src/server/app.ts` |
+| Quota usage | `src/server/quota/QuotaService.ts` |
 | OpenAI request schema | `src/server/openai/index.ts` |
 | Validation rules | `src/server/validators/ChatRequestValidator.ts` |
 | On-device inference | `src/server/sdk/InferenceService.ts` |

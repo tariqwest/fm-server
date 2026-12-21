@@ -16,6 +16,7 @@ import { VirtualizedRunner } from "./context/virtualized-runner.js";
 import { AfmError } from "./errors/AfmError.js";
 import type { McpStdioClient } from "./mcp/McpClient.js";
 import { ChatCompletionRequest, type OpenAITool } from "./openai/index.js";
+import { type QuotaUsageService, createQuotaUsageService } from "./quota/QuotaService.js";
 import type { InferenceService } from "./sdk/InferenceService.js";
 import { prepareBudgetedContext } from "./session/ContextBudget.js";
 import { type PromptCompressionMode, compressMessages } from "./session/PromptCompressor.js";
@@ -49,6 +50,8 @@ export interface AppConfig {
   contextMaxInternalHops?: number;
   /** Optional set of MCP servers whose tools are injected when the client sent none. */
   mcpClients?: McpStdioClient[];
+  /** Quota usage provider; defaults to `fm quota-usage` via fm-serve-anywhere. */
+  quotaUsage?: QuotaUsageService;
   /** Debug log function. */
   debug?: (msg: string) => void;
 }
@@ -60,6 +63,7 @@ export function createApp(config: AppConfig): Hono {
   const contextStore = new ContextStore(contextConfig);
   const contextRunner = new VirtualizedRunner(contextStore, contextConfig);
   const cachedTokenizer = new CachedTokenizer();
+  const quotaUsage = config.quotaUsage ?? createQuotaUsageService();
   contextCleanup.set(app, () => contextRunner.close());
 
   // MARK: - Bearer auth
@@ -142,6 +146,44 @@ export function createApp(config: AppConfig): Hono {
         },
       ],
     });
+  });
+
+  // MARK: - GET /v1/quota-usage
+  app.get("/v1/quota-usage", async (c) => {
+    const rawModel = c.req.query("model");
+    const model = rawModel === undefined ? undefined : ModelBackend.normalizeModelID(rawModel);
+    if (rawModel !== undefined && model === null) {
+      return c.json(
+        {
+          error: {
+            message: "Parameter 'model' must be 'system' or 'pcc'.",
+            type: "invalid_request_error",
+            param: "model",
+          },
+        },
+        400,
+      );
+    }
+
+    try {
+      const rows = await quotaUsage.list(model ?? undefined);
+      return c.json({
+        object: "list",
+        data: rows.map((row) => ({ object: "quota_usage", ...row })),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      debug(`quota usage error: ${message}`);
+      return c.json(
+        {
+          error: {
+            message: `Quota usage is unavailable: ${message}`,
+            type: "server_error",
+          },
+        },
+        503,
+      );
+    }
   });
 
   // MARK: - POST /v1/chat/completions
