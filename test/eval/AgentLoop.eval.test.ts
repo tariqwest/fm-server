@@ -19,6 +19,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { fmServeAvailable } from "fm-serve-anywhere";
+import { describeModelQuota } from "../support/agent-eval/diagnostics.js";
 import {
   type AgentRunMetrics,
   runAgentScenario,
@@ -46,15 +47,32 @@ const caseFilter = process.env.FM_SERVER_EVAL_CASE;
 const model = (process.env.FM_SERVER_EVAL_MODEL ?? "pcc") as "system" | "pcc";
 
 const availability = requested ? await fmServeAvailable() : null;
-const modelAvailable = Boolean(
-  availability?.find((entry) => entry.model === model && entry.available),
-);
+const modelStatus = availability?.find((entry) => entry.model === model);
+const modelAvailable = modelStatus?.available === true;
+// Report why the run cannot start, plus quota detail: `fm-serve` only reports
+// a short reason, while /v1/quota-usage and the serve health payload explain
+// whether a quota is reached and when it resets.
+const skipReport =
+  requested && !modelAvailable
+    ? [
+        `Skipping live agent eval (${model}): ${trimPeriod(
+          modelStatus?.reason ?? "fm-serve did not report the model as available",
+        )}.`,
+        await describeModelQuota(model),
+      ].join("\n")
+    : null;
+if (skipReport) console.log(skipReport);
 const evalDescribe = modelAvailable ? describe : describe.skip;
 
 const scenarios = caseFilter ? [scenarioById(caseFilter)] : LIVE_SCENARIOS;
 
 function modeLabel(row: MatrixRow): string {
   return `${row.strategy}/${row.compression}`;
+}
+
+/** fm-serve reasons already end with a period; the report adds its own. */
+function trimPeriod(text: string): string {
+  return text.trim().replace(/\.+$/, "");
 }
 
 function turnTrace(result: AgentRunMetrics): string {
@@ -65,15 +83,6 @@ function turnTrace(result: AgentRunMetrics): string {
 
 evalDescribe("agent loop — live context matrix", () => {
   test("grades every scenario through every strategy and compression mode", async () => {
-    if (!requested) {
-      console.log("Set FM_SERVER_EVAL=1 to run the live agent-loop matrix.");
-      return;
-    }
-    if (!modelAvailable) {
-      console.log(`Skipped: fm-serve does not report '${model}' as available on this machine.`);
-      return;
-    }
-
     const rows = [
       [
         "case".padEnd(24),
@@ -191,7 +200,12 @@ evalDescribe("agent loop — live context matrix", () => {
     console.log(`Per-turn tokens (estimated->server)\n${traces.join("\n")}\n`);
     if (overflow.length > 0) console.log(`Overflow\n${overflow.join("\n")}\n`);
     if (gapNotes.length > 0) console.log(`Known gaps\n${gapNotes.join("\n")}\n`);
-    if (errors.length > 0) console.log(`Errors\n${errors.join("\n")}\n`);
+    if (errors.length > 0) {
+      console.log(`Errors\n${errors.join("\n")}\n`);
+      // Errors are usually quota exhaustion or throttling: attach the quota
+      // report so a failed live run explains itself.
+      console.log(`Quota context\n${await describeModelQuota(model)}\n`);
+    }
     if (failures.length > 0) console.log(`Misses\n${failures.join("\n")}\n`);
 
     if (strict) {
