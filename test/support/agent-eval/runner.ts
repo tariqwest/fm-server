@@ -140,12 +140,23 @@ async function postChat(
   app: ChatApp,
   body: Record<string, unknown>,
 ): Promise<{ status: number; json: Record<string, unknown> }> {
-  const response = await app.request("/v1/chat/completions", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  return { status: response.status, json: (await response.json()) as Record<string, unknown> };
+  const payload = JSON.stringify(body);
+  for (let attempt = 0; ; attempt += 1) {
+    const response = await app.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: payload,
+    });
+    const json = (await response.json().catch(() => ({
+      error: { message: `HTTP ${response.status}: expected a JSON response` },
+    }))) as Record<string, unknown>;
+    const error = json?.error as { message?: string } | undefined;
+    // Retry only transient throttling, not quota exhaustion or other failures.
+    if (response.status !== 429 || !/is rate limited/i.test(error?.message ?? "") || attempt >= 2) {
+      return { status: response.status, json };
+    }
+    await Bun.sleep(5_000 * 2 ** attempt);
+  }
 }
 
 interface ChoiceMessage {
