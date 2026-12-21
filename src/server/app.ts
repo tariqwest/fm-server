@@ -107,7 +107,7 @@ export function createApp(config: AppConfig): Hono {
           supported_parameters: sharedParams,
           unsupported_parameters: unsupported,
           notes:
-            "Apple Foundation Models system model. Routed to fm-access-pcc model 'system' " +
+            "Apple Foundation Models system model. Routed to fm-serve-anywhere model 'system' " +
             "through PCC by default, or on-device via javascript-apple-fm-sdk when useSdkForSystem is enabled. " +
             "Unsupported parameters are rejected with 400 when present (except n=1 and logprobs=false).",
         },
@@ -120,7 +120,7 @@ export function createApp(config: AppConfig): Hono {
           supported_parameters: sharedParams,
           unsupported_parameters: unsupported,
           notes:
-            "Apple Private Cloud Compute model via fm CLI (fm-access-pcc model 'pcc'). " +
+            "Apple Private Cloud Compute model via fm CLI (fm-serve-anywhere model 'pcc'). " +
             "Runs inference on Apple's private cloud infrastructure.",
         },
       ],

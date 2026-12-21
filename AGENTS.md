@@ -9,7 +9,7 @@ Guide for AI agents working in this repository.
 Two inference backends:
 
 - **`system`** — Private Cloud Compute by default; optionally the in-process `javascript-apple-fm-sdk` backend when configured with `useSdkForSystem: true`.
-- **`pcc`** — Private Cloud Compute via `fm-access-pcc`; always uses PCC.
+- **`pcc`** — Private Cloud Compute via `fm-serve-anywhere`; always uses PCC.
 
 - **Repo:** https://github.com/tariqwest/fm-server
 - **Package name:** `fm-server` (version in `package.json`)
@@ -23,7 +23,7 @@ src/server/
     server.ts     @hono/node-server bootstrap (startServer)
     session/      Backend-dispatching session wrapper
     sdk/          javascript-apple-fm-sdk adapter (InferenceService, ModelProvider, …)
-    pcc/          fm-access-pcc adapter (PccInferenceService)
+    pcc/          fm-serve-anywhere adapter (PccInferenceService)
     mcp/          stdio MCP tool injection
     validators/   Request validation (model acceptance, unsupported params)
     errors/       AfmError taxonomy → OpenAI wire format
@@ -41,7 +41,7 @@ HTTP request
        │    → javascript-apple-fm-sdk LanguageModelSession
        └─ privateCloudCompute:
             → PccInferenceService.respond() | .stream()
-            → fm-access-pcc → fm serve / /usr/bin/fm CLI
+            → fm-serve-anywhere → fm serve / /usr/bin/fm CLI
   → Session.close()
 ```
 
@@ -53,7 +53,7 @@ HTTP request
 ### Streaming
 
 - **On-device:** `javascript-apple-fm-sdk` `streamResponse()` yields cumulative snapshots. `InferenceService.stream()` converts to deltas via `snapshot.slice(prev.length)` before emitting SSE chunks.
-- **PCC:** `fm-access-pcc`'s `respond()` with `stream: true` yields incremental text chunks directly.
+- **PCC:** `fm-serve-anywhere`'s `respond()` with `stream: true` yields incremental text chunks directly.
 
 ## Directory map
 
@@ -64,7 +64,7 @@ HTTP request
 | `src/server/index.ts` | Public exports (also `package.json` main) |
 | `src/server/version.ts` | Package version (single source of truth from `package.json`) |
 | `src/server/sdk/` | On-device SDK adapter layer (javascript-apple-fm-sdk) |
-| `src/server/pcc/PccInferenceService.ts` | PCC adapter (fm-access-pcc) |
+| `src/server/pcc/PccInferenceService.ts` | PCC adapter (fm-serve-anywhere) |
 | `src/server/session/Session.ts` | Backend-dispatching session wrapper |
 | `src/server/session/ContextManager.ts` | Message folding → instructions + prompt |
 | `src/server/validators/ChatRequestValidator.ts` | Model/param validation |
@@ -102,7 +102,7 @@ import {
 | Package | Spec |
 |---------|------|
 | `javascript-apple-fm-sdk` | `https://github.com/tariqwest/javascript-apple-fm-sdk/releases/download/v0.1.0/javascript-apple-fm-sdk-0.1.0.tgz` |
-| `fm-access-pcc` | `https://github.com/tariqwest/fm-access-pcc/releases/download/v2.0.0/fm-access-pcc-2.0.0.tgz` |
+| `fm-serve-anywhere` | `https://github.com/tariqwest/fm-serve-anywhere/releases/download/v2.0.0/fm-serve-anywhere-2.0.0.tgz` |
 
 Release packaging vendors from `node_modules` (or optional path overrides).
 

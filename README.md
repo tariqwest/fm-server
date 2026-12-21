@@ -79,9 +79,9 @@ const app = createApp({ inference, token: process.env.FM_SERVER_TOKEN });
 
 ## Inference backends
 
-The accepted model IDs are `system` and `pcc`. Both route to Private Cloud Compute (`fm-access-pcc`) by default, forwarding each request to its matching underlying model (`model: "system"` or `model: "pcc"`); the model ID is preserved in API responses. Set `useSdkForSystem: true` in `startServer` or `createApp` to route `system` requests through the in-process `javascript-apple-fm-sdk` on-device backend. `pcc` always uses PCC.
+The accepted model IDs are `system` and `pcc`. Both route to FM Serve from Apple's FM binary' (`fm-serve-anywhere` -- a wrapper used to expose `fm serve` outside of Apple's official Terminal.app) by default, forwarding each request to its matching underlying model (`model: "system"` or `model: "pcc"`); the model ID is preserved in API responses. Set `useSdkForSystem: true` in `startServer` or `createApp` to route `system` requests through the in-process `javascript-apple-fm-sdk` on-device backend. `pcc` always uses PCC.
 
-The PCC implementation uses `fm-access-pcc` and the macOS Foundation Models service. PCC availability requires macOS 27 or later.
+The PCC implementation uses `fm-serve-anywhere` and the macOS Foundation Models service. PCC availability requires macOS 27 or later and user signed-in to icloud Apple Intelligence turned on.
 
 ## HTTP API
 
@@ -105,7 +105,7 @@ curl http://127.0.0.1:11434/v1/chat/completions \
 
 Set `"stream": true` for server-sent event responses. Supported request options include `temperature`, `max_tokens`, `seed`, `stream_options`, `tools`, `tool_choice`, and `response_format` (`json_object` or `json_schema`). Unsupported options and model IDs are rejected with `400`.
 
-Context budgeting is enabled by default. The server reserves `max_tokens` when supplied, otherwise 512 output tokens, and compacts older history to fit the remaining input budget while retaining the latest turn. Requests that still exceed the budget are rejected with `400`. PCC token usage is counted by `fm count-tokens` through `fm-access-pcc`; if counting fails, the request is rejected rather than falling back to an estimate. Configure `contextWindow` to a lower known-safe limit if appropriate. Per-request extensions: `x_context_strategy` (`compact` or `none`, default `compact`), `x_context_max_turns` (recent turns to retain), and `x_context_output_reserve` (output tokens reserved).
+Context budgeting is enabled by default. The server reserves `max_tokens` when supplied, otherwise 512 output tokens, and compacts older history to fit the remaining input budget while retaining the latest turn. Requests that still exceed the budget are rejected with `400`. PCC token usage is counted by `fm count-tokens` through `fm-serve-anywhere`; if counting fails, the request is rejected rather than falling back to an estimate. Configure `contextWindow` to a lower known-safe limit if appropriate. Per-request extensions: `x_context_strategy` (`compact` or `none`, default `compact`), `x_context_max_turns` (recent turns to retain), and `x_context_output_reserve` (output tokens reserved).
 
 ### Tool calling and MCP
 

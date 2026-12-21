@@ -5,7 +5,7 @@
 // Bumps the version, builds, bundles, and publishes:
 //   1. Bump version in package.json (auto-detect or explicit)
 //   2. Build the project
-//   3. Bundle prebuilt tarball (with vendored javascript-apple-fm-sdk + fm-access-pcc)
+//   3. Bundle prebuilt tarball (with vendored javascript-apple-fm-sdk + fm-serve-anywhere)
 //   4. Create GitHub release + upload artifact (via gh CLI)
 //   5. Generate and publish Homebrew formula to tap
 //
@@ -26,9 +26,9 @@
 // Environment variables:
 //   JS_APPLE_FM_SDK_PATH / APPLE_FM_SDK_PATH - Optional override path to javascript-apple-fm-sdk
 //     (default: node_modules/javascript-apple-fm-sdk, then ../javascript-apple-fm-sdk)
-//   FM_ACCESS_PCC_PATH - Optional override path to fm-access-PCC
-//     (default: node_modules/fm-access-pcc, then ../fm-access-PCC)
-//   FM_WRAP_PATH - Deprecated alias for FM_ACCESS_PCC_PATH
+//   FM_SERVE_ANYWHERE_PATH - Optional override path to fm-serve-anywhere
+//     (default: node_modules/fm-serve-anywhere, then ../fm-serve-anywhere)
+//   FM_ACCESS_PCC_PATH / FM_WRAP_PATH - Deprecated aliases for FM_SERVE_ANYWHERE_PATH
 //   TAP_REPO - Homebrew tap repository (default: tariqwest/homebrew-tap)
 //   TAP_DIR - Local tap clone directory (default: ~/.cache/fm-server-tap)
 // ============================================================================
@@ -75,12 +75,13 @@ const APPLE_FM_SDK_PATH =
     join(ROOT_DIR, "node_modules", "javascript-apple-fm-sdk"),
     join(ROOT_DIR, "..", "javascript-apple-fm-sdk"),
   ]);
-const FM_ACCESS_PCC_PATH =
+const FM_SERVE_ANYWHERE_PATH =
+  process.env.FM_SERVE_ANYWHERE_PATH ||
   process.env.FM_ACCESS_PCC_PATH ||
   process.env.FM_WRAP_PATH ||
   firstExistingPackageDir([
-    join(ROOT_DIR, "node_modules", "fm-access-pcc"),
-    join(ROOT_DIR, "..", "fm-access-PCC"),
+    join(ROOT_DIR, "node_modules", "fm-serve-anywhere"),
+    join(ROOT_DIR, "..", "fm-serve-anywhere"),
   ]);
 
 // -- Logging --
@@ -128,15 +129,15 @@ function resolveAppleFmSdkPath() {
   return APPLE_FM_SDK_PATH;
 }
 
-function resolveFmAccessPccPath() {
-  if (!existsSync(join(FM_ACCESS_PCC_PATH, "package.json"))) {
+function resolveFmServeAnywherePath() {
+  if (!existsSync(join(FM_SERVE_ANYWHERE_PATH, "package.json"))) {
     throw new Error(
-      `fm-access-pcc not found at ${FM_ACCESS_PCC_PATH}. ` +
-        "Run pnpm install (https://github.com/tariqwest/fm-access-pcc/releases/download/v2.0.0/fm-access-pcc-2.0.0.tgz) " +
-        "or set FM_ACCESS_PCC_PATH.",
+      `fm-serve-anywhere not found at ${FM_SERVE_ANYWHERE_PATH}. ` +
+        "Run pnpm install (https://github.com/tariqwest/fm-serve-anywhere/releases/download/v2.0.0/fm-serve-anywhere-2.0.0.tgz) " +
+        "or set FM_SERVE_ANYWHERE_PATH.",
     );
   }
-  return FM_ACCESS_PCC_PATH;
+  return FM_SERVE_ANYWHERE_PATH;
 }
 
 function runPkgScript(cwd, script) {
@@ -158,13 +159,13 @@ function ensureAppleFmSdkBuilt(sdkPath) {
   if (needsJs) runPkgScript(sdkPath, "build");
 }
 
-function ensureFmAccessPccBuilt(pccPath) {
-  const entry = join(pccPath, "dist", "index.js");
+function ensureFmServeAnywhereBuilt(packagePath) {
+  const entry = join(packagePath, "dist", "index.js");
   if (existsSync(entry)) return;
-  logStep("Building fm-access-pcc artifacts...");
-  runPkgScript(pccPath, "build");
+  logStep("Building fm-serve-anywhere artifacts...");
+  runPkgScript(packagePath, "build");
   if (!existsSync(entry)) {
-    throw new Error(`fm-access-pcc build did not produce ${entry}`);
+    throw new Error(`fm-serve-anywhere build did not produce ${entry}`);
   }
 }
 
@@ -176,9 +177,9 @@ function readRootPackage() {
 
 function bundlePrebuiltPackage(deployDir, version) {
   const sdkPath = resolveAppleFmSdkPath();
-  const fmAccessPccPath = resolveFmAccessPccPath();
+  const fmServeAnywherePath = resolveFmServeAnywherePath();
   ensureAppleFmSdkBuilt(sdkPath);
-  ensureFmAccessPccBuilt(fmAccessPccPath);
+  ensureFmServeAnywhereBuilt(fmServeAnywherePath);
 
   if (existsSync(deployDir)) rmSync(deployDir, { recursive: true, force: true });
   mkdirSync(deployDir, { recursive: true });
@@ -197,11 +198,11 @@ function bundlePrebuiltPackage(deployDir, version) {
     cpSync(join(sdkPath, item), join(vendorSdkDir, item), { recursive: true });
   }
 
-  // Vendor fm-access-pcc (pure JS library + package metadata)
-  const vendorFmAccessPccDir = join(deployDir, "vendor", "fm-access-pcc");
-  mkdirSync(vendorFmAccessPccDir, { recursive: true });
+  // Vendor fm-serve-anywhere (pure JS library + package metadata)
+  const vendorFmServeAnywhereDir = join(deployDir, "vendor", "fm-serve-anywhere");
+  mkdirSync(vendorFmServeAnywhereDir, { recursive: true });
   for (const item of ["dist", "package.json"]) {
-    cpSync(join(fmAccessPccPath, item), join(vendorFmAccessPccDir, item), { recursive: true });
+    cpSync(join(fmServeAnywherePath, item), join(vendorFmServeAnywhereDir, item), { recursive: true });
   }
 
   // Re-read package.json so the version bump is reflected in the bundle metadata.
@@ -218,8 +219,8 @@ function bundlePrebuiltPackage(deployDir, version) {
         name,
         name === "javascript-apple-fm-sdk"
           ? "file:./vendor/javascript-apple-fm-sdk"
-          : name === "fm-access-pcc"
-            ? "file:./vendor/fm-access-pcc"
+          : name === "fm-serve-anywhere"
+            ? "file:./vendor/fm-serve-anywhere"
             : spec,
       ]),
     ),
@@ -510,7 +511,7 @@ async function main() {
         "",
         "## Highlights",
         "- On-device backend via `javascript-apple-fm-sdk`",
-        "- PCC backend via `fm-access-pcc`",
+        "- PCC backend via `fm-serve-anywhere`",
         "",
         "## Requirements",
         "- macOS 26+ (macOS 27+ for PCC)",

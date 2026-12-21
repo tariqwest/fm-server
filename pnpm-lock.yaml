@@ -17,9 +17,9 @@ importers:
       citty:
         specifier: ^0.2.2
         version: 0.2.2
-      fm-access-pcc:
-        specifier: https://github.com/tariqwest/fm-access-pcc/releases/download/v2.0.0/fm-access-pcc-2.0.0.tgz
-        version: https://github.com/tariqwest/fm-access-pcc/releases/download/v2.0.0/fm-access-pcc-2.0.0.tgz
+      fm-serve-anywhere:
+        specifier: https://github.com/tariqwest/fm-serve-anywhere/releases/download/v2.0.0/fm-serve-anywhere-2.0.0.tgz
+        version: https://github.com/tariqwest/fm-serve-anywhere/releases/download/v2.0.0/fm-serve-anywhere-2.0.0.tgz
       hono:
         specifier: ^4.13.27
         version: 4.13.27
@@ -290,8 +290,8 @@ packages:
     engines: {node: '>=18'}
     hasBin: true
 
-  fm-access-pcc@https://github.com/tariqwest/fm-access-pcc/releases/download/v2.0.0/fm-access-pcc-2.0.0.tgz:
-    resolution: {tarball: https://github.com/tariqwest/fm-access-pcc/releases/download/v2.0.0/fm-access-pcc-2.0.0.tgz}
+  fm-serve-anywhere@https://github.com/tariqwest/fm-serve-anywhere/releases/download/v2.0.0/fm-serve-anywhere-2.0.0.tgz:
+    resolution: {tarball: https://github.com/tariqwest/fm-serve-anywhere/releases/download/v2.0.0/fm-serve-anywhere-2.0.0.tgz}
     version: 2.0.0
     engines: {bun: '>=1.0.0'}
     os: [darwin]
@@ -495,7 +495,7 @@ snapshots:
       '@esbuild/win32-ia32': 0.28.1
       '@esbuild/win32-x64': 0.28.1
 
-  fm-access-pcc@https://github.com/tariqwest/fm-access-pcc/releases/download/v2.0.0/fm-access-pcc-2.0.0.tgz:
+  fm-serve-anywhere@https://github.com/tariqwest/fm-serve-anywhere/releases/download/v2.0.0/fm-serve-anywhere-2.0.0.tgz:
     dependencies:
       uuid: 14.0.3
       zod: 4.6.7

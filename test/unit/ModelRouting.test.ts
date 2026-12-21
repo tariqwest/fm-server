@@ -1,5 +1,5 @@
 import { describe, expect, it, spyOn } from "bun:test";
-import type { FmModel } from "fm-access-pcc";
+import type { FmModel } from "fm-serve-anywhere";
 import {
   type PccInferenceClient,
   PccInferenceService,
@@ -9,7 +9,7 @@ import type { InferenceService } from "../../src/server/sdk/InferenceService.js"
 import { Session } from "../../src/server/session/Session.js";
 
 describe("PCC model routing", () => {
-  it("forwards the requested model to fm-access-pcc for buffered and streaming requests", async () => {
+  it("forwards the requested model to fm-serve-anywhere for buffered and streaming requests", async () => {
     const calls: Array<{
       prompt: string;
       options: { model?: FmModel; instructions?: string; stream?: boolean };

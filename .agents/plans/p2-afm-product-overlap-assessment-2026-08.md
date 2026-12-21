@@ -14,7 +14,7 @@ P2 in the upstream SDK plan is product overlap with `afm` without forking Swift 
 At the time of this assessment, fm-server was the JS-native OpenAI-compatible surface over Apple Foundation Models:
 
 - `system` via javascript-apple-fm-sdk (in-process)
-- `pcc` via fm-access-pcc (`fm` CLI / `fm serve`)
+- `pcc` via fm-serve-anywhere (`fm` CLI / `fm serve`)
 - Hono `/v1/*`, streaming, auth, MCP tool injection, and Homebrew service packaging
 - Former CLI commands (`serve`, `respond`, `chat`, and schema generation) have since been removed.
 
@@ -24,7 +24,7 @@ At the time of this assessment, fm-server was the JS-native OpenAI-compatible su
 
 **Historical status:** Addressed in README (2026-08-08)
 
-Added **When to use what** covering SDK, fm-server, fm-access-pcc, and afm (`afm serve` / `afm serve --ui`).
+Added **When to use what** covering SDK, fm-server, fm-serve-anywhere, and afm (`afm serve` / `afm serve --ui`).
 
 ### 9 — Optional OpenAI-compatible mini-server / thin package
 
@@ -53,7 +53,7 @@ No workbench in-tree (correct). README points advanced UI users at afm.
 **Historical status:** Partially superseded / correct split
 
 - On-device adapters: still wait on `foundation-models-c` (SDK concern)
-- **PCC already productized** in fm-server via fm-access-pcc — not N-API, intentional package split
+- **PCC already productized** in fm-server via fm-serve-anywhere — not N-API, intentional package split
 - Do not block fm-server PCC on C FFI; do not reimplement afm bridge / Foundation Lab signing in Node
 
 ## Historical recommended positioning (stack)
@@ -62,7 +62,7 @@ No workbench in-tree (correct). README points advanced UI users at afm.
 |------|-----|
 | In-process Node/TS sessions, tools, guided gen | javascript-apple-fm-sdk / javascript-apple-fm-sdk |
 | OpenAI HTTP, Homebrew, MCP, system + pcc | **fm-server** |
-| PCC-only lib / Terminal-hosted fm serve | **fm-access-pcc** |
+| PCC-only lib / Terminal-hosted fm serve | **fm-serve-anywhere** |
 | Swift CLI, adapters, browser workbench | **afm** |
 
 ## Adjacent gaps (not P2, nearby)
@@ -76,7 +76,7 @@ No workbench in-tree (correct). README points advanced UI users at afm.
 - Workbench UI
 - Reimplementing afm bridge / Foundation Lab signing
 - Second OpenAI server inside the SDK repo
-- Waiting on C FFI before shipping PCC via fm-access-pcc
+- Waiting on C FFI before shipping PCC via fm-serve-anywhere
 
 ## Bottom line
 

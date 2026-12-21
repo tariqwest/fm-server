@@ -1,11 +1,11 @@
 // ============================================================================
 // PccInferenceService.ts — Adapter for Private Cloud Compute inference via
-// fm-access-pcc. Wraps fm-access-pcc's respond() and streaming respond() into the same
+// fm-serve-anywhere. Wraps fm-serve-anywhere's respond() and streaming respond() into the same
 // InferenceRespondResult / InferenceStreamEvent shapes used by the on-device
 // InferenceService so that Session and app.ts can treat both backends uniformly.
 // ============================================================================
 
-import { type FmModel, countTokens as fmCountTokens, respond as fmRespond } from "fm-access-pcc";
+import { type FmModel, countTokens as fmCountTokens, respond as fmRespond } from "fm-serve-anywhere";
 import { FinishReason, FinishReasonResolver } from "../chat/FinishReasonResolver.js";
 import type { InferenceRespondResult, InferenceStreamEvent } from "../sdk/InferenceService.js";
 

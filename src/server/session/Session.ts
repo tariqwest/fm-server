@@ -1,6 +1,6 @@
 // ============================================================================
 // Session.ts — Per-request session wrapper. Dispatches to either the on-device
-// InferenceService (javascript-apple-fm-sdk) or PccInferenceService (fm-access-pcc) based on
+// InferenceService (javascript-apple-fm-sdk) or PccInferenceService (fm-serve-anywhere) based on
 // the requested ModelBackend.
 // ============================================================================
 
@@ -39,7 +39,7 @@ export class Session {
   ): Session {
     if (backend === "privateCloudCompute") {
       // PCC sessions don't use the javascript-apple-fm-sdk LanguageModelSession.
-      // fm-access-pcc drives fm serve / fm CLI per-call.
+      // fm-serve-anywhere drives fm serve / fm CLI per-call.
       return new Session(null, null, backend, instructions, model);
     }
 

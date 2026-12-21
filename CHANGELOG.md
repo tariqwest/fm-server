@@ -2,4 +2,4 @@
 
 ## Unreleased
 
-- Update `fm-access-pcc` from `0.2.0` to `0.2.1`.
+- Update `fm-serve-anywhere` from `0.2.0` to `0.2.1`.

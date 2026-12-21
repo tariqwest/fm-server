@@ -1,4 +1,4 @@
-import { countTokens as fmCountTokens } from "fm-access-pcc";
+import { countTokens as fmCountTokens } from "fm-serve-anywhere";
 import type { OpenAIMessage, OpenAITool, ResponseFormat } from "../openai/index.js";
 import { messageText } from "../openai/index.js";
 import { type PreparedSession, makeContext } from "./ContextManager.js";
