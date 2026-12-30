@@ -190,6 +190,63 @@ describe("hidden hop loop", () => {
     }
   });
 
+  // With 800 tokens, one result fits next to the question and a second does not.
+  for (const inputBudget of [800, undefined]) {
+    test(`repeats count only while their result is shown, budget=${inputBudget}`, async () => {
+      const dir = mkdtempSync(join(tmpdir(), "fm-hop-repeat-"));
+      const store = new ContextStore(resolveContextConfig({ contextCacheDir: dir }));
+      const put = (name: string) => store.put(`${name} ${`${name} detail `.repeat(120)}`, "turn");
+      const [first, second, third] = [put("alpha"), put("beta"), put("gamma")];
+      const inspect = (...ids: string[]) =>
+        JSON.stringify({
+          tool_calls: ids.map((id) => ({
+            id: "call",
+            type: "function",
+            function: { name: "ccr_inspect", arguments: JSON.stringify({ id }) },
+          })),
+        });
+      const replies = inputBudget
+        ? [inspect(second), inspect(first), inspect(first, third), "done"]
+        : [inspect(first, third), "done"];
+      const prompts: string[] = [];
+      const usage = { promptTokens: 1, completionTokens: 1, totalTokens: 2 };
+      try {
+        const hopped = await resolveVirtualizeHops({
+          initial: { content: inspect(first), finishReason: "stop", usage },
+          prompt: "Compare the notes.",
+          maxInternalHops: 4,
+          enclosure: new BoundaryEnclosure(store),
+          inputBudget,
+          countTokens: async (prompt) => Math.ceil(prompt.length / 4),
+          infer: async (prompt) => {
+            prompts.push(prompt);
+            return { content: replies[prompts.length - 1] ?? "", finishReason: "stop", usage };
+          },
+        });
+        expect(hopped.content).toBe("done");
+        const stub = `[Removed to make room: artifact ${first}`;
+        const last = prompts.at(-1);
+        expect(last).toContain("gamma detail");
+        if (inputBudget) {
+          expect(prompts).toHaveLength(4);
+          expect(prompts[1]).toContain(stub);
+          expect(prompts[2]).toContain("alpha detail");
+          expect(prompts[2]).not.toContain("Repeated call");
+          expect(last).toContain(stub);
+          expect(last).not.toContain("Repeated call");
+        } else {
+          expect(prompts).toHaveLength(2);
+          expect(last).toContain("alpha detail");
+          expect(last?.match(/Repeated call/g)).toHaveLength(1);
+          expect(last).not.toContain("Answer the user's question now");
+        }
+      } finally {
+        store.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
   test("stops at the hop cap instead of looping", async () => {
     const dir = mkdtempSync(join(tmpdir(), "fm-hop-cap-"));
     const store = new ContextStore(resolveContextConfig({ contextCacheDir: dir }));
@@ -205,8 +262,8 @@ describe("hidden hop loop", () => {
           prompt: "retry rules",
           maxInternalHops: 2,
           enclosure,
-          infer: async () => ({
-            content: toolCall("memory_search", { query: "retry" }),
+          infer: async (prompt) => ({
+            content: toolCall("memory_search", { query: `retry ${prompt.length}` }),
             finishReason: "stop",
             usage: { promptTokens: 4, completionTokens: 2, totalTokens: 6 },
           }),

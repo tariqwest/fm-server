@@ -13,7 +13,8 @@ import { BoundaryEnclosure } from "../../src/server/context/enclosure.js";
 import { ContextStore } from "../../src/server/context/store.js";
 import { VirtualizedRunner } from "../../src/server/context/virtualized-runner.js";
 import type { InferenceService } from "../../src/server/sdk/InferenceService.js";
-import { suiteCase } from "../support/context-suite.js";
+import { CONTEXT_SUITE, suiteCase } from "../support/context-suite.js";
+import { estimateSystemTokens } from "../support/token-estimate.js";
 
 interface RespondCall {
   prompt: string;
@@ -53,7 +54,9 @@ const { closeAppContext, createApp } = await import("../../src/server/app.js");
 const dirs: string[] = [];
 const apps: Array<ReturnType<typeof createApp>> = [];
 
-function makeApp() {
+function makeApp(
+  options = { contextWindow: 32768, contextOutputReserve: 6000, contextMaxRecentTurns: 4 },
+) {
   const contextCacheDir = mkdtempSync(join(tmpdir(), "fm-server-suite-app-"));
   dirs.push(contextCacheDir);
   const inference = {
@@ -66,9 +69,7 @@ function makeApp() {
   const app = createApp({
     inference,
     contextCacheDir,
-    contextWindow: 32768,
-    contextOutputReserve: 6000,
-    contextMaxRecentTurns: 4,
+    ...options,
   });
   apps.push(app);
   return app;
@@ -136,7 +137,7 @@ describe("virtualize forwards suite context to fm-serve", () => {
     });
     expect(`${calls[1]?.instructions}\n${calls[1]?.prompt}`).toContain("fixture text");
   });
-  test("recent needle reaches instructions through proactive memory", async () => {
+  test("a history that fits is sent once, without retrieval tools or artifact ids", async () => {
     const testCase = suiteCase("retrieval-tail");
     const app = makeApp();
     const response = await chat(app, {
@@ -153,10 +154,35 @@ describe("virtualize forwards suite context to fm-serve", () => {
     const call = calls[0];
     expect(call?.model).toBe("system");
     expect(call?.prompt).toBe(testCase.query);
-    expect(call?.instructions).toContain("<proactive_memory>");
-    expect(call?.instructions).toContain("WH-4417");
-    expect(call?.instructions).toContain("ccr_inspect");
-    expect(call?.instructions).toContain("memory_search");
+    expect(call?.instructions?.split("WH-4417")).toHaveLength(2);
+    expect(call?.instructions).not.toMatch(/ccr_inspect|memory_search|artifact|proactive_memory/);
+  });
+
+  // Live, virtualize sent 1.7 to 4.2 times the tokens of the plain request on
+  // these histories while retrieval was always offered; these stay near 1.02x.
+  test("virtualize adds little to a history that already fits", async () => {
+    // The live suite's settings: a 4k window and at most two recent turns.
+    const app = makeApp({
+      contextWindow: 4096,
+      contextOutputReserve: 1100,
+      contextMaxRecentTurns: 2,
+    });
+    for (const { id, messages } of CONTEXT_SUITE) {
+      calls.length = 0;
+      for (const strategy of ["none", "virtualize"]) {
+        const response = await chat(app, {
+          model: "system",
+          messages,
+          x_context_strategy: strategy,
+          x_session_id: id,
+        });
+        expect(response.status).toBe(200);
+      }
+      const [plain = 0, virtual = 0] = calls.map(({ prompt, instructions }) =>
+        estimateSystemTokens(`${instructions ?? ""}\n${prompt}`),
+      );
+      expect(virtual / plain, id).toBeLessThan(1.25);
+    }
   });
 
   test("aggregation inspect recovers all four Meridian rows", () => {

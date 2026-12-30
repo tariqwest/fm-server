@@ -191,7 +191,7 @@ export async function resolveLiveTarget(label: string, defaultModel: FmModel): P
     outputReserve: defaultOutputReserveForWindow(contextWindow),
     available: false,
     selection,
-    budget: { cap, sent: 0, refused: false, calls: [] },
+    budget: { model: name, cap, sent: 0, refused: false, calls: [] },
   };
   if (!requested) return target;
   console.log(`\n${describePlan(name, selection, planRequests(name, selection), cap)}`);
@@ -206,7 +206,7 @@ export async function resolveLiveTarget(label: string, defaultModel: FmModel): P
     console.log(`Skipping live ${label} (${name}): ${reason}.\n${await describeModelQuota(name)}`);
     return target;
   }
-  return { ...target, available: true, budget: sharedBudget(cap) };
+  return { ...target, available: true, budget: sharedBudget(name, cap) };
 }
 
 /** Best-effort multi-line quota report for one model. Never throws. */

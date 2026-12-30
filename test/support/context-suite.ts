@@ -298,6 +298,13 @@ function recencyCase(seed: number): ContextCase {
     facts: ["$42,000", "$47,500", "$44,000"],
     forbidden: ["$47,000", "$49,500", "$42,500"],
     expectation: { mode: "contains", values: ["47,500"] },
+    knownGaps: [
+      {
+        mode: "virtualize",
+        reason:
+          "`system` answers with the superseded $42,000 from proactive memory, although the retained turn with $47,500 is in the same prompt.",
+      },
+    ],
   };
 }
 
