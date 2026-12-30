@@ -8,6 +8,10 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { resolveContextConfig } from "../../src/server/context/config.js";
+import { BoundaryEnclosure } from "../../src/server/context/enclosure.js";
+import { ContextStore } from "../../src/server/context/store.js";
+import { VirtualizedRunner } from "../../src/server/context/virtualized-runner.js";
 import type { InferenceService } from "../../src/server/sdk/InferenceService.js";
 import { suiteCase } from "../support/context-suite.js";
 
@@ -151,6 +155,53 @@ describe("virtualize forwards suite context to fm-serve", () => {
     expect(call?.prompt).toBe(testCase.query);
     expect(call?.instructions).toContain("<proactive_memory>");
     expect(call?.instructions).toContain("WH-4417");
+    expect(call?.instructions).toContain("ccr_inspect");
+    expect(call?.instructions).toContain("memory_search");
+  });
+
+  test("aggregation inspect recovers all four Meridian rows", () => {
+    const testCase = suiteCase("aggregation-vendors");
+    const contextCacheDir = mkdtempSync(join(tmpdir(), "fm-server-suite-inspect-"));
+    dirs.push(contextCacheDir);
+    const config = resolveContextConfig({
+      contextCacheDir,
+      contextWindow: 32768,
+      contextOutputReserve: 6000,
+      contextMaxRecentTurns: 1,
+    });
+    const store = new ContextStore(config);
+    const runner = new VirtualizedRunner(store, config);
+    try {
+      const prepared = runner.prepare(testCase.messages);
+      const promptText = prepared.messages
+        .map((message) => (typeof message.content === "string" ? message.content : ""))
+        .join("\n");
+      const enclosure = new BoundaryEnclosure(store);
+      const ids = new Set<string>([
+        ...[...promptText.matchAll(/artifact ([a-f0-9]{64})/g)].map((match) => match[1] ?? ""),
+        ...store.search("Meridian shipment", 10).map((hit) => hit.id),
+      ]);
+      const inspected = [...ids]
+        .filter(Boolean)
+        .map((id) =>
+          enclosure.execute(
+            "ccr_inspect",
+            JSON.stringify({ id, start: 1, end: 400, query: "Meridian" }),
+          ),
+        )
+        .join("\n");
+      const rows = [
+        "Shipment 8811 from vendor Meridian arrived on day 2.",
+        "Shipment 8824 from vendor Meridian arrived on day 4.",
+        "Shipment 8836 from vendor Meridian arrived on day 6.",
+        "Shipment 8847 from vendor Meridian arrived on day 8.",
+      ];
+      for (const row of rows) {
+        expect(inspected).toContain(row);
+      }
+    } finally {
+      runner.close();
+    }
   });
 
   test("virtualize rejects an SDK-routed system model", async () => {

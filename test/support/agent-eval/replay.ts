@@ -168,10 +168,14 @@ function specEvictedCase(): ReplayCase {
     id: "spec-evicted",
     title: "Retry spec after eviction",
     purpose:
-      "The spec fetch is outside the retained window, so this measures memory recall: the preprocessed head block is recovered (429 rule), the mid/tail rules dropped by preprocessing are not.",
+      "The spec fetch is outside the retained window. Hidden hops inspect the spilled spec turn and recover the tail Retry-After rule; mid-document 503 and header rules are still dropped by preprocessing before CCR spill.",
     messages,
-    requiredFacts: ["Earlier context is stored as artifact", RETRY_SPEC_HEAD_FACT],
-    knownLostFacts: [RETRY_SPEC_503_FACT, RETRY_SPEC_HEADER_FACT, RETRY_SPEC_TAIL_FACT],
+    requiredFacts: [
+      "Earlier context is stored as artifact",
+      RETRY_SPEC_HEAD_FACT,
+      RETRY_SPEC_TAIL_FACT,
+    ],
+    knownLostFacts: [RETRY_SPEC_503_FACT, RETRY_SPEC_HEADER_FACT],
     rawTokenRange: [27_000, 60_000],
     expectBaselineOverflow: true,
   };
@@ -259,10 +263,10 @@ function shortDenseCase(): ReplayCase {
     knownLostFacts: [],
     rawTokenRange: [60, 400],
     expectBaselineOverflow: false,
-    // The fixed cost is the injected tool-schema text, which does not shrink with
-    // the payload: a ~2.4k-character request measures ~2.0x. Guards regressions
-    // in per-request overhead rather than the compression ratio.
-    maxOverheadRatio: 2.1,
+    // The fixed cost is the injected client and internal tool-schema text, which
+    // does not shrink with the payload. Hidden hop schemas raise the short-request
+    // ratio above the earlier 2.1x client-schema-only baseline.
+    maxOverheadRatio: 4.2,
   };
 }
 

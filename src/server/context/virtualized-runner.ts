@@ -69,13 +69,19 @@ export class VirtualizedRunner {
       processed = [...processed.slice(0, insertion), expansion, ...processed.slice(insertion)];
     }
     const compacted = this.compactor.compact(processed, this.config.maxRecentTurns);
+    const hinted: OpenAIMessage[] = [
+      {
+        role: "system",
+        content:
+          "Spilled artifacts can be retrieved with server-private tools. Call ccr_inspect with an artifact id, or memory_search with a query, when the prompt does not already contain the needed fact. These tools are not available to the client.",
+      },
+      ...compacted.messages,
+    ];
     const active = new Set(
-      compacted.messages.flatMap(
-        (message) => message.tool_calls?.map((call) => call.function.name) ?? [],
-      ),
+      hinted.flatMap((message) => message.tool_calls?.map((call) => call.function.name) ?? []),
     );
     return {
-      messages: compacted.messages,
+      messages: hinted,
       tools: this.thinner.thin(tools, active),
       compactedMessages: compacted.compactedMessages,
     };

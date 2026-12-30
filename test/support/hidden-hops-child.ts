@@ -1,0 +1,242 @@
+// ============================================================================
+// hidden-hops-child.ts — Process-isolated HTTP checks for virtualize hops.
+//
+// Bun's `mock.module` is process-wide, so these assertions run in a child
+// process with a scripted fm-serve stub that can emit internal tool calls.
+// ============================================================================
+
+import { expect, mock, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { InferenceService } from "../../src/server/sdk/InferenceService.js";
+
+type Script = "inspect-then-answer" | "always-inspect" | "mixed-tools" | "plain";
+
+let script: Script = "plain";
+const respondCalls: Array<{ prompt: string; instructions?: string }> = [];
+
+function inspectCall(id: string): string {
+  return JSON.stringify({
+    tool_calls: [
+      {
+        id: "call_inspect",
+        type: "function",
+        function: {
+          name: "ccr_inspect",
+          arguments: JSON.stringify({ id, start: 1, end: 400 }),
+        },
+      },
+    ],
+  });
+}
+
+function mixedCall(id: string): string {
+  return JSON.stringify({
+    tool_calls: [
+      {
+        id: "call_inspect",
+        type: "function",
+        function: {
+          name: "ccr_inspect",
+          arguments: JSON.stringify({ id, start: 1, end: 40 }),
+        },
+      },
+      {
+        id: "call_read",
+        type: "function",
+        function: { name: "read_file", arguments: '{"path":"fixture.txt"}' },
+      },
+    ],
+  });
+}
+
+function artifactId(text: string): string | undefined {
+  return (
+    text.match(/artifact ([a-f0-9]{64})/)?.[1] ?? text.match(/\[([a-f0-9]{64})\]/)?.[1] ?? undefined
+  );
+}
+
+mock.module("fm-serve-anywhere", () => ({
+  countTokens: async (text: string, options?: { instructions?: string }) => ({
+    count: Math.ceil((text.length + (options?.instructions?.length ?? 0)) / 4),
+  }),
+  respond: (prompt: string, options?: { instructions?: string; stream?: boolean }) => {
+    respondCalls.push({ prompt, instructions: options?.instructions });
+    const payload = `${options?.instructions ?? ""}\n${prompt}`;
+    const id = artifactId(payload) ?? "0".repeat(64);
+    const finish = async () => {
+      if (script === "always-inspect") return inspectCall(id);
+      if (script === "mixed-tools") return mixedCall(id);
+      if (script === "inspect-then-answer") {
+        if (prompt.includes("Internal retrieval results:")) return "hop recovered answer";
+        return inspectCall(id);
+      }
+      return "plain virtualized answer";
+    };
+    if (options?.stream) {
+      return (async function* () {
+        yield { text: await finish() };
+      })();
+    }
+    return finish().then((text) => ({ text }));
+  },
+  getQuotaUsage: async () => [],
+  fmServeAvailable: async () => [],
+}));
+
+const { closeAppContext, createApp } = await import("../../src/server/app.js");
+
+function makeApp(maxInternalHops = 4) {
+  const contextCacheDir = mkdtempSync(join(tmpdir(), "fm-server-hidden-hops-"));
+  const inference = {
+    contextSize: 4096,
+    tokenCountForPrompt: async (text: string) => text.length,
+    openSession: () => {
+      throw new Error("SDK session must not open for virtualize requests");
+    },
+  } as unknown as InferenceService;
+  const app = createApp({
+    inference,
+    contextCacheDir,
+    contextWindow: 32768,
+    contextOutputReserve: 512,
+    contextMaxRecentTurns: 1,
+    contextMaxInternalHops: maxInternalHops,
+  });
+  return { app, contextCacheDir };
+}
+
+const HISTORY = [
+  { role: "user", content: "Store the warehouse code WH-4417 for later." },
+  { role: "assistant", content: "Recorded the warehouse code." },
+  { role: "user", content: "Unrelated filler about pallets and manifests. ".repeat(20) },
+  { role: "assistant", content: "Acknowledged filler." },
+  { role: "user", content: "What warehouse code did I give you?" },
+];
+
+const READ_FILE_TOOL = {
+  type: "function" as const,
+  function: {
+    name: "read_file",
+    parameters: {
+      type: "object",
+      properties: { path: { type: "string" } },
+      required: ["path"],
+    },
+  },
+};
+
+test("inspect hop returns one HTTP answer and never leaks internal tools", async () => {
+  script = "inspect-then-answer";
+  respondCalls.length = 0;
+  const { app, contextCacheDir } = makeApp();
+  try {
+    const response = await app.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "system",
+        messages: HISTORY,
+        x_context_strategy: "virtualize",
+      }),
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    const wire = JSON.stringify(body);
+    expect(body.choices[0].message.content).toBe("hop recovered answer");
+    expect(wire).not.toContain("ccr_inspect");
+    expect(wire).not.toContain("memory_search");
+    expect(respondCalls.length).toBe(2);
+    expect(`${respondCalls[0]?.instructions}\n${respondCalls[0]?.prompt}`).toContain("ccr_inspect");
+    expect(respondCalls[1]?.prompt).toContain("Internal retrieval results:");
+  } finally {
+    closeAppContext(app);
+    rmSync(contextCacheDir, { recursive: true, force: true });
+  }
+});
+
+test("streaming hops emit keepalive comments and hide internal tools", async () => {
+  script = "inspect-then-answer";
+  respondCalls.length = 0;
+  const { app, contextCacheDir } = makeApp();
+  try {
+    const response = await app.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "pcc",
+        stream: true,
+        messages: HISTORY,
+        x_context_strategy: "virtualize",
+      }),
+    });
+    expect(response.status).toBe(200);
+    const body = await response.text();
+    expect(body).toContain(": hop=1");
+    expect(body).toContain("hop recovered answer");
+    expect(body).toContain("data: [DONE]");
+    expect(body).not.toContain("ccr_inspect");
+    expect(body).not.toContain("memory_search");
+    expect(respondCalls.length).toBe(2);
+  } finally {
+    closeAppContext(app);
+    rmSync(contextCacheDir, { recursive: true, force: true });
+  }
+});
+
+test("mixed internal and client tools return only the client call", async () => {
+  script = "mixed-tools";
+  respondCalls.length = 0;
+  const { app, contextCacheDir } = makeApp();
+  try {
+    const response = await app.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "system",
+        messages: HISTORY,
+        tools: [READ_FILE_TOOL],
+        x_context_strategy: "virtualize",
+      }),
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    const wire = JSON.stringify(body);
+    expect(body.choices[0].finish_reason).toBe("tool_calls");
+    expect(body.choices[0].message.tool_calls).toHaveLength(1);
+    expect(body.choices[0].message.tool_calls[0].function.name).toBe("read_file");
+    expect(wire).not.toContain("ccr_inspect");
+    expect(wire).not.toContain("memory_search");
+    expect(respondCalls.length).toBe(1);
+  } finally {
+    closeAppContext(app);
+    rmSync(contextCacheDir, { recursive: true, force: true });
+  }
+});
+
+test("hop cap returns a structured 500 instead of looping", async () => {
+  script = "always-inspect";
+  respondCalls.length = 0;
+  const { app, contextCacheDir } = makeApp(2);
+  try {
+    const response = await app.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "system",
+        messages: HISTORY,
+        x_context_strategy: "virtualize",
+      }),
+    });
+    expect(response.status).toBe(500);
+    const body = await response.json();
+    expect(body.error.type).toBe("server_error");
+    expect(body.error.message).toContain("hop limit");
+    expect(JSON.stringify(body)).not.toContain("ccr_inspect");
+    expect(respondCalls.length).toBe(3);
+  } finally {
+    closeAppContext(app);
+    rmSync(contextCacheDir, { recursive: true, force: true });
+  }
+});
