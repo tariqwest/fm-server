@@ -178,7 +178,6 @@ export async function runAgentScenario(
   const contextWindow =
     options.contextWindow ?? resolveModelWindow(model, "fmServe", { inference });
   const outputReserve = options.outputReserve ?? defaultOutputReserveForWindow(contextWindow);
-  const maxRecentTurns = options.maxRecentTurns ?? 4;
   const maxSteps = options.maxSteps ?? scenario.maxSteps;
 
   const workspaceDir = await seedWorkspace(scenario);
@@ -194,7 +193,7 @@ export async function runAgentScenario(
     contextCacheDir,
     contextWindow,
     contextOutputReserve: outputReserve,
-    contextMaxRecentTurns: maxRecentTurns,
+    contextMaxRecentTurns: options.maxRecentTurns,
   });
 
   const messages: OpenAIMessage[] = [

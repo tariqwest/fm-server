@@ -38,21 +38,29 @@ import {
 
 // MARK: - Targets
 
-export type ReplayTargetId = "system-4k" | "system-8k" | "pcc-32k";
+export type ReplayTargetId = "system-4k" | "system-8k" | "pcc-32k" | "pcc-32k-4t";
 
 export interface ReplayTarget {
   id: ReplayTargetId;
   model: ModelID;
   contextWindow: number;
   outputReserve: number;
+  /** Explicit `contextMaxRecentTurns`; unset measures the token budget alone. */
+  maxRecentTurns?: number;
 }
 
-function target(id: ReplayTargetId, model: ModelID, contextWindow: number): ReplayTarget {
+function target(
+  id: ReplayTargetId,
+  model: ModelID,
+  contextWindow: number,
+  maxRecentTurns?: number,
+): ReplayTarget {
   return {
     id,
     model,
     contextWindow,
     outputReserve: defaultOutputReserveForWindow(contextWindow),
+    ...(maxRecentTurns ? { maxRecentTurns } : {}),
   };
 }
 
@@ -61,6 +69,8 @@ export const REPLAY_TARGETS: ReplayTarget[] = [
   target("system-4k", "system", SYSTEM_CONTEXT_WINDOW_FALLBACK),
   target("system-8k", "system", SYSTEM_CONTEXT_WINDOW_8K),
   target("pcc-32k", "pcc", PCC_CONTEXT_WINDOW),
+  // The cap keeps eviction and retrieval covered on a window with room to spare.
+  target("pcc-32k-4t", "pcc", PCC_CONTEXT_WINDOW, 4),
 ];
 
 /**
@@ -104,12 +114,6 @@ export interface ReplayCase {
    */
   knownGaps?: Partial<Record<ReplayTargetId, ReplayGap>>;
 }
-
-const RETAINED_TURNS_GAP: ReplayGap = {
-  kind: "prompt-overflow",
-  reason:
-    "virtualize keeps a fixed number of recent turns and never sheds them to fit the window, so the first prompt is over budget",
-};
 
 /** Approximate counter used to calibrate transcripts (4 characters per token). */
 export function transcriptTokens(messages: OpenAIMessage[]): number {
@@ -185,7 +189,6 @@ function buildPatchCase(): ReplayCase {
     knownLostFacts: [],
     rawTokenRange: [27_000, 60_000],
     expectBaselineOverflow: true,
-    knownGaps: { "system-4k": RETAINED_TURNS_GAP, "system-8k": RETAINED_TURNS_GAP },
   };
 }
 
@@ -203,7 +206,7 @@ function specRecentCase(): ReplayCase {
     id: "spec-recent",
     title: "Retry spec in the recent window",
     purpose:
-      "The spec is still inside the retained window, so payload preprocessing must keep the mid-document 503 and retry-header rules.",
+      "The spec fetch is the latest tool turn, so payload preprocessing must keep the mid-document 503 and retry-header rules.",
     messages,
     requiredFacts: [
       RETRY_SPEC_MARKER,
@@ -215,7 +218,6 @@ function specRecentCase(): ReplayCase {
     knownLostFacts: [],
     rawTokenRange: [27_000, 60_000],
     expectBaselineOverflow: true,
-    knownGaps: { "system-4k": RETAINED_TURNS_GAP, "system-8k": RETAINED_TURNS_GAP },
   };
 }
 
@@ -234,7 +236,7 @@ function specEvictedCase(): ReplayCase {
     id: "spec-evicted",
     title: "Retry spec after eviction",
     purpose:
-      "The spec fetch is outside the retained window. Hidden hops inspect the spilled spec, and query-aware excerpts recover the mid-document 503 and retry-header rules plus the tail Retry-After rule.",
+      "Newer turns push the spec fetch out of the prompt on small windows and under a turn cap. Hidden hops inspect the spilled spec, and query-aware excerpts recover the mid-document 503 and retry-header rules plus the tail Retry-After rule.",
     messages,
     requiredFacts: [
       "Earlier context is stored as artifact",
@@ -246,7 +248,6 @@ function specEvictedCase(): ReplayCase {
     knownLostFacts: [],
     rawTokenRange: [27_000, 60_000],
     expectBaselineOverflow: true,
-    knownGaps: { "system-4k": RETAINED_TURNS_GAP, "system-8k": RETAINED_TURNS_GAP },
   };
 }
 
@@ -270,7 +271,6 @@ function diffCase(): ReplayCase {
     knownLostFacts: [],
     rawTokenRange: [27_000, 60_000],
     expectBaselineOverflow: true,
-    knownGaps: { "system-4k": RETAINED_TURNS_GAP, "system-8k": RETAINED_TURNS_GAP },
   };
 }
 
@@ -307,7 +307,6 @@ function repeatedReadCase(): ReplayCase {
     orderedFacts: [{ earlier: "$42,000", later: "$47,500" }],
     rawTokenRange: [27_000, 60_000],
     expectBaselineOverflow: true,
-    knownGaps: { "system-4k": RETAINED_TURNS_GAP },
   };
 }
 
@@ -366,7 +365,6 @@ function jsonTriageCase(): ReplayCase {
     knownLostFacts: [],
     rawTokenRange: [20_000, 60_000],
     expectBaselineOverflow: true,
-    knownGaps: { "system-4k": RETAINED_TURNS_GAP },
   };
 }
 

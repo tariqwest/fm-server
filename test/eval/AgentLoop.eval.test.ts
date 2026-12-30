@@ -45,8 +45,6 @@ import {
  */
 const SYSTEM_OVERFLOW_GAPS: Record<string, string> = {
   "none/off": "none never compacts, and every scenario starts above the system window",
-  "virtualize/ccr":
-    "virtualize keeps a fixed number of recent turns and never sheds them to fit the system window",
 };
 
 const strict = process.env.FM_SERVER_EVAL_STRICT === "1";

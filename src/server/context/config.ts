@@ -109,7 +109,7 @@ export function resolveContextConfig(options: ServerContextOptions = {}): Contex
       6000,
     ),
     maxRecentTurns:
-      options.contextMaxRecentTurns ?? process.env.FM_SERVER_CONTEXT_MAX_RECENT_TURNS
+      (options.contextMaxRecentTurns ?? process.env.FM_SERVER_CONTEXT_MAX_RECENT_TURNS)
         ? numberOption(
             options.contextMaxRecentTurns,
             "FM_SERVER_CONTEXT_MAX_RECENT_TURNS",

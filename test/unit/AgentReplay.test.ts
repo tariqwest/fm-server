@@ -137,6 +137,7 @@ describe("agent context replay", () => {
       "system-4k",
       "system-8k",
       "pcc-32k",
+      "pcc-32k-4t",
     ]);
     expect(report.failures).toEqual([]);
   }, 300_000);

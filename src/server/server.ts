@@ -31,7 +31,10 @@ export interface StartOptions {
    * (4096, or 8192 when the SDK reports 8k) and `pcc` uses 32768.
    */
   contextWindow?: number;
-  /** Maximum recent turns retained during context compaction (default 4). */
+  /**
+   * Maximum recent turns to retain. `compact` defaults to 4; `virtualize` keeps
+   * what fits the token budget unless this is set.
+   */
   contextMaxRecentTurns?: number;
   /** Default output-token reservation when `max_tokens` is omitted (default 512). */
   contextOutputReserve?: number;

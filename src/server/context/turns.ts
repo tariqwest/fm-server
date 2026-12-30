@@ -80,7 +80,10 @@ export function shortenTurn(turn: Turn, room: number, query: string): OpenAIMess
   const pointer = spillPointer(turn.id);
   const available = Math.max(0, room - pointer.length);
   const callCount = turn.messages.reduce((sum, m) => sum + (m.tool_calls?.length ?? 0), 0);
-  const argumentLimit = Math.max(MIN_EXCERPT_CHARS, Math.floor((available * 0.3) / (callCount || 1)));
+  const argumentLimit = Math.max(
+    MIN_EXCERPT_CHARS,
+    Math.floor((available * 0.3) / (callCount || 1)),
+  );
   const clipped = turn.messages.map((message) =>
     message.tool_calls
       ? {
