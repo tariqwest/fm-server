@@ -3,6 +3,12 @@ import type { ContextStore } from "./store.js";
 
 export const INTERNAL_TOOLS = ["ccr_inspect", "memory_search"] as const;
 
+export type InternalToolName = (typeof INTERNAL_TOOLS)[number];
+
+export function isInternalToolName(name: string): name is InternalToolName {
+  return (INTERNAL_TOOLS as readonly string[]).includes(name);
+}
+
 export class BoundaryEnclosure {
   constructor(private readonly store: ContextStore) {}
 
