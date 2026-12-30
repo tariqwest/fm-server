@@ -168,6 +168,7 @@ evalDescribe("agent loop — live context matrix", () => {
         if (!overflowGap) {
           for (const miss of misses) failures.push(`${label}/${miss.id}: ${miss.detail}`);
         }
+        if (result.emptyReply) failures.push(`${label}: ${result.emptyReply}`);
         if (result.termination === "max_steps") {
           failures.push(`${label}: hit the ${scenario.maxSteps}-step budget without an answer`);
         }

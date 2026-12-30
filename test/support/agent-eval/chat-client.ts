@@ -19,6 +19,7 @@ export interface ChatResult {
   toolCalls: ToolCall[];
   finishReason: string;
   promptTokens: number;
+  completionTokens: number;
   /** Hidden hops seen on the wire; always 0 for buffered responses. */
   hops: number;
   /** Raw response body, for wire-level leak assertions. */
@@ -32,6 +33,15 @@ export function isContextOverflow(message: string | undefined): boolean {
   return message !== undefined && OVERFLOW_MESSAGE.test(message);
 }
 
+/**
+ * A 200 with neither text nor tool calls. Generated tokens mean the model did
+ * write something and the server withheld it, such as an unparsed internal call.
+ */
+export function emptyReplyNote(result: ChatResult): string | undefined {
+  if (result.error || result.toolCalls.length > 0 || result.content?.trim()) return undefined;
+  return `empty reply, ${result.completionTokens} tokens generated`;
+}
+
 interface WireToolCall extends ToolCall {
   index?: number;
 }
@@ -43,7 +53,7 @@ interface WireBody {
     delta?: { content?: string; tool_calls?: WireToolCall[] };
     finish_reason?: string | null;
   }>;
-  usage?: { prompt_tokens?: number };
+  usage?: { prompt_tokens?: number; completion_tokens?: number };
 }
 
 function parseJson(text: string): WireBody | null {
@@ -70,6 +80,7 @@ function parseBuffered(status: number, wire: string): ChatResult {
     toolCalls: choice?.message?.tool_calls ?? [],
     finishReason: choice?.finish_reason ?? "stop",
     promptTokens: body?.usage?.prompt_tokens ?? 0,
+    completionTokens: body?.usage?.completion_tokens ?? 0,
     hops: 0,
     wire,
   };
@@ -82,6 +93,7 @@ export function parseEventStream(status: number, wire: string): ChatResult {
     toolCalls: [],
     finishReason: "stop",
     promptTokens: 0,
+    completionTokens: 0,
     hops: 0,
     wire,
   };
@@ -106,7 +118,10 @@ export function parseEventStream(status: number, wire: string): ChatResult {
       result.toolCalls.push(call);
     }
     if (choice?.finish_reason) result.finishReason = choice.finish_reason;
-    if (chunk.usage) result.promptTokens = chunk.usage.prompt_tokens ?? 0;
+    if (chunk.usage) {
+      result.promptTokens = chunk.usage.prompt_tokens ?? 0;
+      result.completionTokens = chunk.usage.completion_tokens ?? 0;
+    }
   }
   if (!done) result.error ??= "stream ended without [DONE]";
   return result;

@@ -22,7 +22,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { closeAppContext, createApp } from "../../src/server/app.js";
 import type { InferenceService } from "../../src/server/sdk/InferenceService.js";
-import { postChat } from "../support/agent-eval/chat-client.js";
+import { emptyReplyNote, postChat } from "../support/agent-eval/chat-client.js";
 import {
   describeModelQuota,
   quotaStopReason,
@@ -37,6 +37,8 @@ const MODES: EvalMode[] = ["off", "lite", "filler", "virtualize"];
 
 interface RunResult {
   answer: string;
+  /** Shown in place of the answer when the reply carried no text. */
+  note?: string;
   promptTokens: number;
   elapsedMs: number;
   hops: number;
@@ -78,9 +80,17 @@ async function runMode(testCase: ContextCase, mode: EvalMode): Promise<RunResult
       x_context_compression: virtualize ? "ccr" : mode,
       x_session_id: `eval-${testCase.id}`,
     });
-    if (result.error) throw new Error(result.error);
+    if (result.error) {
+      const after = result.hops > 0 ? ` (after ${result.hops} hidden hops)` : "";
+      throw new Error(`${result.error}${after}`);
+    }
+    const note =
+      result.toolCalls.length > 0
+        ? `called ${result.toolCalls.map((call) => call.function.name).join(", ")}`
+        : emptyReplyNote(result);
     return {
       answer: result.content ?? "",
+      ...(note ? { note } : {}),
       promptTokens: result.promptTokens,
       elapsedMs: performance.now() - started,
       hops: result.hops,
@@ -145,7 +155,7 @@ evalDescribe("context suite — live scorecard", () => {
         } else if (knownGap) {
           resolvedGaps.push(`${testCase.id}/${mode}`);
         }
-        if (result.answer.trim().length === 0) failures.push(`${testCase.id}/${mode}: empty`);
+        if (result.note) failures.push(`${testCase.id}/${mode}: ${result.note}`);
         if (
           (mode === "lite" || mode === "filler") &&
           baselineTokens !== null &&
@@ -169,7 +179,7 @@ evalDescribe("context suite — live scorecard", () => {
             String(result.promptTokens).padStart(8),
             String(result.hops).padStart(5),
             String(Math.round(result.elapsedMs)).padStart(6),
-            result.answer.replace(/\s+/g, " ").slice(0, 80),
+            (result.note ? `[${result.note}]` : result.answer.replace(/\s+/g, " ")).slice(0, 80),
           ].join(" "),
         );
       }

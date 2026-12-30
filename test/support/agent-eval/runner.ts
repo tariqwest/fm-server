@@ -20,7 +20,7 @@ import {
 } from "../../../src/server/context/config.js";
 import type { OpenAIMessage } from "../../../src/server/openai/index.js";
 import type { InferenceService } from "../../../src/server/sdk/InferenceService.js";
-import { isContextOverflow, postChat } from "./chat-client.js";
+import { emptyReplyNote, isContextOverflow, postChat } from "./chat-client.js";
 import { estimatedTokens, pressureTurns } from "./fixtures.js";
 import type {
   AgentScenario,
@@ -43,7 +43,7 @@ export interface TurnMetrics {
   hops: number;
 }
 
-export type TerminationReason = "answer" | "max_steps" | "error";
+export type TerminationReason = "answer" | "empty" | "max_steps" | "error";
 
 export interface AgentRunMetrics {
   scenarioId: string;
@@ -54,6 +54,8 @@ export interface AgentRunMetrics {
   answer: string;
   answers: string[];
   error?: string;
+  /** Set when the last reply was a 200 with nothing in it. */
+  emptyReply?: string;
   steps: number;
   toolCalls: number;
   invalidToolCalls: number;
@@ -214,6 +216,7 @@ export async function runAgentScenario(
   let termination: TerminationReason = "max_steps";
   let error: string | undefined;
   let answer = "";
+  let emptyReply: string | undefined;
 
   try {
     const phases: Array<string | undefined> = [undefined, scenario.followUp];
@@ -267,7 +270,8 @@ export async function runAgentScenario(
         if (calls.length === 0) {
           answer = result.content ?? "";
           answers.push(answer);
-          termination = "answer";
+          emptyReply = emptyReplyNote(result);
+          termination = emptyReply ? "empty" : "answer";
           break;
         }
 
@@ -311,6 +315,7 @@ export async function runAgentScenario(
       answer,
       answers,
       ...(error ? { error } : {}),
+      ...(emptyReply ? { emptyReply } : {}),
       steps,
       toolCalls,
       invalidToolCalls,
