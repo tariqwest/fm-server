@@ -38,12 +38,20 @@ Run these from your own Terminal, in the repository.
      "apiKeyEnv": null,
      "models": {
        "main": {
-         "id": "homeserver-ext/auto/qwen3.8-27b",
-         "inputPerMTok": null,
-         "outputPerMTok": null,
-         "extraBody": { "enable_thinking": false }
+         "id": "homeserver-ext/cheaperinf/qwen3.8-27b",
+         "inputPerMTok": 0.13,
+         "outputPerMTok": 0.78,
+         "extraBody": {
+           "reasoning": { "effort": "none" },
+           "provider": { "quantizations": ["fp16", "bf16", "fp8"] }
+         }
        },
-       "second": null
+       "second": {
+         "id": "homeserver-ext/cheaperinf/gemma-4-31b-it",
+         "inputPerMTok": 0.065,
+         "outputPerMTok": 0.11,
+         "extraBody": {}
+       }
      }
    }
    ```
@@ -51,13 +59,16 @@ Run these from your own Terminal, in the repository.
 2. Change what differs. Any OpenAI-compatible address works. Plain `http` is accepted
    for this Mac and its local network only.
    - `second` takes the same fields as `main` and is optional.
-   - Prices are dollars per million tokens. With `null`, the plan and the results show
-     request and token counts and "price unknown".
-   - `extraBody` is where thinking is turned off, because PCC's replies through
-     `fm serve` have none. The field depends on the provider: this gateway takes
-     `enable_thinking: false` for Qwen and ignores `reasoning_effort` and
-     `chat_template_kwargs`. OpenRouter takes `"reasoning": { "effort": "none" }`.
-     The summary warns when a model was thinking anyway.
+   - Prices are dollars per million tokens. CheaperInference changes its rates, so the
+     summary adds up the cost each reply reports instead. With `null` prices, the plan
+     shows request and token counts and "price unknown".
+   - `extraBody` holds extra request fields. Use it to turn thinking off, because PCC's
+     replies through `fm serve` have none. The field depends on the provider. Gemma
+     needs none on this route. The summary warns when a model was thinking anyway.
+   - `quantizations` keeps Qwen off 4-bit builds, going by what each host reports. A
+     request fails if no host matches. It has not been tried with Gemma.
+   - Both models name one route on purpose. The gateway's routing group for Gemma can
+     reach a Google route that writes its thinking into the answer.
 
 3. See the plan and the request cap. This sends nothing:
 
@@ -98,6 +109,61 @@ the range. Treat a difference inside that range as noise.
 Every reply's model, `system_fingerprint`, provider, and gateway headers are saved in
 `summary.json`. The summary prints `HOST CHANGED` when they differ within a run, and
 `HOST UNKNOWN` when the gateway names only itself.
+
+## Calibration
+
+This checks how closely a stand-in matches real PCC. It sends 40 fixed prompts to PCC,
+20 a day over two days, and 31 of them to a stand-in five times each, then compares the
+scores. **It has not been run yet.**
+
+1. See what each part would send. Neither command sends anything:
+
+   ```bash
+   bun run calibrate:stand-in --target pcc
+   bun run calibrate:stand-in --target stand-in
+   ```
+
+2. Send the first day to **real PCC**, with `fm serve` running in Terminal. Run the
+   same command again at least 24 hours later for the second day:
+
+   ```bash
+   bun run calibrate:stand-in --target pcc --send-to-pcc
+   ```
+
+3. Send the same prompts to a stand-in. Add `--model second` for the other model:
+
+   ```bash
+   bun run calibrate:stand-in --target stand-in --yes
+   ```
+
+4. Compare them. This only reads saved replies:
+
+   ```bash
+   bun run calibrate:stand-in
+   ```
+
+What protects the PCC allowance:
+
+- Each of the 40 prompts is sent at most once and never retried. A failed prompt still
+  counts as used.
+- At most 20 go out in any 24 hours, counted together with `--mode record`.
+- The quota is checked before every prompt. Sending stops when it is nearly used up or
+  `fm serve` doesn't report it.
+- Ctrl-C waits for the current reply. Running a command again goes on where it stopped.
+
+The prompts, their order, the grading, and the pass criteria are fixed by hashes in
+`calibration-frozen.json`, so nobody can adjust them after seeing PCC's replies. If
+any of them changes, the script refuses to send. `--freeze` stores new hashes and only
+works while no reply has been saved.
+
+A pass needs the stand-in to be within 4 of PCC's score on 28 scored prompts, within 2
+on the 12 tool-call prompts, and within 2 on the 8 long-context ones. The rest of the
+criteria are in `calibration-grading.ts`. It is a coarse check: it can catch a clearly
+wrong stand-in but cannot prove that two models are equal.
+
+Replies are saved in `.stand-in/calibration/`. PCC's also go to the recordings, so they
+can be replayed. Try the whole thing with `--fake`, which uses a pretend PCC and
+provider and keeps its files in `.stand-in/fake/`.
 
 ## Limits
 

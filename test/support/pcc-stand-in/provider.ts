@@ -159,7 +159,8 @@ function readReply(
   const choice = body?.choices?.[0];
   if (!body || body.error || !choice?.message) throw new Error("no choices");
   const content = choice.message.content ?? "";
-  const thought = /^\s*<think>([\s\S]*?)<\/think>/.exec(content)?.[1]?.trim();
+  // Some hosts put thinking in the answer and report no reasoning tokens for it.
+  const thought = /^\s*<(think|thought|thinking)>\s*(?!<\/\1>)\S/.test(content);
   const { usage } = body;
   const measured =
     typeof usage?.prompt_tokens === "number" && typeof usage.completion_tokens === "number";
