@@ -186,6 +186,17 @@ describe("live stand-in", () => {
     expect(fake.calls).toHaveLength(0);
   });
 
+  test("notices thinking written into the answer, with no reasoning tokens reported", async () => {
+    const { fake, server } = live();
+    const say = (content: string) =>
+      fake.failNext(() => Response.json({ choices: [{ message: { content } }] }));
+    for (const text of ["<thought>* Multiply", "<think>\nhm</think>391", "<think>\n</think>391"]) {
+      say(text);
+      await post(server.socket, ask("17*23?"));
+    }
+    expect(server.requests.map((item) => item.thinking)).toEqual([true, true, false]);
+  });
+
   test("retries a busy provider and counts every try against the cap", async () => {
     const { fake, guard, server } = live({}, new SpendGuard(2, 5));
     fake.failNext(() => new Response("", { status: 503 }));
