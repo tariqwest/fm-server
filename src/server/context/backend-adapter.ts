@@ -1,4 +1,3 @@
-import { type FmModel, respond } from "fm-serve-anywhere";
 import type { OpenAIMessage } from "../openai/index.js";
 
 export function translateMessagesForFm(messages: OpenAIMessage[]): {
@@ -41,21 +40,16 @@ function text(message: OpenAIMessage): string {
   return "";
 }
 
-export async function runVirtualizedFmServe(
-  messages: OpenAIMessage[],
-  model: FmModel,
-  signal?: AbortSignal,
+/**
+ * fm-serve-anywhere does not forward temperature, max_tokens, or seed.
+ * Keep those controls as instruction text instead of pretending they are native.
+ */
+export function withGenerationControlInstructions(
+  instructions: string | undefined,
   options?: { temperature?: number; maxTokens?: number; seed?: number },
-): Promise<string> {
-  const translated = translateMessagesForFm(messages);
-  const generationInstructions =
-    options?.temperature != null || options?.maxTokens != null || options?.seed != null
-      ? `${translated.instructions ?? ""}\n\nGeneration controls: temperature=${options?.temperature ?? "default"}, max_tokens=${options?.maxTokens ?? "default"}, seed=${options?.seed ?? "default"}.`
-      : translated.instructions;
-  const result = await respond(translated.prompt, {
-    model,
-    instructions: generationInstructions,
-    signal,
-  });
-  return result.text;
+): string | undefined {
+  if (options?.temperature == null && options?.maxTokens == null && options?.seed == null) {
+    return instructions;
+  }
+  return `${instructions ?? ""}\n\nGeneration controls: temperature=${options?.temperature ?? "default"}, max_tokens=${options?.maxTokens ?? "default"}, seed=${options?.seed ?? "default"}.`;
 }

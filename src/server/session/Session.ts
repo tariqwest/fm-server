@@ -5,14 +5,14 @@
 // ============================================================================
 
 import type { LanguageModelSession } from "javascript-apple-fm-sdk";
-import { AfmError } from "../errors/AfmError.js";
 import type { ModelBackend, ModelID } from "../backend/ModelBackend.js";
-import {
-  InferenceService,
-  type InferenceRespondResult,
-  type InferenceStreamEvent,
-} from "../sdk/InferenceService.js";
+import { AfmError } from "../errors/AfmError.js";
 import { FmServeInferenceService } from "../fm-serve/FmServeInferenceService.js";
+import type {
+  InferenceRespondResult,
+  InferenceService,
+  InferenceStreamEvent,
+} from "../sdk/InferenceService.js";
 
 export interface SessionOptions {
   temperature?: number;
@@ -51,11 +51,28 @@ export class Session {
     }
   }
 
-  async respond(prompt: string, options?: SessionOptions): Promise<SessionRespondResult> {
-    if (this.backend === "fmServe") {
-      return FmServeInferenceService.respond(prompt, this.instructions, this.model, options);
+  async respond(
+    prompt: string,
+    options?: SessionOptions,
+    signal?: AbortSignal,
+  ): Promise<SessionRespondResult> {
+    if (signal?.aborted) {
+      throw new Error("Request aborted");
     }
-    return this.inference!.respond(this.sdkSession!, prompt, options);
+    if (this.backend === "fmServe") {
+      return FmServeInferenceService.respond(
+        prompt,
+        this.instructions,
+        this.model,
+        options,
+        signal,
+      );
+    }
+    const result = await this.inference!.respond(this.sdkSession!, prompt, options);
+    if (signal?.aborted) {
+      throw new Error("Request aborted");
+    }
+    return result;
   }
 
   async *stream(
