@@ -10,6 +10,7 @@
 import type { ModelID } from "../backend/ModelBackend.js";
 import type { BoundaryEnclosure } from "../context/enclosure.js";
 import {
+  HopBudgetError,
   type HopInferenceResult,
   HopLimitError,
   type HopUsage,
@@ -203,18 +204,23 @@ type SystemOutcome =
   | { kind: "invalidTools"; result: AutoRouteResult }
   | { kind: "exhausted" };
 
+/** Artifact ids that hidden hops looked at, kept for map-reduce. */
+type Retrieved = Set<string>;
+
 export async function runAutoRoute(options: AutoRouteOptions): Promise<AutoRouteResult> {
   const debug = options.debug ?? (() => {});
   const tokens = await options.countTokens(options.prompt, options.instructions);
   const fits = (model: ModelID) =>
     tokens + options.tiers[model].outputReserve <= options.tiers[model].contextWindow;
 
+  const retrieved: Retrieved = new Set();
   let system: SystemOutcome | undefined;
   if (options.startModel === "system" && !options.multiFile && fits("system")) {
-    system = await trySystem(options);
+    system = await trySystem(options, retrieved);
     if (system.kind === "answered") return system.result;
   }
 
+  let retrievalFailed = false;
   let blocked: unknown = fits("pcc")
     ? await options.gate.check(options.signal)
     : { kind: "contextOverflow" };
@@ -222,12 +228,21 @@ export async function runAutoRoute(options: AutoRouteOptions): Promise<AutoRoute
     debug(`auto route: pcc (${tokens} tokens, system=${system?.kind ?? "skipped"})`);
     await options.onProgress?.("route=pcc");
     try {
-      const { rawContent: _raw, ...result } = await attempt(options, "pcc", options.prompt);
+      const { rawContent: _raw, ...result } = await attempt(
+        options,
+        "pcc",
+        options.prompt,
+        retrieved,
+      );
       return result;
     } catch (err) {
       if (options.signal?.aborted) throw err;
-      const error = AfmError.reclassifyForBackend(AfmError.classify(err), "fmServe");
+      const error: AfmError =
+        err instanceof HopBudgetError
+          ? { kind: "contextOverflow" }
+          : AfmError.reclassifyForBackend(AfmError.classify(err), "fmServe");
       if (!(err instanceof HopLimitError) && !PCC_FALLBACK_KINDS.has(error.kind)) throw err;
+      retrievalFailed = err instanceof HopLimitError || err instanceof HopBudgetError;
       await options.gate.recordFailure(error, options.signal);
       blocked = err instanceof HopLimitError ? err : error;
     }
@@ -236,9 +251,10 @@ export async function runAutoRoute(options: AutoRouteOptions): Promise<AutoRoute
   // PCC could not improve on a malformed tool call, so return it as explicit
   // `system` would.
   if (system?.kind === "invalidTools") return system.result;
-  if (!system && fits("system")) {
+  // `system` has less room for the same retrieval, so it would answer without it.
+  if (!system && !retrievalFailed && fits("system")) {
     await options.onProgress?.("route=system");
-    system = await trySystem(options);
+    system = await trySystem(options, retrieved);
     if (system.kind !== "exhausted") return system.result;
   }
 
@@ -246,7 +262,7 @@ export async function runAutoRoute(options: AutoRouteOptions): Promise<AutoRoute
   await options.onProgress?.("route=system-map-reduce");
   try {
     const reduced = await runMapReduce({
-      sources: collectMapSources(options.messages, options.store, options.sessionId),
+      sources: collectMapSources(options.messages, options.store, options.sessionId, retrieved),
       question: options.question,
       questionIsLatest: options.messages.at(-1)?.role === "user",
       instructions: options.answerInstructions,
@@ -282,12 +298,12 @@ const PCC_FALLBACK_KINDS = new Set<AfmError["kind"]>([
 ]);
 
 /** Runs `system`, retrying one malformed tool call before giving up. */
-async function trySystem(options: AutoRouteOptions): Promise<SystemOutcome> {
+async function trySystem(options: AutoRouteOptions, retrieved: Retrieved): Promise<SystemOutcome> {
   let prompt = options.prompt;
   let invalid: AutoRouteResult | undefined;
   for (let tries = 0; tries < 2; tries += 1) {
     try {
-      const { rawContent, ...reply } = await attempt(options, "system", prompt);
+      const { rawContent, ...reply } = await attempt(options, "system", prompt, retrieved);
       const result = invalid ? { ...reply, usage: addUsage(invalid.usage, reply.usage) } : reply;
       const reason = invalidToolCallReason(rawContent, reply.clientCalls, options.tools);
       if (!reason) return { kind: "answered", result };
@@ -297,7 +313,9 @@ async function trySystem(options: AutoRouteOptions): Promise<SystemOutcome> {
     } catch (err) {
       if (options.signal?.aborted) throw err;
       const exhausted =
-        err instanceof HopLimitError || AfmError.classify(err).kind === "contextOverflow";
+        err instanceof HopLimitError ||
+        err instanceof HopBudgetError ||
+        AfmError.classify(err).kind === "contextOverflow";
       if (!exhausted) throw err;
       options.debug?.("auto route: system exhausted its hops or window");
       break;
@@ -306,26 +324,48 @@ async function trySystem(options: AutoRouteOptions): Promise<SystemOutcome> {
   return invalid ? { kind: "invalidTools", result: invalid } : { kind: "exhausted" };
 }
 
+/** Reads ids from `ccr_inspect` arguments or `memory_search` hits. */
+function artifactIds(json: string): string[] {
+  try {
+    const parsed = JSON.parse(json) as unknown;
+    return [parsed].flat().flatMap((entry) => {
+      const id = (entry as { id?: unknown } | null)?.id;
+      return typeof id === "string" ? [id] : [];
+    });
+  } catch {
+    return [];
+  }
+}
+
 async function attempt(
   options: AutoRouteOptions,
   model: ModelID,
   prompt: string,
+  retrieved: Retrieved,
 ): Promise<AutoRouteResult & { rawContent: string }> {
-  const { contextWindow, outputReserve } = options.tiers[model];
-  // Retrieval results grow the follow-up prompt, so every hop is budgeted.
-  const infer = async (next: string) => {
-    const tokens = await options.countTokens(next, options.instructions);
-    if (tokens + outputReserve > contextWindow) {
-      throw { kind: "contextOverflow" } satisfies AfmError;
-    }
-    return options.infer(model, next, options.instructions);
-  };
+  const inputBudget = options.tiers[model].contextWindow - options.tiers[model].outputReserve;
+  const countTokens = (next: string) => options.countTokens(next, options.instructions);
+  const infer = (next: string) => options.infer(model, next, options.instructions);
+  if ((await countTokens(prompt)) > inputBudget) {
+    throw { kind: "contextOverflow" } satisfies AfmError;
+  }
   const hopped = await resolveVirtualizeHops({
     initial: await infer(prompt),
     prompt,
     maxInternalHops: options.maxInternalHops,
-    enclosure: options.enclosure,
+    enclosure: {
+      execute: (name, args) => {
+        const result = options.enclosure.execute(name, args);
+        for (const id of artifactIds(name === "memory_search" ? result : args)) retrieved.add(id);
+        return result;
+      },
+    },
     infer,
+    inputBudget,
+    countTokens,
+    // Results accumulate and are trimmed from the end, so later hops cannot
+    // recover the cut text. Another tier or map-reduce can read all of it.
+    oversized: "throw",
     onHop: (hop) => options.onProgress?.(`hop=${hop}`),
   });
   return {

@@ -197,6 +197,91 @@ test("a hop result that would overflow system escalates instead of being sent", 
   expect(modelsCalled()).toEqual(["system", "pcc"]);
 });
 
+describe("an inspect result too large for a 4k system window", () => {
+  // About 12,000 characters once numbered, with the fact near the end.
+  const log = Array.from({ length: 400 }, (_, index) =>
+    index === 390 ? "crate flagged as WH-7731" : "pallet manifest entry",
+  ).join("\n");
+  const id = new Bun.CryptoHasher("sha256").update(`assistant: ${log}`).digest("hex");
+  const inspect = toolCall("ccr_inspect", { id, start: 1, end: 400 });
+  // Matches only the newer turns, so the log is absent from the proactive memory
+  // and a hop is the one way to reach it.
+  const messages = [{ role: "user", content: "Read the note" }];
+  const inspectThenAnswer: Reply = (prompt) =>
+    prompt.includes("Internal retrieval results:")
+      ? `found: ${prompt.match(/WH-\d+/)?.[0] ?? "nothing"}`
+      : inspect;
+
+  beforeEach(async () => {
+    start({ contextWindow: 4096, contextOutputReserve: 1100 });
+    const later = ["one", "two", "three", "four"].flatMap((word) => [
+      { role: "user", content: `note ${word}` },
+      { role: "assistant", content: `noted ${word}` },
+    ]);
+    await post({ messages: [{ role: "assistant", content: log }, ...later, ...messages] });
+    calls.length = 0;
+  });
+
+  afterEach(() => {
+    expect(calls[0]?.instructions).toContain("<proactive_memory>");
+    expect(calls[0]?.instructions).not.toContain("pallet");
+  });
+
+  test("escalates to pcc without asking system to answer from trimmed text", async () => {
+    replies.system = inspectThenAnswer;
+    replies.pcc = inspectThenAnswer;
+    start({ contextOutputReserve: 1100 });
+    const { model, choice } = await answer({ messages });
+    expect(model).toBe("pcc");
+    expect(choice.message.content).toBe("found: WH-7731");
+    expect(modelsCalled()).toEqual(["system", "pcc", "pcc"]);
+    expect(JSON.stringify(calls)).not.toContain("Result truncated");
+  });
+
+  for (const [name, reply, hops] of [
+    ["does not fit", () => inspect, 4],
+    ["runs out of hops", () => toolCall("ccr_inspect", { id, start: 1, end: 20 }), 1],
+    [
+      "arrives through memory_search",
+      (prompt: string) =>
+        prompt.includes("Internal retrieval results:")
+          ? inspect
+          : toolCall("memory_search", { query: "crate flagged" }),
+      1,
+    ],
+  ] as Array<[string, Reply, number]>) {
+    test(`map-reduces the full artifact when pcc is unavailable and it ${name}`, async () => {
+      start({ contextWindow: 4096, contextOutputReserve: 1100, contextMaxInternalHops: hops });
+      pccHealth = { available: false, reason: "offline" };
+      replies.system = (prompt, instructions) =>
+        /Facts:$|Facts from the conversation/.test(prompt)
+          ? mapReply(prompt, instructions)
+          : reply(prompt, instructions);
+      const { model, choice } = await answer({ messages });
+      expect(model).toBe("system");
+      expect(choice.message.content).toBe("reduced: WH-7731");
+      expect(JSON.stringify(calls)).not.toContain("Result truncated");
+    });
+  }
+
+  test("falls back to map-reduce when the result does not fit pcc either", async () => {
+    replies.pcc = () => inspect;
+    replies.system = mapReply;
+    const { model, choice } = await answer({ model: "pcc", x_route: "auto", messages });
+    expect(model).toBe("system");
+    expect(choice.message.content).toBe("reduced: WH-7731");
+  });
+
+  test("streams the escalated answer", async () => {
+    replies.system = inspectThenAnswer;
+    replies.pcc = inspectThenAnswer;
+    start({ contextOutputReserve: 1100 });
+    const body = await (await post({ messages, stream: true })).text();
+    expect(body).toContain('"content":"found: WH-7731"');
+    expect(body).not.toContain('"model":"system"');
+  });
+});
+
 test("a malformed system tool call retries once, then escalates", async () => {
   const tools = [READ_FILE_TOOL];
   replies.system = (prompt) =>

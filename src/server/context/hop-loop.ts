@@ -66,7 +66,7 @@ export function partitionToolCalls(calls: ParsedToolCall[] | null): {
 }
 
 export function executeInternalCalls(
-  enclosure: BoundaryEnclosure,
+  enclosure: Pick<BoundaryEnclosure, "execute">,
   calls: ParsedToolCall[],
 ): ExecutedInternalCall[] {
   return calls.map((call) => ({
@@ -137,12 +137,14 @@ export async function fitHopFollowupPrompt(options: {
   executed: ExecutedInternalCall[];
   inputBudget?: number;
   countTokens?: (prompt: string) => Promise<number>;
+  oversized?: "trim" | "throw";
 }): Promise<string> {
   const full = buildHopFollowupPrompt(options.userPrompt, options.executed);
   if (options.inputBudget == null || !options.countTokens) return full;
   const budget = options.inputBudget;
   const fullTokens = await options.countTokens(full);
   if (fullTokens <= budget) return full;
+  if (options.oversized === "throw") throw new HopBudgetError(fullTokens, budget);
 
   const raw = options.executed.map((entry) => `${entry.name}: ${entry.result}`).join("\n");
   let low = 0;
@@ -181,11 +183,13 @@ export async function resolveVirtualizeHops(options: {
   initial: HopInferenceResult;
   prompt: string;
   maxInternalHops: number;
-  enclosure: BoundaryEnclosure;
+  enclosure: Pick<BoundaryEnclosure, "execute">;
   infer: (prompt: string) => Promise<HopInferenceResult>;
   onHop?: (hop: number) => Promise<void> | void;
   inputBudget?: number;
   countTokens?: (prompt: string) => Promise<number>;
+  /** `throw` lets a caller with another route avoid answering from trimmed results. */
+  oversized?: "trim" | "throw";
 }): Promise<{
   content: string;
   /** Last model reply before sanitizing; server-side checks only. */
@@ -240,6 +244,7 @@ export async function resolveVirtualizeHops(options: {
       executed,
       inputBudget: options.inputBudget,
       countTokens: options.countTokens,
+      oversized: options.oversized,
     });
     const followup = await options.infer(followupPrompt);
     content = followup.content;

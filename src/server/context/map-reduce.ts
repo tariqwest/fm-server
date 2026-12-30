@@ -45,11 +45,13 @@ export function latestUserText(messages: OpenAIMessage[]): string {
  * Expand prepared virtualize messages into full source texts. Reduced tool
  * outputs and compacted turns are replaced by their stored originals. Lookups
  * use `sessionId`, so a hash owned by another session never resolves.
+ * `retrieved` adds artifacts that only a hidden hop reached.
  */
 export function collectMapSources(
   messages: OpenAIMessage[],
   store: Pick<ContextStore, "get">,
   sessionId: string,
+  retrieved: Iterable<string> = [],
 ): string[] {
   const sources: string[] = [];
   const seen = new Set<string>();
@@ -96,7 +98,7 @@ export function collectMapSources(
       .join(", ");
     expand(`${message.role}: ${[text, calls && `called ${calls}`].filter(Boolean).join("\n")}`);
   }
-  for (const id of recalled) visit(id);
+  for (const id of [...recalled, ...retrieved]) visit(id);
   return sources;
 }
 
