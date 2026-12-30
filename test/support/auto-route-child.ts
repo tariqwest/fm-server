@@ -360,6 +360,33 @@ describe("explicit virtualize pages through results larger than a 4k window", ()
     expect(last.match(/Fetch the rest/g)?.length ?? 0).toBeLessThanOrEqual(1);
   });
 
+  // Live, two searches took the third call to 4,461 tokens before results were budgeted.
+  for (const stream of [false, true]) {
+    test(`repeated searches never overflow the third call, stream=${stream}`, async () => {
+      start({ contextWindow: 4096, contextOutputReserve: 1100 });
+      const shipments = Array.from({ length: 6 }, (_, row) => ({
+        role: "assistant",
+        content: `Meridian vendor shipment ${row}. ${`pallet ${row} `.repeat(300)}`,
+      }));
+      const fields = { model: "system", x_context_strategy: "virtualize" };
+      await post({ ...fields, messages: [...shipments, ...later, ...messages] });
+      calls.length = 0;
+      replies.system = () => {
+        const query = ["vendor", "Meridian"][calls.length - 1];
+        return query ? toolCall("memory_search", { query }) : "4 shipments";
+      };
+      const response = await post({ ...fields, messages, stream });
+      expect(await response.text()).toContain("4 shipments");
+      const sizes = calls.map(({ prompt, instructions }) =>
+        Math.ceil((prompt.length + instructions.length) / 4),
+      );
+      expect(sizes).toHaveLength(3);
+      expect(Math.max(...sizes)).toBeLessThanOrEqual(INPUT_BUDGET);
+      expect(calls[2]?.prompt).toContain('[Removed to make room: search "vendor"');
+      expect(calls[2]?.prompt).toContain("Meridian vendor shipment");
+    });
+  }
+
   test("beyond the hop cap, the notice says so and a query still reaches the fact", async () => {
     const log = lines(8000, 7990);
     expect(await ask(log, { query: "flagged as" })).toContain(`found ${FACT}`);
@@ -461,12 +488,19 @@ describe("an internal call that does not parse", () => {
   const cut =
     '{"tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "memory_se';
   const cutArguments = `${cut}arch", "arguments": "{\\"query\\": \\"ware`;
-  // Recorded from `system`: complete except for one closing brace.
+  // The next three were recorded from live `system` on 2026-12-30.
+  const cutAtQuery =
+    '{"tool_calls": [{"id": "call_001", "type": "function", "function": {"name": "memory_search", "arguments": "{\\"query\\": \\"';
+  const inspectMissingBrace = (id: string) =>
+    `{"tool_calls": [{"id": "call_001", "type": "function", "function": {"name": "ccr_inspect", "arguments": "{\\"id\\": \\"${id}\\"}"}]}`;
   const missingBrace =
     '{"tool_calls": [{"id": "call_001", "type": "memory_search", "function": {"name": "memory_search", "arguments": "{\\"query\\": \\"warehouse code\\"}"}]}';
   const broken = {
     "is cut off in its name": cut,
     "is cut off in its arguments": cutArguments,
+    "is cut off where the live replies were": cutAtQuery,
+    "is complete but malformed beyond recovery":
+      '{"tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "memory_search", "arguments": {"query": "code"}]}',
     "follows some prose": `Let me check. ${cutArguments}`,
     "uses function syntax": 'memory_search({"query": "ware',
     "is an empty reply": "  ",
@@ -534,17 +568,29 @@ describe("an internal call that does not parse", () => {
     }
   }
 
-  for (const fields of [EXPLICIT, {}]) {
-    test(`a complete call missing a brace runs without a retry, ${JSON.stringify(fields)}`, async () => {
-      replies.system = (prompt) =>
-        prompt.includes("Internal retrieval results:")
-          ? `found ${prompt.match(/WH-\d+/)?.[0]}`
-          : missingBrace;
-      const { choice, wire } = await answer({ ...fields, messages });
-      expect(choice.message.content).toBe("found WH-4417");
-      expectClean(wire);
-      expect(modelsCalled()).toEqual(["system", "system"]);
-    });
+  const stored = new Bun.CryptoHasher("sha256")
+    .update("user: Store warehouse code WH-4417.")
+    .digest("hex");
+  for (const [name, reply] of [
+    ["memory_search", missingBrace],
+    ["ccr_inspect", inspectMissingBrace(stored)],
+  ] as const) {
+    for (const fields of [EXPLICIT, {}]) {
+      for (const stream of [false, true]) {
+        test(`a complete ${name} call missing a brace runs without a retry, ${JSON.stringify({ ...fields, stream })}`, async () => {
+          replies.system = (prompt) =>
+            prompt.includes("Internal retrieval results:")
+              ? `found ${prompt.match(/WH-\d+/)?.[0]}`
+              : reply;
+          const response = await post({ ...fields, messages, stream });
+          const wire = await response.text();
+          expect(response.status).toBe(200);
+          expect(wire).toContain('"content":"found WH-4417"');
+          expectClean(wire);
+          expect(modelsCalled()).toEqual(["system", "system"]);
+        });
+      }
+    }
   }
 
   test("a correction that would not fit is not sent", async () => {
