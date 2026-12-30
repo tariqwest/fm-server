@@ -29,7 +29,7 @@ import { type CostEstimate, estimateRun, formatTokens, formatUsd } from "./estim
 import { startFakeProvider } from "./fake-provider.js";
 import { SpendGuard } from "./limits.js";
 import { createProvider } from "./provider.js";
-import { APPROVED_PCC_PROMPTS, PccLedger, RecordingStore } from "./recordings.js";
+import { APPROVED_PCC_PROMPTS, PccLedger, RecordingStore, lockPcc } from "./recordings.js";
 import { type Backend, type RequestRecord, startPccStandIn } from "./server.js";
 import { type RunScores, describeSpread, readRow } from "./spread.js";
 import { checkHosts } from "./upstream.js";
@@ -294,6 +294,7 @@ async function main(argv: string[]): Promise<number> {
   }
 
   ensureHome(home);
+  const unlock = args.mode === "record" ? lockPcc(home) : undefined;
   const startedAt = new Date();
   const resultDir = join(
     home,
@@ -371,6 +372,7 @@ async function main(argv: string[]): Promise<number> {
       runs.push(await runOnce(printer(args.repeat > 1 ? `${label}, run ${index}` : label)));
     }
   } finally {
+    unlock?.();
     await fake?.stop();
   }
 

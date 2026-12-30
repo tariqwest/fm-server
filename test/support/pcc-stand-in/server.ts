@@ -253,6 +253,8 @@ export function startPccStandIn(options: StandInOptions): StandIn {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(call),
+      // A reused connection may be retried by `fetch` itself, unseen by the ledger.
+      keepalive: false,
       signal: AbortSignal.timeout(280_000),
     });
     const chunks: Array<{ ms: number; data: string }> = [];
