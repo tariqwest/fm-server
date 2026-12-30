@@ -70,14 +70,18 @@ export class BoundaryEnclosure {
     const end = Number.isInteger(value.end)
       ? Math.min(lines.length, Number(value.end))
       : Math.min(lines.length, start + 100);
-    const selected = lines.slice(start - 1, Math.max(start, end));
+    const selected = lines.slice(start - 1, Math.max(start, end)).map((line, index) => ({
+      number: start + index,
+      line,
+    }));
     const query = typeof value.query === "string" ? value.query : "";
     const filtered = query
-      ? selected.filter((line) => line.toLowerCase().includes(query.toLowerCase()))
+      ? selected.filter((entry) => entry.line.toLowerCase().includes(query.toLowerCase()))
       : selected;
-    return filtered
-      .map((line, index) => `${start + index}: ${line}`)
-      .join("\n")
-      .slice(0, 12_000);
+    const rendered = filtered.map((entry) => `${entry.number}: ${entry.line}`).join("\n");
+    if (rendered.length <= 12_000) return rendered;
+    const kept = rendered.slice(0, 12_000);
+    const lastNumber = Number(kept.match(/(?:^|\n)(\d+): [^\n]*$/)?.[1] ?? start);
+    return `${kept}\n[Result truncated at 12000 characters. Fetch the rest with ccr_inspect id=${value.id} start=${lastNumber + 1}.]`;
   }
 }

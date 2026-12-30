@@ -87,7 +87,10 @@ mock.module("fm-serve-anywhere", () => ({
 
 const { closeAppContext, createApp } = await import("../../src/server/app.js");
 
-function makeApp(maxInternalHops = 4) {
+function makeApp(
+  maxInternalHops = 4,
+  window: { contextWindow?: number; contextOutputReserve?: number } = {},
+) {
   const contextCacheDir = mkdtempSync(join(tmpdir(), "fm-server-hidden-hops-"));
   const inference = {
     contextSize: 4096,
@@ -99,12 +102,16 @@ function makeApp(maxInternalHops = 4) {
   const app = createApp({
     inference,
     contextCacheDir,
-    contextWindow: 32768,
-    contextOutputReserve: 512,
+    contextWindow: window.contextWindow ?? 32768,
+    contextOutputReserve: window.contextOutputReserve ?? 512,
     contextMaxRecentTurns: 1,
     contextMaxInternalHops: maxInternalHops,
   });
   return { app, contextCacheDir };
+}
+
+function countedTokens(call: { prompt: string; instructions?: string }): number {
+  return Math.ceil((call.prompt.length + (call.instructions?.length ?? 0)) / 4);
 }
 
 const HISTORY = [
@@ -209,6 +216,76 @@ test("mixed internal and client tools return only the client call", async () => 
     expect(wire).not.toContain("ccr_inspect");
     expect(wire).not.toContain("memory_search");
     expect(respondCalls.length).toBe(1);
+  } finally {
+    closeAppContext(app);
+    rmSync(contextCacheDir, { recursive: true, force: true });
+  }
+});
+
+test("hop follow-ups fit a 4k window and explain truncated inspects", async () => {
+  script = "inspect-then-answer";
+  respondCalls.length = 0;
+  const { app, contextCacheDir } = makeApp(4, { contextWindow: 4096, contextOutputReserve: 1100 });
+  const bulky = [
+    { role: "user", content: `Spill this log. ${"payload line with detail. ".repeat(800)}` },
+    { role: "assistant", content: "Stored the log." },
+    { role: "user", content: "Unrelated filler about pallets and manifests. ".repeat(20) },
+    { role: "assistant", content: "Acknowledged filler." },
+    { role: "user", content: "What did the spilled log contain?" },
+  ];
+  try {
+    const response = await app.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "system",
+        messages: bulky,
+        x_context_strategy: "virtualize",
+        x_context_output_reserve: 1100,
+      }),
+    });
+    expect(response.status).toBe(200);
+    expect(respondCalls.length).toBe(2);
+    const followup = respondCalls[1];
+    expect(followup).toBeDefined();
+    if (!followup) return;
+    expect(countedTokens(followup)).toBeLessThanOrEqual(4096 - 1100);
+    expect(followup.prompt).toMatch(/truncat/i);
+    expect(followup.prompt).toMatch(/ccr_inspect/);
+    expect(JSON.stringify(await response.json())).not.toContain("ccr_inspect");
+  } finally {
+    closeAppContext(app);
+    rmSync(contextCacheDir, { recursive: true, force: true });
+  }
+});
+
+test("hop follow-ups fit a 32k window minus reserve", async () => {
+  script = "inspect-then-answer";
+  respondCalls.length = 0;
+  const { app, contextCacheDir } = makeApp(4, { contextWindow: 32768, contextOutputReserve: 6000 });
+  const bulky = [
+    { role: "user", content: `Spill this table. ${"row value detail ".repeat(6000)}` },
+    { role: "assistant", content: "Stored the table." },
+    { role: "user", content: "Unrelated filler about pallets and manifests. ".repeat(40) },
+    { role: "assistant", content: "Acknowledged filler." },
+    { role: "user", content: "Summarize the spilled table." },
+  ];
+  try {
+    const response = await app.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "pcc",
+        messages: bulky,
+        x_context_strategy: "virtualize",
+        x_context_output_reserve: 6000,
+      }),
+    });
+    expect(response.status).toBe(200);
+    expect(respondCalls.length).toBeGreaterThanOrEqual(2);
+    for (const call of respondCalls) {
+      expect(countedTokens(call)).toBeLessThanOrEqual(32768 - 6000);
+    }
   } finally {
     closeAppContext(app);
     rmSync(contextCacheDir, { recursive: true, force: true });
