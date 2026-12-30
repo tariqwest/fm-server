@@ -15,6 +15,7 @@ import {
 import { resolveContextConfig, resolveModelWindow } from "./context/config.js";
 import { BoundaryEnclosure } from "./context/enclosure.js";
 import { HopBudgetError, HopLimitError, resolveVirtualizeHops } from "./context/hop-loop.js";
+import { resolveContextSessionId } from "./context/session-id.js";
 import { ContextStore } from "./context/store.js";
 import { CachedTokenizer } from "./context/tokenizer.js";
 import { VirtualizedRunner } from "./context/virtualized-runner.js";
@@ -282,6 +283,7 @@ export function createApp(config: AppConfig): Hono {
     let instructions: string | undefined;
     let hopInputBudget: number | undefined;
     let promptText: string;
+    let enclosure: BoundaryEnclosure | undefined;
     if (strategy === "virtualize") {
       if (backend !== "fmServe") {
         return c.json(
@@ -294,9 +296,28 @@ export function createApp(config: AppConfig): Hono {
           400,
         );
       }
+      const session = resolveContextSessionId({
+        header: c.req.header("x-session-id"),
+        body: request.x_session_id,
+        messages: request.messages,
+        warn: debug,
+      });
+      if (session.error) {
+        return c.json(
+          {
+            error: {
+              message: session.error,
+              type: "invalid_request_error",
+              param: c.req.header("x-session-id") ? "x-session-id" : "x_session_id",
+            },
+          },
+          400,
+        );
+      }
+      enclosure = new BoundaryEnclosure(contextStore, session.sessionId);
       let virtual: ReturnType<VirtualizedRunner["prepare"]>;
       try {
-        virtual = contextRunner.prepare(request.messages, effectiveTools ?? []);
+        virtual = contextRunner.prepare(request.messages, effectiveTools ?? [], session.sessionId);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         debug(`virtualized context preparation failed: ${message}`);
@@ -534,6 +555,9 @@ export function createApp(config: AppConfig): Hono {
           }
 
           if (virtualize) {
+            if (!enclosure) {
+              throw new Error("Virtualize session enclosure was not initialized.");
+            }
             try {
               const hopped = await resolveVirtualizeHops({
                 initial: {
@@ -768,6 +792,9 @@ export function createApp(config: AppConfig): Hono {
       let usage = result.usage;
       let hoppedClientCalls: ReturnType<typeof ToolCallHandler.detectToolCall> = null;
       if (strategy === "virtualize") {
+        if (!enclosure) {
+          throw new Error("Virtualize session enclosure was not initialized.");
+        }
         try {
           const hopped = await resolveVirtualizeHops({
             initial: {
