@@ -366,7 +366,7 @@ describe("explicit virtualize pages through results larger than a 4k window", ()
       start({ contextWindow: 4096, contextOutputReserve: 1100 });
       const shipments = Array.from({ length: 6 }, (_, row) => ({
         role: "assistant",
-        content: `Meridian vendor shipment ${row}. ${`pallet ${row} `.repeat(300)}`,
+        content: `${row % 2 ? "Meridian" : "Vendor"} shipment ${row}. ${`pallet ${row} `.repeat(300)}`,
       }));
       const fields = { model: "system", x_context_strategy: "virtualize" };
       await post({ ...fields, messages: [...shipments, ...later, ...messages] });
@@ -383,7 +383,7 @@ describe("explicit virtualize pages through results larger than a 4k window", ()
       expect(sizes).toHaveLength(3);
       expect(Math.max(...sizes)).toBeLessThanOrEqual(INPUT_BUDGET);
       expect(calls[2]?.prompt).toContain('[Removed to make room: search "vendor"');
-      expect(calls[2]?.prompt).toContain("Meridian vendor shipment");
+      expect(calls[2]?.prompt).toContain("Meridian shipment");
     });
   }
 
@@ -622,7 +622,7 @@ describe("an internal call that does not parse", () => {
   }
 });
 
-describe("retrieval tools are offered only when something is stored", () => {
+describe("retrieval tools are offered only when the prompt leaves something out", () => {
   for (const fields of [EXPLICIT, {}]) {
     test(JSON.stringify(fields), async () => {
       await answer({ ...fields, messages: [{ role: "system", content: "Be brief." }, ...HELLO] });
@@ -634,7 +634,8 @@ describe("retrieval tools are offered only when something is stored", () => {
         ...fields,
         messages: [...HELLO, { role: "assistant", content: "Hi." }, ...HELLO],
       });
-      expect(calls[0]?.instructions).toContain('"name": "memory_search"');
+      expect(calls[0]?.instructions).toContain("Hi.");
+      expect(calls[0]?.instructions).not.toMatch(/ccr_inspect|memory_search|artifact/);
 
       // The session keeps its history even when the client sends only the new turn.
       calls.length = 0;
@@ -849,6 +850,16 @@ describe("tool schemas appear once in the prompt", () => {
             start({ mcpClients: [{ listTools: async () => [READ_FILE_TOOL] }] as never });
           }
           const tools = source === "client" ? [READ_FILE_TOOL] : undefined;
+          // An earlier exchange the client no longer sends brings retrieval in.
+          await answer({
+            ...fields,
+            messages: [
+              { role: "user", content: "The warehouse code is printed on the blue folder." },
+              { role: "assistant", content: "Noted." },
+              ...HELLO,
+            ],
+          });
+          calls.length = 0;
           await answer({ ...fields, messages, tools, response_format });
 
           expect(calls).toHaveLength(1);
@@ -908,4 +919,21 @@ test("models lists auto, and contradictory routing fields are rejected", async (
   expect((await post({ x_route: "sometimes" })).status).toBe(400);
   expect((await app.request("/v1/quota-usage?model=auto")).status).toBe(400);
   expect(calls).toHaveLength(0);
+});
+
+test("the tier output reserve is passed as maxTokens on compact and auto routes", async () => {
+  // Explicit compact reserves 512 tokens by default.
+  replies.system = () => "x".repeat(4 * 600);
+  const compact = await answer({ model: "system", messages: HELLO });
+  expect(compact.choice.finish_reason).toBe("length");
+
+  // Auto on the 4k system window reserves 1,100, so 600 tokens still stop.
+  const auto = await answer({ messages: HELLO });
+  expect(auto.model).toBe("system");
+  expect(auto.choice.finish_reason).toBe("stop");
+
+  replies.system = () => "x".repeat(4 * 1200);
+  const capped = await answer({ messages: HELLO });
+  expect(capped.model).toBe("system");
+  expect(capped.choice.finish_reason).toBe("length");
 });

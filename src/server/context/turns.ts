@@ -23,6 +23,8 @@ export interface Turn {
   /** Artifact id of `body`; empty turns have nothing to store. */
   id: string | undefined;
   hasTools: boolean;
+  /** False once `messages` hold less than the original text. */
+  complete: boolean;
 }
 
 export function spillPointer(id: string): string {
@@ -62,6 +64,7 @@ export function groupTurns(conversation: OpenAIMessage[]): Turn[] {
       body,
       id: empty ? undefined : artifactIdFor(body),
       hasTools: messages.some((message) => message.role === "tool" || message.tool_calls?.length),
+      complete: true,
     };
   });
 }

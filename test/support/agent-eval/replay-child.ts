@@ -18,6 +18,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InferenceService } from "../../../src/server/sdk/InferenceService.js";
+import { estimateSystemTokens } from "../token-estimate.js";
 import type { ReplayCase, ReplayOutcomeKind, ReplayTarget } from "./replay.js";
 
 interface CapturedPayload {
@@ -62,7 +63,7 @@ function scriptedAnswer(
   options?: { model?: string; instructions?: string },
 ): { text: string } {
   const payload = `${options?.instructions ?? ""}\n${prompt}`;
-  const tokens = Math.ceil(payload.length / 4);
+  const tokens = estimateSystemTokens(payload);
   const accepted = tokens <= activeWindow;
   payloads.push({
     ...(options?.model ? { model: options.model } : {}),
@@ -104,7 +105,7 @@ function scriptedAnswer(
 
 mock.module("fm-serve-anywhere", () => ({
   countTokens: async (text: string, options?: { instructions?: string }) => ({
-    count: Math.ceil((text.length + (options?.instructions?.length ?? 0)) / 4),
+    count: estimateSystemTokens(`${options?.instructions ?? ""}\n${text}`),
   }),
   respond: (
     prompt: string,
@@ -128,8 +129,8 @@ const { REPLAY_TARGETS, buildReplayCases, transcriptTokens } = await import("./r
 
 const stubInference = {
   contextSize: 4096,
-  tokenCountForPrompt: async (text: string) => Math.ceil(text.length / 4),
-  tokenCountForResponse: async (text: string) => Math.ceil(text.length / 4),
+  tokenCountForPrompt: async (text: string) => estimateSystemTokens(text),
+  tokenCountForResponse: async (text: string) => estimateSystemTokens(text),
   openSession: () => {
     throw new Error("The SDK backend must not open during replay");
   },
@@ -255,11 +256,12 @@ async function replayCase(
   const streamed = await runReplay(testCase, target, "virtualize", true);
 
   const gap = testCase.knownGaps?.[target.id];
-  const expected = gap?.kind ?? "fits";
+  const missingGap = gap?.kind === "missing-facts" ? gap : undefined;
+  const expected = gap && !missingGap ? gap.kind : "fits";
   if (first.kind !== expected) {
     fail(
-      gap && first.kind === "fits"
-        ? `documented ${gap.kind} gap no longer reproduces; remove it from knownGaps`
+      expected !== "fits" && first.kind === "fits"
+        ? `documented ${expected} gap no longer reproduces; remove it from knownGaps`
         : `virtualize ended as ${first.kind}, expected ${expected} (${first.error ?? "no error"})`,
     );
   }
@@ -294,14 +296,22 @@ async function replayCase(
     if (first.firstPromptTokens > inputBudget) {
       fail(`first prompt used ${first.firstPromptTokens} tokens, over ${inputBudget}`);
     }
-    if (missing.length > 0) fail(`missing required facts ${JSON.stringify(missing)}`);
+    const documented = missingGap?.facts ?? [];
+    const lost = missing.filter((fact) => !documented.includes(fact));
+    const recovered = documented.filter((fact) => !missing.includes(fact));
+    if (lost.length > 0) fail(`missing required facts ${JSON.stringify(lost)}`);
+    if (recovered.length > 0) {
+      fail(`documented gap no longer loses ${JSON.stringify(recovered)}; update knownGaps`);
+    }
     if (!payload.includes(SCHEMA_HEADING)) fail("tool schemas were not injected");
-    for (const name of [
-      "ccr_inspect",
-      "memory_search",
-      ...AGENT_TOOLS.map((tool) => tool.function.name),
-    ]) {
-      if (!payload.includes(`"name": "${name}"`)) fail(`tool ${name} missing from the payload`);
+    for (const { function: tool } of AGENT_TOOLS) {
+      if (!payload.includes(`"name": "${tool.name}"`)) fail(`tool ${tool.name} is missing`);
+    }
+    for (const name of ["ccr_inspect", "memory_search"]) {
+      const offered = payload.includes(`"name": "${name}"`);
+      if (offered === Boolean(testCase.selfContained)) {
+        fail(`${name} was ${offered ? "offered although nothing was left out" : "not offered"}`);
+      }
     }
     for (const pair of testCase.orderedFacts ?? []) {
       const earlierIndex = delivered.indexOf(pair.earlier);

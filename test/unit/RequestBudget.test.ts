@@ -196,6 +196,8 @@ describe("virtualize failure records", () => {
     expect(classifyFailure([{ reply: "", error: "Guardrail" }], blocked)).toBe("guardrail block");
     const hops = "Internal retrieval exceeded the hop limit (4). (HTTP 500)";
     expect(classifyFailure([{ reply: toolCall }], hops)).toBe("hop limit");
+    const repeated = "The model kept repeating an internal retrieval instead of answering.";
+    expect(classifyFailure([{ reply: toolCall }], repeated)).toBe("repeated retrieval");
     expect(classifyFailure([{ reply: "", error: "refused" }], undefined, "No.")).toBe("refusal");
     expect(classifyFailure([{ reply: "Meridian, 3" }])).toBe("wrong answer");
     expect(classifyFailure([{ reply: "", error: "socket closed" }], "socket closed")).toBe(
