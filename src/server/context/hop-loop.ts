@@ -109,6 +109,8 @@ export async function resolveVirtualizeHops(options: {
   onHop?: (hop: number) => Promise<void> | void;
 }): Promise<{
   content: string;
+  /** Last model reply before sanitizing; server-side checks only. */
+  rawContent: string;
   finishReason: string;
   usage: HopUsage;
   clientCalls: ParsedToolCall[] | null;
@@ -127,6 +129,7 @@ export async function resolveVirtualizeHops(options: {
     if (internal.length === 0) {
       return {
         content: sanitizeClientContent(content),
+        rawContent: content,
         finishReason,
         usage,
         clientCalls: external.length > 0 ? external : null,
@@ -139,6 +142,7 @@ export async function resolveVirtualizeHops(options: {
     if (external.length > 0) {
       return {
         content: sanitizeClientContent(content),
+        rawContent: content,
         finishReason,
         usage,
         clientCalls: external,

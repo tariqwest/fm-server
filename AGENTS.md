@@ -66,6 +66,8 @@ HTTP request
 | `src/server/sdk/` | On-device SDK adapter layer (javascript-apple-fm-sdk) |
 | `src/server/fm-serve/FmServeInferenceService.ts` | `fm-serve` adapter (fm-serve-anywhere) |
 | `src/server/quota/QuotaService.ts` | `fm quota-usage` adapter for `/v1/quota-usage` |
+| `src/server/router/escalation.ts` | Opt-in `system` → `pcc` escalation, PCC cooldown, and fallback |
+| `src/server/context/map-reduce.ts` | Session-scoped map-reduce fallback on `system` |
 | `src/server/session/Session.ts` | Backend-dispatching session wrapper |
 | `src/server/session/ContextManager.ts` | Message folding → instructions + prompt |
 | `src/server/validators/ChatRequestValidator.ts` | Model/param validation |
@@ -140,7 +142,7 @@ The agent harness lives in `test/support/agent-eval/`: `fixtures.ts` (seeded log
 - **TypeScript** — strict mode, `src/` → `dist/` mirroring
 - **Lint/format** — Biome (`pnpm run check`)
 - **Errors** — SDK errors flow through `SdkErrorMapper` → `AfmError` → OpenAI JSON envelope
-- **Model IDs and routes** — `system` and `pcc` use `fm-serve` by default; `system` may opt into the on-device SDK; virtualization currently supports both model IDs on `fm-serve`; others are rejected with 400
+- **Model IDs and routes** — `auto` is a pseudo-model for `system` plus `x_route: "auto"` and is the only way, with that field, to escalate; explicit `system` must never call or probe PCC; `system` and `pcc` use `fm-serve` by default; `system` may opt into the on-device SDK; virtualization currently supports both model IDs on `fm-serve`; others are rejected with 400
 - Do not add CLI subcommands or general-purpose CLI features; this repository is focused on the server/API interface.
 
 ## SDK error → HTTP status
@@ -164,6 +166,7 @@ The agent harness lives in `test/support/agent-eval/`: `fixtures.ts` (seeded log
 |------|---------------|
 | New HTTP route | `src/server/app.ts` |
 | Quota usage | `src/server/quota/QuotaService.ts` |
+| Automatic routing | `src/server/router/escalation.ts`, `src/server/context/map-reduce.ts` |
 | OpenAI request schema | `src/server/openai/index.ts` |
 | Validation rules | `src/server/validators/ChatRequestValidator.ts` |
 | On-device inference | `src/server/sdk/InferenceService.ts` |

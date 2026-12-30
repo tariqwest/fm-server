@@ -250,10 +250,15 @@ function classifyMessage(raw: string): AfmError {
   if (containsAny(desc, ["guardrail", "content policy", "unsafe"])) {
     return { kind: "guardrailViolation" };
   }
+  // fm serve reports PCC quota only through its message text; the HTTP status
+  // is dropped by fm-serve-anywhere.
+  if (containsAny(desc, ["quota", "usage limit", "limit reached", "limit_reached"])) {
+    return { kind: "pccQuotaExceeded" };
+  }
   // Match rate-limit FIRST: real-world strings like "Rate limit exceeded"
   // would otherwise be miscategorised as contextOverflow by the bare
   // "exceeded" check (which the Swift impl had; we tightened it here).
-  if (containsAny(desc, ["rate limit", "ratelimited", "rate_limit"])) {
+  if (containsAny(desc, ["rate limit", "ratelimited", "rate_limit", "http 429"])) {
     return { kind: "rateLimited" };
   }
   if (desc.includes("context window")) {
