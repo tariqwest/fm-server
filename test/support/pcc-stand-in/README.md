@@ -73,7 +73,8 @@ Run these from your own Terminal, in the repository.
      host removes, so the reply arrives empty. The token list still has the call, and
      the stand-in rewrites it as the JSON fm-server asked for. The summary counts
      these, because fm-server itself cannot read that format. Other replies without
-     text are flagged and kept in `oddReply` in `summary.json`.
+     text are flagged and kept in `oddReply` in `summary.json`. Qwen had one such reply
+     in 79, with no token list either, cause not known.
    - `quantizations` keeps both models off 4-bit builds, going by what each host
      reports. A request fails if no host matches.
    - Both models name one route on purpose. The gateway's routing group for Gemma can
