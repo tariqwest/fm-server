@@ -1,96 +1,125 @@
 // ============================================================================
-// server.e2e.test.ts — End-to-end tests against live server instance
+// server.e2e.test.ts — End-to-end tests against a spawned fm-server.
+//
+// The server runs the real launcher, HTTP stack, and fm-serve-anywhere, but
+// talks to a fake `fm serve`, so the suite never contacts a live model.
+//
+// Environment:
+//   FM_SERVER_E2E_MODEL=system|pcc  also send one short request to that live
+//                                   model (`pcc` spends the Apple ID's quota)
 // ============================================================================
 
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { spawn } from "node:child_process";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { type ChildProcess, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { createServer } from "node:net";
 import { join } from "node:path";
 import { isNativeAvailable } from "javascript-apple-fm-sdk";
+import { parseEventStream } from "../support/agent-eval/chat-client.js";
+import {
+  FAKE_TOKEN_COUNT,
+  type FakeFmServe,
+  fakeReply,
+  startFakeFmServe,
+} from "../support/fake-fm-serve.js";
 
-const SERVER_PORT = 19999;
-const SERVER_URL = `http://localhost:${SERVER_PORT}`;
 const SERVER_TOKEN = "sk-test-e2e";
 const AUTH_HEADERS = {
   Authorization: `Bearer ${SERVER_TOKEN}`,
   "Content-Type": "application/json",
 };
 
-async function waitForServer(url: string, timeoutMs = 15000): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const res = await fetch(`${url}/health`);
-      if (res.ok) return;
-    } catch {
-      // Not ready yet
-    }
-    await new Promise((r) => setTimeout(r, 100));
+interface SpawnedServer {
+  url: string;
+  stop(): Promise<void>;
+}
+
+/** A fixed port would let concurrent checkouts test each other's server. */
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const address = probe.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
+async function spawnServer(env: Record<string, string>): Promise<SpawnedServer> {
+  const root = join(import.meta.dirname, "../..");
+  if (!existsSync(join(root, "dist/server/index.js"))) {
+    throw new Error("dist/server/index.js not found; run pnpm run build before e2e tests");
   }
-  throw new Error(`Server did not start within ${timeoutMs}ms`);
+  const port = await freePort();
+  const url = `http://127.0.0.1:${port}`;
+  const child: ChildProcess = spawn("node", [join(root, "bin/fm-server-server.js")], {
+    stdio: ["ignore", "pipe", "pipe"],
+    cwd: root,
+    env: {
+      ...process.env,
+      ...env,
+      FM_SERVER_HOST: "127.0.0.1",
+      FM_SERVER_PORT: String(port),
+      FM_SERVER_TOKEN: SERVER_TOKEN,
+    },
+  });
+  let output = "";
+  child.stdout?.on("data", (data) => {
+    output += data.toString();
+  });
+  child.stderr?.on("data", (data) => {
+    output += data.toString();
+  });
+  const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  const stop = async () => {
+    child.kill("SIGTERM");
+    await Promise.race([exited, Bun.sleep(1_000)]);
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  };
+
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && child.exitCode === null) {
+    const response = await fetch(`${url}/health`).catch(() => null);
+    if (response?.ok) return { url, stop };
+    await Bun.sleep(100);
+  }
+  await stop();
+  throw new Error(`Server did not start (exit code ${child.exitCode}): ${output}`);
+}
+
+function postHello(url: string, body: Record<string, unknown>): Promise<Response> {
+  return fetch(`${url}/v1/chat/completions`, {
+    method: "POST",
+    headers: AUTH_HEADERS,
+    body: JSON.stringify({ messages: [{ role: "user", content: "Hello" }], ...body }),
+  });
 }
 
 const describeE2E = isNativeAvailable() ? describe : describe.skip;
 
 describeE2E("E2E: fm-server serve", () => {
-  let serverProcess: ReturnType<typeof spawn> | null = null;
+  let backend: FakeFmServe;
+  let server: SpawnedServer;
 
   beforeAll(async () => {
-    const root = join(import.meta.dirname, "../..");
-    const launcher = join(root, "bin/fm-server-server.js");
-    const built = join(root, "dist/server/index.js");
-    const { existsSync } = await import("node:fs");
-    if (!existsSync(built)) {
-      throw new Error("dist/server/index.js not found; run pnpm run build before e2e tests");
-    }
-    if (!existsSync(launcher)) {
-      throw new Error("bin/fm-server-server.js not found");
-    }
-
-    serverProcess = spawn("node", [launcher], {
-      stdio: ["inherit", "pipe", "pipe"],
-      cwd: root,
-      env: {
-        ...process.env,
-        FM_SERVER_HOST: "127.0.0.1",
-        FM_SERVER_PORT: String(SERVER_PORT),
-        FM_SERVER_TOKEN: SERVER_TOKEN,
-      },
-    });
-
-    let serverOutput = "";
-    serverProcess.stdout?.on("data", (data) => {
-      serverOutput += data.toString();
-    });
-    serverProcess.stderr?.on("data", (data) => {
-      serverOutput += data.toString();
-    });
-
-    try {
-      await waitForServer(SERVER_URL);
-    } catch (err) {
-      if (serverOutput) {
-        console.error("Server output:", serverOutput);
-      }
-      if (serverProcess.exitCode !== null) {
-        throw new Error(`Server exited with code ${serverProcess.exitCode}: ${serverOutput}`);
-      }
-      throw err;
-    }
+    backend = startFakeFmServe();
+    server = await spawnServer(backend.env);
   }, 20000);
 
   afterAll(async () => {
-    if (serverProcess) {
-      serverProcess.kill("SIGTERM");
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      if (serverProcess.exitCode === null) {
-        serverProcess.kill("SIGKILL");
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-    }
+    await server?.stop();
+    backend?.stop();
+  });
+
+  beforeEach(() => {
+    backend.calls.length = 0;
+    backend.failWith(undefined);
   });
 
   it("health endpoint returns ok", async () => {
-    const res = await fetch(`${SERVER_URL}/health`);
+    const res = await fetch(`${server.url}/health`);
     expect(res.status).toBe(200);
 
     const body = await res.json();
@@ -99,7 +128,7 @@ describeE2E("E2E: fm-server serve", () => {
   });
 
   it("models endpoint returns available models", async () => {
-    const res = await fetch(`${SERVER_URL}/v1/models`, { headers: AUTH_HEADERS });
+    const res = await fetch(`${server.url}/v1/models`, { headers: AUTH_HEADERS });
     expect(res.status).toBe(200);
 
     const body = await res.json();
@@ -115,63 +144,78 @@ describeE2E("E2E: fm-server serve", () => {
     expect(windows.system).not.toBe(32768);
   });
 
-  it("chat completions endpoint routes system to fm-serve by default", async () => {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 5000);
+  for (const model of ["system", "pcc"]) {
+    it(`routes buffered ${model} chat completions to fm-serve by default`, async () => {
+      const res = await postHello(server.url, { model });
+      expect(res.status).toBe(200);
 
-    try {
-      const res = await fetch(`${SERVER_URL}/v1/chat/completions`, {
-        method: "POST",
-        headers: AUTH_HEADERS,
-        body: JSON.stringify({
-          model: "system",
-          messages: [{ role: "user", content: "Hello" }],
-        }),
-        signal: controller.signal,
+      const body = await res.json();
+      expect(body.object).toBe("chat.completion");
+      expect(body.model).toBe(model);
+      expect(body.choices[0].message.content).toBe(fakeReply(model));
+      expect(body.choices[0].finish_reason).toBe("stop");
+      expect(body.usage).toMatchObject({
+        prompt_tokens: FAKE_TOKEN_COUNT,
+        completion_tokens: FAKE_TOKEN_COUNT,
       });
-
-      clearTimeout(timeout);
-      expect([200, 400, 500, 503]).toContain(res.status);
-    } catch (err) {
-      clearTimeout(timeout);
-      expect(String(err)).toMatch(/abort|timeout/i);
-    }
-  }, 10000);
-
-  it("accepts pcc model requests", async () => {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 10000);
-
-    try {
-      const res = await fetch(`${SERVER_URL}/v1/chat/completions`, {
-        method: "POST",
-        headers: AUTH_HEADERS,
-        body: JSON.stringify({
-          model: "pcc",
-          messages: [{ role: "user", content: "Hello" }],
-        }),
-        signal: controller.signal,
-      });
-
-      clearTimeout(timeout);
-      // PCC may succeed or fail depending on fm CLI availability, but should not 400
-      expect(res.status).not.toBe(400);
-    } catch (err) {
-      clearTimeout(timeout);
-      expect(String(err)).toMatch(/abort|timeout/i);
-    }
-  }, 15000);
-
-  it("rejects invalid model IDs", async () => {
-    const res = await fetch(`${SERVER_URL}/v1/chat/completions`, {
-      method: "POST",
-      headers: AUTH_HEADERS,
-      body: JSON.stringify({
-        model: "invalid-model-id",
-        messages: [{ role: "user", content: "Hello" }],
-      }),
+      expect(backend.calls.map((call) => [call.model, call.stream])).toEqual([[model, false]]);
+      expect(backend.calls[0]?.messages.at(-1)?.content).toContain("Hello");
     });
 
+    it(`streams ${model} chat completions from fm-serve`, async () => {
+      const res = await postHello(server.url, { model, stream: true });
+      const wire = await res.text();
+
+      expect(parseEventStream(res.status, wire)).toMatchObject({
+        status: 200,
+        content: fakeReply(model),
+        finishReason: "stop",
+      });
+      expect(wire).toContain(`"model":"${model}"`);
+      expect(backend.calls.map((call) => [call.model, call.stream])).toEqual([[model, true]]);
+    });
+
+    it(`reports a ${model} backend failure as an error response`, async () => {
+      backend.failWith("model backend is down");
+      const res = await postHello(server.url, { model });
+
+      expect(res.status).toBeGreaterThanOrEqual(500);
+      expect((await res.json()).error.message).toContain("model backend is down");
+      expect(backend.calls).toHaveLength(1);
+    });
+  }
+
+  it("rejects invalid model IDs without calling the backend", async () => {
+    const res = await postHello(server.url, { model: "invalid-model-id" });
+
     expect(res.status).toBe(400);
+    expect(backend.calls).toHaveLength(0);
   });
+
+  it("rejects a missing bearer token without calling the backend", async () => {
+    const res = await fetch(`${server.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "pcc", messages: [{ role: "user", content: "Hello" }] }),
+    });
+
+    expect(res.status).toBe(401);
+    expect(backend.calls).toHaveLength(0);
+  });
+});
+
+const liveModel = process.env.FM_SERVER_E2E_MODEL;
+
+describe.skipIf(!liveModel || !isNativeAvailable())("E2E: live model (opt-in)", () => {
+  it(`answers one ${liveModel ?? "live"} request`, async () => {
+    const server = await spawnServer({});
+    try {
+      const res = await postHello(server.url, { model: liveModel });
+      const body = await res.json();
+      expect({ status: res.status, error: body.error }).toEqual({ status: 200, error: undefined });
+      expect(body.choices[0].message.content.trim()).not.toBe("");
+    } finally {
+      await server.stop();
+    }
+  }, 60000);
 });

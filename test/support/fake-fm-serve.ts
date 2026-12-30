@@ -1,0 +1,90 @@
+// ============================================================================
+// fake-fm-serve.ts — Stand-in for the Terminal-hosted `fm serve` daemon.
+//
+// It speaks the part of the wire protocol fm-serve-anywhere uses, on a private
+// Unix socket, and puts an `fm` token counter on PATH. A server spawned with
+// `env` runs the real launcher, HTTP stack, and library without a model.
+// ============================================================================
+
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+export interface FakeFmServeCall {
+  model: string;
+  messages: Array<{ role: string; content: string }>;
+  stream: boolean;
+}
+
+export interface FakeFmServe {
+  calls: FakeFmServeCall[];
+  env: Record<string, string>;
+  /** Make every completion fail with this message until cleared. */
+  failWith(message: string | undefined): void;
+  stop(): void;
+}
+
+/** Tokens the fake `fm count-tokens` reports for any text. */
+export const FAKE_TOKEN_COUNT = 7;
+
+/** Each model answers in its own words, so a misrouted request is visible. */
+export function fakeReply(model: string): string {
+  return `reply from ${model}`;
+}
+
+export function startFakeFmServe(): FakeFmServe {
+  // Unix socket paths are capped near 104 bytes, so keep the names short.
+  const dir = mkdtempSync(join(tmpdir(), "fake-fm-"));
+  const socket = join(dir, "s");
+  const fm = join(dir, "fm");
+  writeFileSync(fm, `#!/bin/sh\necho ${FAKE_TOKEN_COUNT}\n`);
+  chmodSync(fm, 0o755);
+
+  const calls: FakeFmServeCall[] = [];
+  let failure: string | undefined;
+
+  const server = Bun.serve({
+    unix: socket,
+    async fetch(request) {
+      const { pathname } = new URL(request.url);
+      if (pathname === "/health") {
+        return Response.json({
+          status: "ok",
+          models: [
+            { name: "system", available: true },
+            { name: "pcc", available: true },
+          ],
+        });
+      }
+      if (pathname !== "/v1/chat/completions") return new Response(null, { status: 404 });
+
+      const call = (await request.json()) as FakeFmServeCall;
+      calls.push(call);
+      if (failure) return Response.json({ error: { message: failure } }, { status: 500 });
+      const text = fakeReply(call.model);
+      if (!call.stream) return Response.json({ choices: [{ message: { content: text } }] });
+      const events = text
+        .split(/(?= )/)
+        .map((content) => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`);
+      return new Response(`${events.join("")}data: [DONE]\n\n`, {
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+
+  return {
+    calls,
+    env: {
+      FM_SERVE_ANYWHERE_AUTO_SERVE: "0",
+      FM_SERVE_ANYWHERE_SERVE_SOCK: socket,
+      PATH: `${dir}:${process.env.PATH ?? ""}`,
+    },
+    failWith(message) {
+      failure = message;
+    },
+    stop() {
+      server.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
