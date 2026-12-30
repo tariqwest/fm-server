@@ -128,7 +128,8 @@ test("virtualize stream emits role, content, and [DONE]", async () => {
     expect(body).toContain('"delta":{"role":"assistant"}');
     expect(body).toContain('"delta":{"content":"virtualized answer"}');
     expect(body).toContain("data: [DONE]");
-    expect(respondCalls.at(-1)?.stream).toBe(true);
+    // Buffered upstream: fm-serve-anywhere drops an error sent inside a stream.
+    expect(respondCalls.at(-1)?.stream).toBe(false);
   } finally {
     closeAppContext(app);
     rmSync(contextCacheDir, { recursive: true, force: true });

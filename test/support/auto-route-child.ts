@@ -240,7 +240,14 @@ describe("an inspect result too large for a 4k system window", () => {
 
   for (const [name, reply, hops] of [
     ["does not fit", () => inspect, 4],
-    ["runs out of hops", () => toolCall("ccr_inspect", { id, start: 1, end: 20 }), 1],
+    [
+      "is first named by the call that exceeds the hop cap",
+      (prompt: string) =>
+        prompt.includes("Internal retrieval results:")
+          ? toolCall("ccr_inspect", { id, start: 1, end: 20 })
+          : toolCall("memory_search", { query: "nothing matches" }),
+      1,
+    ],
     [
       "arrives through memory_search",
       (prompt: string) =>
@@ -280,6 +287,318 @@ describe("an inspect result too large for a 4k system window", () => {
     expect(body).toContain('"content":"found: WH-7731"');
     expect(body).not.toContain('"model":"system"');
   });
+});
+
+describe("explicit virtualize pages through results larger than a 4k window", () => {
+  const INPUT_BUDGET = 4096 - 1100;
+  const FACT = "WH-7731";
+  const messages = [{ role: "user", content: "Read the note" }];
+  const later = ["one", "two", "three", "four"].flatMap((word) => [
+    { role: "user", content: `note ${word}` },
+    { role: "assistant", content: `noted ${word}` },
+  ]);
+  const idOf = (log: string) =>
+    new Bun.CryptoHasher("sha256").update(`assistant: ${log}`).digest("hex");
+  const lines = (count: number, fact: number) =>
+    Array.from({ length: count }, (_, index) =>
+      index === fact ? `crate flagged as ${FACT}` : "pallet manifest entry",
+    ).join("\n");
+
+  /** Inspects the artifact, follows each notice, and answers once it sees the fact. */
+  const followNotice = (first: Record<string, unknown>): Reply => {
+    return (prompt) => {
+      if (!prompt.includes("Internal retrieval results:")) return toolCall("ccr_inspect", first);
+      if (prompt.includes(FACT)) return `found ${FACT}`;
+      const next = prompt.match(/Fetch the rest with ccr_inspect (\{.*?\})\. /)?.[1];
+      return next ? toolCall("ccr_inspect", JSON.parse(next)) : "gave up";
+    };
+  };
+
+  async function ask(log: string, first: Record<string, unknown> = {}, stream = false) {
+    start({ contextWindow: 4096, contextOutputReserve: 1100 });
+    const fields = { model: "system", x_context_strategy: "virtualize" };
+    await post({
+      ...fields,
+      messages: [{ role: "assistant", content: log }, ...later, ...messages],
+    });
+    calls.length = 0;
+    replies.system = followNotice({ id: idOf(log), ...first });
+    const response = await post({ ...fields, messages, stream });
+    const wire = await response.text();
+    expect(response.status, wire).toBe(200);
+    expect(calls[0]?.instructions).not.toContain("pallet");
+    for (const { prompt, instructions } of calls) {
+      expect(Math.ceil((prompt.length + instructions.length) / 4)).toBeLessThanOrEqual(
+        INPUT_BUDGET,
+      );
+    }
+    expect(modelsCalled()).not.toContain("pcc");
+    return wire;
+  }
+
+  for (const stream of [false, true]) {
+    test(`a maximum-size inspect with the fact near its end, stream=${stream}`, async () => {
+      const wire = await ask(lines(400, 390), { start: 1, end: 400 }, stream);
+      expect(wire).toContain(`found ${FACT}`);
+      expect(wire).not.toContain("ccr_inspect");
+      expect(calls.length).toBeGreaterThan(2);
+    });
+  }
+
+  test("a one-line artifact with the fact past the 12,000-character cap", async () => {
+    const rows = Array.from({ length: 520 }, (_, row) => ({ row, item: "pallet" }));
+    const log = JSON.stringify([...rows, { code: FACT }]);
+    expect(log.indexOf(FACT)).toBeGreaterThan(12_000);
+    expect(await ask(log)).toContain(`found ${FACT}`);
+  });
+
+  test("older results become stubs that keep the artifact id and range", async () => {
+    const log = lines(400, 390);
+    await ask(log, { start: 1, end: 400 });
+    const last = calls.at(-1)?.prompt ?? "";
+    expect(last).toMatch(new RegExp(`\\[Removed to make room: artifact ${idOf(log)} lines 1-\\d+`));
+    expect(last.match(/Fetch the rest/g)?.length ?? 0).toBeLessThanOrEqual(1);
+  });
+
+  test("beyond the hop cap, the notice says so and a query still reaches the fact", async () => {
+    const log = lines(8000, 7990);
+    expect(await ask(log, { query: "flagged as" })).toContain(`found ${FACT}`);
+    expect(calls).toHaveLength(2);
+
+    let notices: string[] = [];
+    const paging = followNotice({ id: idOf(log), start: 1, end: 8000 });
+    replies.system = (prompt, instructions) => {
+      notices = notices.concat(prompt.match(/\[Result truncated.*/g) ?? []);
+      return paging(prompt, instructions);
+    };
+    const response = await post({ model: "system", x_context_strategy: "virtualize", messages });
+    expect((await response.json()).choices[0].message.content).toBe("gave up");
+    expect(notices).toHaveLength(4);
+    expect(notices[0]).toContain("3 retrieval calls left");
+    expect(notices[0]).toContain('"query"');
+    expect(notices[3]).toContain("No retrieval calls are left");
+  });
+});
+
+/** `fm serve` replies recorded on 2026-12-30, or read from Apple's own binaries. */
+const FM_ERRORS = {
+  overflow: "The session's transcript exceeded the model's context size.",
+  tokenLimit: "Provided 4,120 tokens, but the maximum allowed is 4,096.",
+  guardrail: "The model's safety guardrails were triggered.",
+  refusal: "The model refused to answer.",
+  quota: "The Private Cloud Compute usage quota has been reached.",
+};
+const EXPLICIT = { model: "system", x_context_strategy: "virtualize" };
+
+describe("real fm serve error texts", () => {
+  for (const text of [FM_ERRORS.overflow, FM_ERRORS.tokenLimit]) {
+    for (const stream of [false, true]) {
+      test(`explicit reports "${text}" as an overflow, stream=${stream}`, async () => {
+        replies.system = fail(text);
+        for (const fields of [EXPLICIT, { model: "system" }]) {
+          const response = await post({ ...fields, stream });
+          expect(response.status).toBe(stream ? 200 : 400);
+          expect(await response.text()).toContain('"type":"context_length_exceeded"');
+        }
+        expect(modelsCalled()).not.toContain("pcc");
+      });
+
+      test(`auto escalates on "${text}", stream=${stream}`, async () => {
+        replies.system = fail(text);
+        const wire = await (await post({ stream })).text();
+        expect(wire).toContain("pcc answer");
+        expect(modelsCalled()).toEqual(["system", "pcc"]);
+      });
+    }
+
+    test(`auto map-reduces when pcc reports "${text}"`, async () => {
+      replies.system = mapReply;
+      replies.pcc = fail(text);
+      const { model, choice } = await answer({ messages: LONG });
+      expect(model).toBe("system");
+      expect(choice.message.content).toBe("reduced: WH-4417");
+    });
+  }
+
+  test("a pcc quota error falls back and starts the cooldown", async () => {
+    replies.system = mapReply;
+    replies.pcc = fail(FM_ERRORS.quota);
+    for (let request = 0; request < 2; request += 1) {
+      expect((await answer({ messages: LONG })).model).toBe("system");
+    }
+    expect(modelsCalled().filter((model) => model === "pcc")).toHaveLength(1);
+  });
+
+  test("a guardrail error stays a 400 and does not switch models", async () => {
+    replies.system = fail(FM_ERRORS.guardrail);
+    for (const fields of [EXPLICIT, {}]) expect((await post(fields)).status).toBe(400);
+    expect(modelsCalled()).toEqual(["system", "system"]);
+  });
+
+  for (const fields of [EXPLICIT, { model: "system" }, {}]) {
+    test(`a refusal is a content_filter completion, ${JSON.stringify(fields)}`, async () => {
+      replies.system = fail(FM_ERRORS.refusal);
+      const { model, choice } = await answer(fields);
+      expect(model).toBe("system");
+      expect(choice.finish_reason).toBe("content_filter");
+      expect(choice.message.refusal).toBe(FM_ERRORS.refusal);
+
+      const wire = await (await post({ ...fields, stream: true })).text();
+      expect(wire).toContain(`"refusal":"${FM_ERRORS.refusal}"`);
+      expect(wire).toContain('"finish_reason":"content_filter"');
+      expect(wire).not.toContain('"error"');
+      expect(modelsCalled()).not.toContain("pcc");
+    });
+  }
+
+  test("a refused connection is not reported as a model refusal", async () => {
+    replies.system = fail("fm serve request failed: connect ECONNREFUSED /tmp/fm.sock");
+    expect((await post(EXPLICIT)).status).toBe(500);
+  });
+});
+
+describe("an internal call that does not parse", () => {
+  const cut =
+    '{"tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "memory_se';
+  const cutArguments = `${cut}arch", "arguments": "{\\"query\\": \\"ware`;
+  // Recorded from `system`: complete except for one closing brace.
+  const missingBrace =
+    '{"tool_calls": [{"id": "call_001", "type": "memory_search", "function": {"name": "memory_search", "arguments": "{\\"query\\": \\"warehouse code\\"}"}]}';
+  const broken = {
+    "is cut off in its name": cut,
+    "is cut off in its arguments": cutArguments,
+    "follows some prose": `Let me check. ${cutArguments}`,
+    "uses function syntax": 'memory_search({"query": "ware',
+    "is an empty reply": "  ",
+  };
+  const messages = [
+    { role: "user", content: "Store warehouse code WH-4417." },
+    { role: "assistant", content: "Stored." },
+    { role: "user", content: "Which code?" },
+  ];
+  const expectClean = (wire: string) => {
+    expect(wire).not.toMatch(/memory_se|ccr_inspect|tool_calls|internal_retrieval/);
+  };
+
+  for (const [name, text] of Object.entries(broken)) {
+    for (const stream of [false, true]) {
+      test(`explicit retries once, then returns an error when it ${name}, stream=${stream}`, async () => {
+        replies.system = (prompt) => (prompt.includes("not usable") ? "WH-4417" : text);
+        const recovered = await (await post({ ...EXPLICIT, messages, stream })).text();
+        expect(recovered).toContain('"content":"WH-4417"');
+        expectClean(recovered);
+        expect(calls).toHaveLength(2);
+
+        calls.length = 0;
+        replies.system = () => text;
+        const response = await post({ ...EXPLICIT, messages, stream });
+        const wire = await response.text();
+        expect(response.status).toBe(stream ? 200 : 500);
+        expect(wire).toContain('"type":"server_error"');
+        expect(wire).not.toContain('"finish_reason":"stop"');
+        expectClean(wire);
+        expect(modelsCalled()).toEqual(["system", "system"]);
+        expect(healthProbes).toBe(0);
+      });
+
+      test(`auto escalates, then map-reduces when it ${name}, stream=${stream}`, async () => {
+        replies.system = () => text;
+        const escalated = await (await post({ messages, stream })).text();
+        expect(escalated).toContain("pcc answer");
+        expectClean(escalated);
+        expect(modelsCalled()).toEqual(["system", "system", "pcc"]);
+
+        replies.system = (prompt, instructions) =>
+          /Facts:$|Facts from the conversation/.test(prompt)
+            ? mapReply(prompt, instructions)
+            : text;
+        replies.pcc = () => text;
+        const reduced = await (await post({ messages, stream })).text();
+        expect(reduced).toContain("reduced: WH-4417");
+        expectClean(reduced);
+
+        calls.length = 0;
+        pccHealth = { available: false, reason: "offline" };
+        const offline = await (await post({ messages, stream })).text();
+        expect(offline).toContain("reduced: WH-4417");
+        expect(modelsCalled()).not.toContain("pcc");
+
+        replies.system = () => text;
+        const failed = await post({ messages, stream });
+        const wire = await failed.text();
+        expect(failed.status).toBe(stream ? 200 : 500);
+        expect(wire).toContain('"error"');
+        expect(wire).not.toContain('"finish_reason":"stop"');
+        expectClean(wire);
+      });
+    }
+  }
+
+  for (const fields of [EXPLICIT, {}]) {
+    test(`a complete call missing a brace runs without a retry, ${JSON.stringify(fields)}`, async () => {
+      replies.system = (prompt) =>
+        prompt.includes("Internal retrieval results:")
+          ? `found ${prompt.match(/WH-\d+/)?.[0]}`
+          : missingBrace;
+      const { choice, wire } = await answer({ ...fields, messages });
+      expect(choice.message.content).toBe("found WH-4417");
+      expectClean(wire);
+      expect(modelsCalled()).toEqual(["system", "system"]);
+    });
+  }
+
+  test("a correction that would not fit is not sent", async () => {
+    replies.system = () => cutArguments;
+    const fields = { ...EXPLICIT, messages, x_context_output_reserve: 100 };
+    await post(fields);
+    const { prompt, instructions } = calls[0] ?? { prompt: "", instructions: "" };
+    const used = Math.ceil((prompt.length + instructions.length) / 4);
+    calls.length = 0;
+    start({ contextWindow: used + 110, contextOutputReserve: 100 });
+    expect((await post(fields)).status).toBe(500);
+    expect(calls).toHaveLength(1);
+  });
+
+  for (const stream of [false, true]) {
+    test(`an MCP follow-up never leaks one, stream=${stream}`, async () => {
+      const mcp = { listTools: async () => [READ_FILE_TOOL], callTool: async () => "contents" };
+      start({ mcpClients: [mcp] as never });
+      replies.system = (prompt) =>
+        prompt.includes("The tool returned:")
+          ? prompt.includes("not usable")
+            ? "from the file"
+            : cutArguments
+          : toolCall("read_file", { path: "a.ts" });
+      const wire = await (await post({ ...EXPLICIT, messages, stream })).text();
+      expect(wire).toContain("from the file");
+      expectClean(wire);
+    });
+  }
+});
+
+describe("retrieval tools are offered only when something is stored", () => {
+  for (const fields of [EXPLICIT, {}]) {
+    test(JSON.stringify(fields), async () => {
+      await answer({ ...fields, messages: [{ role: "system", content: "Be brief." }, ...HELLO] });
+      expect(calls[0]?.instructions).toContain("Be brief.");
+      expect(calls[0]?.instructions).not.toMatch(/ccr_inspect|memory_search|Tool Calling Format/);
+
+      calls.length = 0;
+      await answer({
+        ...fields,
+        messages: [...HELLO, { role: "assistant", content: "Hi." }, ...HELLO],
+      });
+      expect(calls[0]?.instructions).toContain('"name": "memory_search"');
+
+      // The session keeps its history even when the client sends only the new turn.
+      calls.length = 0;
+      await answer({ ...fields });
+      expect(calls[0]?.instructions).toContain('"name": "memory_search"');
+      calls.length = 0;
+      await answer({ ...fields }, "another-session");
+      expect(calls[0]?.instructions).not.toContain("memory_search");
+    });
+  }
 });
 
 test("a malformed system tool call retries once, then escalates", async () => {

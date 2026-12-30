@@ -141,7 +141,8 @@ The agent harness lives in `test/support/agent-eval/`: `fixtures.ts` (seeded log
 - **ESM only** — all imports use `.js` extensions (`"module": "NodeNext"`)
 - **TypeScript** — strict mode, `src/` → `dist/` mirroring
 - **Lint/format** — Biome (`pnpm run check`)
-- **Errors** — SDK errors flow through `SdkErrorMapper` → `AfmError` → OpenAI JSON envelope
+- **Errors** — SDK errors flow through `SdkErrorMapper` → `AfmError` → OpenAI JSON envelope; `fm serve` errors are classified by message text only, because `fm-serve-anywhere` drops the HTTP status, so test new cases with the exact text
+- **Streaming on virtualize** — call the backend unstreamed; `fm-serve-anywhere` drops an `event: error` frame, which makes a cut-off reply look complete
 - **Model IDs and routes** — `auto` is a pseudo-model for `system` plus `x_route: "auto"` and is the only way, with that field, to escalate; explicit `system` must never call or probe PCC; `system` and `pcc` use `fm-serve` by default; `system` may opt into the on-device SDK; virtualization currently supports both model IDs on `fm-serve`; others are rejected with 400
 - Do not add CLI subcommands or general-purpose CLI features; this repository is focused on the server/API interface.
 
