@@ -9,11 +9,14 @@
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -88,6 +91,11 @@ export class RecordingStore {
     return replies[Math.min(index, replies.length - 1)];
   }
 
+  /** The newest reply to a prompt, without affecting what replays next. */
+  latest(call: PccCall): RecordedReply | undefined {
+    return this.read(this.path(call))?.replies.at(-1);
+  }
+
   /** Prompts on file and the macOS builds they came from. */
   summary(): { prompts: number; builds: string[] } {
     const files = existsSync(this.dir)
@@ -139,6 +147,17 @@ export class PccLedger {
     );
   }
 
+  /** Prompts sent so far, over all days. */
+  get used(): number {
+    return this.sent().length;
+  }
+
+  /** When a day's full allowance of prompts is free again. */
+  fullDayAt(): Date {
+    const last = this.sent().at(-1);
+    return new Date(last === undefined ? this.now() : Math.max(this.now(), last + DAY_MS));
+  }
+
   /** Written before the prompt is sent: a crash must not make it free. */
   spend(): boolean {
     if (this.remaining() === 0) return false;
@@ -154,5 +173,34 @@ export class PccLedger {
       if (Number.isNaN(time)) throw new Error(`Unreadable PCC ledger: ${this.path}`);
       return time;
     });
+  }
+}
+
+/**
+ * Let one process at a time send to real PCC, because two could both read the
+ * ledger before either writes to it. Returns how to let go.
+ */
+export function lockPcc(home: string): () => void {
+  const path = join(home, "pcc.lock");
+  if (existsSync(path)) {
+    const owner = Number(readFileSync(path, "utf8"));
+    if (isRunning(owner)) {
+      throw new Error(`Another run is sending to PCC (process ${owner})`);
+    }
+    rmSync(path, { force: true });
+  }
+  const file = openSync(path, "wx", 0o600);
+  writeFileSync(file, String(process.pid));
+  closeSync(file);
+  return () => rmSync(path, { force: true });
+}
+
+function isRunning(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
   }
 }
