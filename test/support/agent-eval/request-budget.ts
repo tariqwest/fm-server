@@ -8,10 +8,12 @@
 // and rate-limit retries, so the count is what is really sent.
 // ============================================================================
 
+import * as fmServe from "fm-serve-anywhere";
 import type { FmModel } from "fm-serve-anywhere";
 import { resolveContextConfig } from "../../../src/server/context/config.js";
 import { FmServeInferenceService } from "../../../src/server/fm-serve/FmServeInferenceService.js";
 import { CONTEXT_SUITE, type ContextCase } from "../context-suite.js";
+import type { ModelCall } from "./failure-record.js";
 import {
   type AgentScenario,
   type EvalCompression,
@@ -176,13 +178,15 @@ export function describePlan(
 export interface RequestBudget {
   cap: number;
   sent: number;
+  /** Every request sent, in order, with the model's unmodified reply. */
+  calls: ModelCall[];
 }
 
 type Adapter = Pick<typeof FmServeInferenceService, "respond" | "stream">;
 
 /**
- * Count every call on the adapter and refuse the ones past the cap. The refusal
- * happens before anything is sent. Returns a function that restores the adapter.
+ * Count and record every call on the adapter, and refuse the ones past the cap.
+ * The refusal happens before anything is sent. Returns a function that restores the adapter.
  */
 export function enforceBudget(
   budget: RequestBudget,
@@ -194,14 +198,42 @@ export function enforceBudget(
       throw new Error(`Evaluation request cap of ${budget.cap} reached; request not sent`);
     }
     budget.sent += 1;
+    const call: ModelCall = { reply: "" };
+    budget.calls.push(call);
+    return call;
+  };
+  const recordFailure = async (call: ModelCall, err: unknown, prompt: string, system?: string) => {
+    call.error = err instanceof Error ? err.message : String(err);
+    // A refused request reports no usage, so size its prompt with the tokenizer.
+    const counted = await fmServe
+      .countTokens(prompt, system ? { instructions: system } : undefined)
+      .catch(() => undefined);
+    if (counted) call.promptTokens = counted.count;
   };
   adapter.respond = async (...args) => {
-    spend();
-    return respond(...args);
+    const call = spend();
+    try {
+      const result = await respond(...args);
+      call.reply = result.content;
+      call.promptTokens = result.usage.promptTokens;
+      return result;
+    } catch (err) {
+      await recordFailure(call, err, args[0], args[1]);
+      throw err;
+    }
   };
   adapter.stream = async function* (...args) {
-    spend();
-    yield* stream(...args);
+    const call = spend();
+    try {
+      for await (const event of stream(...args)) {
+        if (event.kind === "delta") call.reply += event.text;
+        else call.promptTokens = event.usage.promptTokens;
+        yield event;
+      }
+    } catch (err) {
+      await recordFailure(call, err, args[0], args[1]);
+      throw err;
+    }
   };
   return () => {
     adapter.respond = respond;
@@ -218,7 +250,7 @@ let shared: RequestBudget | undefined;
 /** One budget per process, so both scorecards in a run share the cap. */
 export function sharedBudget(cap: number): RequestBudget {
   if (!shared) {
-    shared = { cap, sent: 0 };
+    shared = { cap, sent: 0, calls: [] };
     enforceBudget(shared);
   }
   return shared;

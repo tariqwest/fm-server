@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { FmServeInferenceService } from "../../src/server/fm-serve/FmServeInferenceService.js";
+import { classifyFailure, describeFailure } from "../support/agent-eval/failure-record.js";
 import {
   PCC_REQUEST_CAP,
   type RequestBudget,
@@ -66,16 +67,18 @@ describe("live evaluation request cap", () => {
     let reached = 0;
     const respond = async () => {
       reached += 1;
-      return { content: "ok" };
+      return { content: "ok", usage: { promptTokens: 5 } };
     };
     const adapter = {
       respond,
       async *stream() {
         reached += 1;
-        yield { kind: "delta", text: "ok" };
+        yield { kind: "delta", text: "o" };
+        yield { kind: "delta", text: "k" };
+        yield { kind: "done", usage: { promptTokens: 6 } };
       },
     } as unknown as Pick<typeof FmServeInferenceService, "respond" | "stream">;
-    const budget: RequestBudget = { cap: 2, sent: 0 };
+    const budget: RequestBudget = { cap: 2, sent: 0, calls: [] };
     const drain = async () => {
       for await (const _ of adapter.stream("p", undefined, "pcc")) {
         // Drain the stream.
@@ -92,8 +95,40 @@ describe("live evaluation request cap", () => {
     await expect(drain()).rejects.toThrow("cap of 2 reached");
     expect({ reached, sent: budget.sent }).toEqual({ reached: 2, sent: 2 });
 
+    expect(budget.calls).toEqual([
+      { reply: "ok", promptTokens: 5 },
+      { reply: "ok", promptTokens: 6 },
+    ]);
+
     restore();
     expect(adapter.respond as unknown).toBe(respond);
+  });
+});
+
+describe("virtualize failure records", () => {
+  const cutOff =
+    '{"tool_calls": [{"id": "call_001", "type": "function", "function": {"name": "memory_search", "arguments": "{\\"query\\": \\"';
+  const overflow = "The session's transcript exceeded the model's context size.";
+
+  test("separates overflow, a cut-off tool call, an empty reply, and a wrong answer", () => {
+    const rejected = "Request context exceeds the virtualized input budget (3557 tokens).";
+    expect(classifyFailure([], rejected)).toBe("overflow before any model call");
+    expect(classifyFailure([{ reply: "", error: overflow }], overflow)).toBe(
+      "overflow in a model call",
+    );
+    expect(classifyFailure([{ reply: "call" }], rejected)).toBe("overflow after a reply");
+    expect(classifyFailure([{ reply: cutOff }])).toBe("cut-off tool call");
+    expect(classifyFailure([{ reply: " " }])).toBe("empty reply");
+    expect(classifyFailure([{ reply: "Meridian, 3" }])).toBe("wrong answer");
+    expect(classifyFailure([{ reply: "", error: "socket closed" }], "socket closed")).toBe(
+      "other error",
+    );
+  });
+
+  test("prints the raw reply and prompt size of every call", () => {
+    expect(describeFailure("a/virtualize", [{ promptTokens: 2309, reply: cutOff }])).toBe(
+      `a/virtualize: cut-off tool call\n  call 1: prompt=2309 tokens reply=${JSON.stringify(cutOff)}`,
+    );
   });
 });
 
@@ -110,7 +145,8 @@ describe("agent loop request use", () => {
     const run = async (id: string) => {
       respond.mockClear();
       const options = { model: "pcc", strategy: "compact", compression: "lite" } as const;
-      const result = await runAgentScenario(scenarioById(id), options);
+      const scenario = { ...scenarioById(id), grade: async () => ({ checks: [] }) };
+      const result = await runAgentScenario(scenario, options);
       return { requests: respond.mock.calls.length, answers: result.answers.length };
     };
 

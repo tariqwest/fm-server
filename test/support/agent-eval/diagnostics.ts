@@ -185,7 +185,7 @@ export async function resolveLiveTarget(label: string, defaultModel: FmModel): P
     outputReserve: defaultOutputReserveForWindow(contextWindow),
     available: false,
     selection,
-    budget: { cap, sent: 0 },
+    budget: { cap, sent: 0, calls: [] },
   };
   if (!requested) return target;
   console.log(`\n${describePlan(name, selection, planRequests(name, selection), cap)}`);

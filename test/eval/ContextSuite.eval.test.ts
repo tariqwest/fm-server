@@ -30,6 +30,7 @@ import {
   liveStopReason,
   resolveLiveTarget,
 } from "../support/agent-eval/diagnostics.js";
+import { describeFailure } from "../support/agent-eval/failure-record.js";
 import type { ContextMode } from "../support/agent-eval/request-budget.js";
 import { type ContextCase, scoreAnswer } from "../support/context-suite.js";
 
@@ -113,6 +114,7 @@ evalDescribe("context suite — live scorecard", () => {
     const failures: string[] = [];
     const gapNotes: string[] = [];
     const resolvedGaps: string[] = [];
+    const virtualizeFailures: string[] = [];
     let stopped: string | undefined;
 
     for (const testCase of contextCases) {
@@ -121,12 +123,19 @@ evalDescribe("context suite — live scorecard", () => {
       for (const mode of contextModes) {
         stopped ??= await liveStopReason(live);
         if (stopped) break;
+        const firstCall = live.budget.calls.length;
+        const recordFailure = (error?: string) => {
+          if (mode !== "virtualize") return;
+          const calls = live.budget.calls.slice(firstCall);
+          virtualizeFailures.push(describeFailure(`${testCase.id}/${mode}`, calls, error));
+        };
         let result: RunResult;
         try {
           result = await runMode(testCase, mode);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           errors.push(`${testCase.id}/${mode}: ${message}`);
+          recordFailure(message);
           print(
             [
               testCase.id.padEnd(29),
@@ -143,6 +152,7 @@ evalDescribe("context suite — live scorecard", () => {
 
         if (mode === "off") baselineTokens = result.promptTokens;
         const passed = scoreAnswer(testCase, result.answer);
+        if (!passed) recordFailure();
         const knownGap = testCase.knownGaps?.find((gap) => gap.mode === mode);
         if (!passed && knownGap) {
           gapNotes.push(`${testCase.id}/${mode}: ${knownGap.reason}`);
@@ -194,6 +204,9 @@ evalDescribe("context suite — live scorecard", () => {
     }
     if (failures.length > 0) console.log(`Misses\n${failures.join("\n")}\n`);
     if (gapNotes.length > 0) console.log(`Known gaps\n${gapNotes.join("\n")}\n`);
+    if (virtualizeFailures.length > 0) {
+      console.log(`Virtualize failures, raw replies\n${virtualizeFailures.join("\n")}\n`);
+    }
     if (resolvedGaps.length > 0) {
       console.log(`Resolved known gaps — drop them from knownGaps\n${resolvedGaps.join("\n")}\n`);
     }

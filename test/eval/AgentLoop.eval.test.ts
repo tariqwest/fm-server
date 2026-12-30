@@ -29,6 +29,7 @@ import {
   liveStopReason,
   resolveLiveTarget,
 } from "../support/agent-eval/diagnostics.js";
+import { describeFailure } from "../support/agent-eval/failure-record.js";
 import type { AgentMode } from "../support/agent-eval/request-budget.js";
 import {
   type AgentRunMetrics,
@@ -96,6 +97,7 @@ evalDescribe("agent loop — live context matrix", () => {
     const failures: string[] = [];
     const gapNotes: string[] = [];
     const overflow: string[] = [];
+    const virtualizeFailures: string[] = [];
     const totals = new Map<
       string,
       { passed: number; checks: number; seed: number; answered: number; peak: number; runs: number }
@@ -108,6 +110,7 @@ evalDescribe("agent loop — live context matrix", () => {
         stopped ??= await liveStopReason(live);
         if (stopped) break;
         const label = `${scenario.id}/${modeLabel(mode)}`;
+        const firstCall = live.budget.calls.length;
         let result: AgentRunMetrics;
         try {
           result = await runAgentScenario(scenario, {
@@ -154,6 +157,13 @@ evalDescribe("agent loop — live context matrix", () => {
         for (const gap of gaps) gapNotes.push(`${label}/${gap.id}: ${gap.knownGap ?? gap.detail}`);
         if (!overflowGap) {
           for (const miss of misses) failures.push(`${label}/${miss.id}: ${miss.detail}`);
+        }
+        if (
+          mode.strategy === "virtualize" &&
+          (result.error || result.termination !== "answer" || misses.length > 0)
+        ) {
+          const calls = live.budget.calls.slice(firstCall);
+          virtualizeFailures.push(describeFailure(label, calls, result.error));
         }
         if (result.emptyReply) failures.push(`${label}: ${result.emptyReply}`);
         if (result.termination === "max_steps") {
@@ -213,6 +223,9 @@ evalDescribe("agent loop — live context matrix", () => {
     console.log(`Per-turn tokens (estimated->server)\n${traces.join("\n")}\n`);
     if (overflow.length > 0) console.log(`Overflow\n${overflow.join("\n")}\n`);
     if (gapNotes.length > 0) console.log(`Known gaps\n${gapNotes.join("\n")}\n`);
+    if (virtualizeFailures.length > 0) {
+      console.log(`Virtualize failures, raw replies\n${virtualizeFailures.join("\n")}\n`);
+    }
     if (errors.length > 0) {
       console.log(`Errors\n${errors.join("\n")}\n`);
       // Errors are usually quota exhaustion or throttling: attach the quota
