@@ -1,13 +1,18 @@
 // ============================================================================
 // ContextSuite.eval.test.ts — Live scorecard for prompt compression and
-// context virtualization, run against the real fm-serve model.
+// context virtualization, run against a real fm-serve model.
 //
-// Skipped unless FM_SERVER_EVAL=1 and fm-serve reports an available model, so
-// the default `bun test` run stays offline and deterministic.
+// Requests go through /v1/chat/completions at the model's own window, and
+// virtualize streams, so its hidden retrieval hops run and are counted.
+//
+// Skipped unless FM_SERVER_EVAL=1 and fm-serve reports the requested model, so
+// the default `bun test` run stays offline and deterministic. A pcc run stops
+// once its quota is reached or nearly reached.
 //
 // Environment:
 //   FM_SERVER_EVAL=1            enable the live run
 //   FM_SERVER_EVAL_CASE=<id>    only run one suite case
+//   FM_SERVER_EVAL_MODEL=system model id (system | pcc), default system
 //   FM_SERVER_EVAL_STRICT=1     fail the run when any case errors
 // ============================================================================
 
@@ -15,23 +20,16 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { countTokens, fmServeAvailable, respond } from "fm-serve-anywhere";
-import { translateMessagesForFm } from "../../src/server/context/backend-adapter.js";
-import { resolveContextConfig } from "../../src/server/context/config.js";
-import { ContextStore } from "../../src/server/context/store.js";
-import { VirtualizedRunner } from "../../src/server/context/virtualized-runner.js";
+import { closeAppContext, createApp } from "../../src/server/app.js";
+import type { InferenceService } from "../../src/server/sdk/InferenceService.js";
+import { postChat } from "../support/agent-eval/chat-client.js";
 import {
-  countFmServeTokens,
-  prepareBudgetedContext,
-} from "../../src/server/session/ContextBudget.js";
-import {
-  type PromptCompressionMode,
-  compressMessages,
-} from "../../src/server/session/PromptCompressor.js";
+  describeModelQuota,
+  quotaStopReason,
+  resolveLiveTarget,
+} from "../support/agent-eval/diagnostics.js";
 import { CONTEXT_SUITE, type ContextCase, scoreAnswer } from "../support/context-suite.js";
 
-const CONTEXT_WINDOW = 32768;
-const OUTPUT_RESERVE = 6000;
 const MAX_RECENT_TURNS = 2;
 
 type EvalMode = "off" | "lite" | "filler" | "virtualize";
@@ -41,101 +39,66 @@ interface RunResult {
   answer: string;
   promptTokens: number;
   elapsedMs: number;
-  compacted: number;
+  hops: number;
 }
 
-const requested = process.env.FM_SERVER_EVAL === "1";
 const strict = process.env.FM_SERVER_EVAL_STRICT === "1";
 const caseFilter = process.env.FM_SERVER_EVAL_CASE;
-const available = requested ? Boolean(await fmServeAvailable()) : false;
-const evalDescribe = available ? describe : describe.skip;
+const live = await resolveLiveTarget("context suite", "system");
+const { model } = live;
+const evalDescribe = live.available ? describe : describe.skip;
+
+const stubInference = {
+  contextSize: live.contextWindow,
+  openSession: () => {
+    throw new Error("The SDK backend must not open for fm-serve evaluation runs");
+  },
+} as unknown as InferenceService;
 
 const cases = caseFilter
   ? CONTEXT_SUITE.filter((testCase) => testCase.id === caseFilter)
   : CONTEXT_SUITE;
 
-async function runCompressionMode(
-  testCase: ContextCase,
-  mode: PromptCompressionMode,
-): Promise<RunResult> {
-  const started = performance.now();
-  const compressed = compressMessages(testCase.messages, mode);
-  const prepared = await prepareBudgetedContext({
-    messages: compressed.messages,
-    contextWindow: CONTEXT_WINDOW,
-    outputReserve: OUTPUT_RESERVE,
-    maxRecentTurns: MAX_RECENT_TURNS,
-    strategy: "compact",
-    countTokens: countFmServeTokens,
-  });
-  const result = await respond(prepared.finalPrompt, {
-    model: "system",
-    instructions: prepared.instructions,
-  });
-  return {
-    answer: result.text,
-    promptTokens: prepared.promptTokens,
-    elapsedMs: performance.now() - started,
-    compacted: prepared.compactedMessages,
-  };
-}
-
-async function runVirtualize(testCase: ContextCase): Promise<RunResult> {
+async function runMode(testCase: ContextCase, mode: EvalMode): Promise<RunResult> {
   const started = performance.now();
   const contextCacheDir = mkdtempSync(join(tmpdir(), "fm-server-eval-"));
-  const config = resolveContextConfig({
+  const app = createApp({
+    inference: stubInference,
     contextCacheDir,
-    contextWindow: CONTEXT_WINDOW,
-    contextOutputReserve: OUTPUT_RESERVE,
+    contextOutputReserve: live.outputReserve,
     contextMaxRecentTurns: MAX_RECENT_TURNS,
-    contextMaxRamMb: 8,
-    contextMaxDiskMb: 8,
   });
-  const store = new ContextStore(config);
-  const runner = new VirtualizedRunner(store, config);
+  const virtualize = mode === "virtualize";
   try {
-    const prepared = runner.prepare(testCase.messages);
-    const translated = translateMessagesForFm(prepared.messages);
-    const promptTokens = (
-      await countTokens(
-        translated.prompt,
-        translated.instructions ? { instructions: translated.instructions } : undefined,
-      )
-    ).count;
-    const result = await respond(translated.prompt, {
-      model: "system",
-      instructions: translated.instructions,
+    const result = await postChat(app, {
+      model,
+      messages: testCase.messages,
+      stream: virtualize,
+      x_context_strategy: virtualize ? "virtualize" : "compact",
+      x_context_compression: virtualize ? "ccr" : mode,
+      x_session_id: `eval-${testCase.id}`,
     });
+    if (result.error) throw new Error(result.error);
     return {
-      answer: result.text,
-      promptTokens,
+      answer: result.content ?? "",
+      promptTokens: result.promptTokens,
       elapsedMs: performance.now() - started,
-      compacted: prepared.compactedMessages,
+      hops: result.hops,
     };
   } finally {
-    runner.close();
+    closeAppContext(app);
     rmSync(contextCacheDir, { recursive: true, force: true });
   }
 }
 
-function runMode(testCase: ContextCase, mode: EvalMode): Promise<RunResult> {
-  return mode === "virtualize" ? runVirtualize(testCase) : runCompressionMode(testCase, mode);
-}
-
 evalDescribe("context suite — live scorecard", () => {
   test("runs every case through every pipeline mode", async () => {
-    if (!requested) {
-      console.log("Set FM_SERVER_EVAL=1 to run the live context suite scorecard.");
-      return;
-    }
-    if (!available) {
-      console.log("Skipped: fm-serve is not available on this machine.");
-      return;
-    }
-
-    const rows = [
-      "case                          mode        pass   tokens  compacted  ms     answer",
-    ];
+    console.log(
+      `\nContext suite on ${model}: ${live.contextWindow}-token window, ${live.outputReserve} reserved for output`,
+    );
+    // Rows print as they finish so an interrupted run still leaves a scorecard.
+    const print = (line: string) => console.log(line);
+    print("case                          mode        pass   tokens  hops     ms answer");
     const totals = new Map<
       EvalMode,
       { passed: number; known: number; tokens: number; runs: number }
@@ -144,26 +107,29 @@ evalDescribe("context suite — live scorecard", () => {
     const failures: string[] = [];
     const gapNotes: string[] = [];
     const resolvedGaps: string[] = [];
+    let stopped: string | undefined;
 
     for (const testCase of cases) {
       let baselineTokens: number | null = null;
 
       for (const mode of MODES) {
+        stopped ??= await quotaStopReason(model);
+        if (stopped) break;
         let result: RunResult;
         try {
           result = await runMode(testCase, mode);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           errors.push(`${testCase.id}/${mode}: ${message}`);
-          rows.push(
+          print(
             [
               testCase.id.padEnd(29),
               mode.padEnd(10),
-              "ERROR".padStart(4),
+              "ERROR".padStart(5),
               "-".padStart(8),
-              "-".padStart(9),
               "-".padStart(5),
-              message.slice(0, 60),
+              "-".padStart(6),
+              message.slice(0, 80),
             ].join(" "),
           );
           continue;
@@ -195,27 +161,31 @@ evalDescribe("context suite — live scorecard", () => {
         total.runs += 1;
         totals.set(mode, total);
 
-        rows.push(
+        print(
           [
             testCase.id.padEnd(29),
             mode.padEnd(10),
             (passed ? "yes" : knownGap ? "known" : "no").padStart(5),
             String(result.promptTokens).padStart(8),
-            String(result.compacted).padStart(9),
-            String(Math.round(result.elapsedMs)).padStart(5),
-            result.answer.replace(/\s+/g, " ").slice(0, 60),
+            String(result.hops).padStart(5),
+            String(Math.round(result.elapsedMs)).padStart(6),
+            result.answer.replace(/\s+/g, " ").slice(0, 80),
           ].join(" "),
         );
       }
+      if (stopped) break;
     }
-
-    console.log(`\n${rows.join("\n")}`);
+    if (stopped) console.log(`\nStopped early: ${stopped}. Later rows were not run.`);
     const summary = [...totals.entries()].map(
       ([mode, total]) =>
         `${mode}: ${total.passed}/${total.runs} passed, avg ${Math.round(total.tokens / Math.max(1, total.runs))} prompt tokens${total.known > 0 ? `, ${total.known} known gap` : ""}`,
     );
     console.log(`\nSummary\n${summary.join("\n")}\n`);
-    if (errors.length > 0) console.log(`Errors\n${errors.join("\n")}\n`);
+    if (errors.length > 0) {
+      console.log(`Errors\n${errors.join("\n")}\n`);
+      console.log(`Quota context\n${await describeModelQuota(model)}\n`);
+    }
+    if (failures.length > 0) console.log(`Misses\n${failures.join("\n")}\n`);
     if (gapNotes.length > 0) console.log(`Known gaps\n${gapNotes.join("\n")}\n`);
     if (resolvedGaps.length > 0) {
       console.log(`Resolved known gaps — drop them from knownGaps\n${resolvedGaps.join("\n")}\n`);
@@ -224,6 +194,7 @@ evalDescribe("context suite — live scorecard", () => {
     if (strict) {
       expect(errors).toEqual([]);
       expect(failures).toEqual([]);
+      expect(stopped).toBeUndefined();
     }
-  }, 900_000);
+  }, 3_600_000);
 });

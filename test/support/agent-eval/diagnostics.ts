@@ -6,8 +6,11 @@
 // status plus the CLI's explanation (the route reads the `fm quota-usage`
 // output directly when the library rejects on a non-zero exit), and the
 // `fm serve` health payload carries the quota reset time. Every probe is
-// best-effort — this helper never throws — so it is safe to await from a test
-// file that uses top-level await.
+// best-effort — these helpers never throw — so they are safe to await from a
+// test file that uses top-level await.
+//
+// `resolveLiveTarget` and `quotaStopReason` gate both live scorecards, so the
+// `system` and `pcc` runs share one availability and quota policy.
 // ============================================================================
 
 import { mkdtemp, rm } from "node:fs/promises";
@@ -16,6 +19,10 @@ import { join } from "node:path";
 import * as fmServe from "fm-serve-anywhere";
 import type { FmModel } from "fm-serve-anywhere";
 import { closeAppContext, createApp } from "../../../src/server/app.js";
+import {
+  defaultOutputReserveForWindow,
+  resolveModelWindow,
+} from "../../../src/server/context/config.js";
 import type { InferenceService } from "../../../src/server/sdk/InferenceService.js";
 
 // Bun's `mock.module` is process-wide and other unit tests replace
@@ -23,6 +30,12 @@ import type { InferenceService } from "../../../src/server/sdk/InferenceService.
 // namespace import instead of a named binding that would fail to link.
 type HealthProbe = () => Promise<{ models?: unknown[] } | null>;
 const fmServeHealth = (fmServe as { fmServeHealth?: HealthProbe }).fmServeHealth;
+type AvailabilityProbe = () => Promise<Array<{
+  model: FmModel;
+  available: boolean;
+  reason?: string;
+}> | null>;
+const fmServeAvailable = (fmServe as { fmServeAvailable?: AvailabilityProbe }).fmServeAvailable;
 
 interface QuotaRow {
   model: string;
@@ -86,27 +99,85 @@ async function quotaFromEndpoint(model: FmModel): Promise<{ rows: QuotaRow[]; er
   }
 }
 
-/** Surface the quota block (`limit_reached`, `resets_at`) from `fm serve`. */
-async function healthQuota(model: FmModel): Promise<string | undefined> {
+async function healthEntry(model: FmModel): Promise<HealthModel | undefined> {
   if (typeof fmServeHealth !== "function") return undefined;
   try {
     const health = await fmServeHealth();
-    const models = (health?.models ?? []) as HealthModel[];
-    const entry = models.find((item) => item.name === model);
-    if (!entry) return undefined;
-    const parts = [`available=${entry.available}`];
-    if (entry.quota?.limit_reached !== undefined) {
-      parts.push(`limit_reached=${entry.quota.limit_reached}`);
-    }
-    if (entry.quota?.approaching_limit !== undefined) {
-      parts.push(`approaching_limit=${entry.quota.approaching_limit}`);
-    }
-    if (entry.quota?.resets_at) parts.push(`resets_at=${entry.quota.resets_at}`);
-    const reason = entry.reason ? ` — ${oneLine(entry.reason)}` : "";
-    return `fm serve health (${model}): ${parts.join(" ")}${reason}`;
+    return ((health?.models ?? []) as HealthModel[]).find((item) => item.name === model);
   } catch {
     return undefined;
   }
+}
+
+/** Surface the quota block (`limit_reached`, `resets_at`) from `fm serve`. */
+async function healthQuota(model: FmModel): Promise<string | undefined> {
+  const entry = await healthEntry(model);
+  if (!entry) return undefined;
+  const parts = [`available=${entry.available}`];
+  if (entry.quota?.limit_reached !== undefined) {
+    parts.push(`limit_reached=${entry.quota.limit_reached}`);
+  }
+  if (entry.quota?.approaching_limit !== undefined) {
+    parts.push(`approaching_limit=${entry.quota.approaching_limit}`);
+  }
+  if (entry.quota?.resets_at) parts.push(`resets_at=${entry.quota.resets_at}`);
+  const reason = entry.reason ? ` — ${oneLine(entry.reason)}` : "";
+  return `fm serve health (${model}): ${parts.join(" ")}${reason}`;
+}
+
+/**
+ * Why a live run must not send another request, or undefined to continue.
+ * PCC spends the signed-in Apple ID's quota, so a run stops when the limit is
+ * close, not only once it is reached.
+ */
+export async function quotaStopReason(model: FmModel): Promise<string | undefined> {
+  const quota = (await healthEntry(model))?.quota;
+  const state = quota?.limit_reached
+    ? "reached"
+    : quota?.approaching_limit
+      ? "nearly reached"
+      : undefined;
+  if (!state) return undefined;
+  return `${model} quota is ${state}${quota?.resets_at ? `; it resets at ${quota.resets_at}` : ""}`;
+}
+
+export interface LiveTarget {
+  model: FmModel;
+  contextWindow: number;
+  outputReserve: number;
+  available: boolean;
+}
+
+/**
+ * Resolve the model a live scorecard runs on (FM_SERVER_EVAL_MODEL) and whether
+ * it can run now. Prints the reason when a requested run has to be skipped.
+ */
+export async function resolveLiveTarget(label: string, defaultModel: FmModel): Promise<LiveTarget> {
+  const requested = process.env.FM_SERVER_EVAL === "1";
+  const name = process.env.FM_SERVER_EVAL_MODEL ?? defaultModel;
+  if (name !== "system" && name !== "pcc") {
+    throw new Error(`FM_SERVER_EVAL_MODEL must be 'system' or 'pcc', got '${name}'`);
+  }
+  const contextWindow = resolveModelWindow(name, "fmServe");
+  const target: LiveTarget = {
+    model: name,
+    contextWindow,
+    outputReserve: defaultOutputReserveForWindow(contextWindow),
+    available: false,
+  };
+  if (!requested) return target;
+
+  const status = (await fmServeAvailable?.())?.find((entry) => entry.model === name);
+  const blocked =
+    status?.available === true
+      ? await quotaStopReason(name)
+      : (status?.reason ?? "fm-serve did not report the model as available");
+  if (blocked) {
+    const reason = blocked.trim().replace(/\.+$/, "");
+    console.log(`Skipping live ${label} (${name}): ${reason}.\n${await describeModelQuota(name)}`);
+    return target;
+  }
+  return { ...target, available: true };
 }
 
 /** Best-effort multi-line quota report for one model. Never throws. */

@@ -20,6 +20,7 @@ import {
 } from "../../../src/server/context/config.js";
 import type { OpenAIMessage } from "../../../src/server/openai/index.js";
 import type { InferenceService } from "../../../src/server/sdk/InferenceService.js";
+import { isContextOverflow, postChat } from "./chat-client.js";
 import { estimatedTokens, pressureTurns } from "./fixtures.js";
 import type {
   AgentScenario,
@@ -28,7 +29,7 @@ import type {
   EvalStrategy,
   GradeReport,
 } from "./scenarios.js";
-import { AGENT_TOOLS, SandboxedToolkit, type ToolCall } from "./tools.js";
+import { AGENT_TOOLS, SandboxedToolkit } from "./tools.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -38,6 +39,8 @@ export interface TurnMetrics {
   rawChars: number;
   estimatedTokens: number;
   promptTokens: number;
+  /** Hidden retrieval hops inside this one HTTP turn. */
+  hops: number;
 }
 
 export type TerminationReason = "answer" | "max_steps" | "error";
@@ -54,6 +57,7 @@ export interface AgentRunMetrics {
   steps: number;
   toolCalls: number;
   invalidToolCalls: number;
+  hops: number;
   turns: TurnMetrics[];
   rawChars: number;
   estimatedTokens: number;
@@ -139,42 +143,22 @@ async function seedWorkspace(scenario: AgentScenario): Promise<string> {
   return workspaceDir;
 }
 
-type ChatApp = ReturnType<typeof createApp>;
-
-async function postChat(
-  app: ChatApp,
-  body: Record<string, unknown>,
-): Promise<{ status: number; json: Record<string, unknown> }> {
-  const payload = JSON.stringify(body);
-  for (let attempt = 0; ; attempt += 1) {
-    const response = await app.request("/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...(typeof body.x_session_id === "string" ? { "x-session-id": body.x_session_id } : {}),
-      },
-      body: payload,
+/**
+ * Grade the untouched workspace. Some checks hold before any edit, so a run
+ * that never got an answer must be read against this floor, not against zero.
+ */
+export async function gradeSeedWorkspace(scenario: AgentScenario): Promise<GradeReport> {
+  const workspaceDir = await seedWorkspace(scenario);
+  try {
+    return await scenario.grade({
+      workspaceDir,
+      answers: [],
+      runCommand: (command) => runHostCommand(workspaceDir, command),
+      webFetches: [],
     });
-    const json = (await response.json().catch(() => ({
-      error: { message: `HTTP ${response.status}: expected a JSON response` },
-    }))) as Record<string, unknown>;
-    const error = json?.error as { message?: string } | undefined;
-    // Retry only transient throttling, not quota exhaustion or other failures.
-    if (response.status !== 429 || !/is rate limited/i.test(error?.message ?? "") || attempt >= 2) {
-      return { status: response.status, json };
-    }
-    await Bun.sleep(5_000 * 2 ** attempt);
+  } finally {
+    await rm(workspaceDir, { recursive: true, force: true });
   }
-}
-
-interface ChoiceMessage {
-  content?: string | null;
-  tool_calls?: ToolCall[];
-}
-
-interface Choice {
-  message: ChoiceMessage;
-  finish_reason?: string | null;
 }
 
 /**
@@ -223,6 +207,7 @@ export async function runAgentScenario(
   let steps = 0;
   let toolCalls = 0;
   let invalidToolCalls = 0;
+  let hops = 0;
   let promptTokens = 0;
   let peakPromptTokens = 0;
   let overflow = false;
@@ -247,45 +232,40 @@ export async function runAgentScenario(
           model,
           messages,
           tools: AGENT_TOOLS,
+          // Virtualize streams like a real agent client, which also makes its
+          // hidden hops countable.
+          stream: options.strategy === "virtualize",
           x_context_strategy: options.strategy,
           x_context_compression: options.compression,
           x_context_output_reserve: outputReserve,
           x_session_id: `eval-${scenario.id}`,
         };
-        const { status, json } = await postChat(app, body);
-        if (status !== 200) {
-          const envelope = json.error as { message?: string } | undefined;
-          const message = envelope?.message ?? `HTTP ${status}`;
-          if (/budget|exceeds/i.test(message)) overflow = true;
-          error = message;
+        const result = await postChat(app, body);
+        hops += result.hops;
+        if (result.error) {
+          if (isContextOverflow(result.error)) overflow = true;
+          error = result.error;
           termination = "error";
           break;
         }
-        const choice = (json.choices as Choice[] | undefined)?.[0];
-        if (!choice) {
-          error = "response contained no choices";
-          termination = "error";
-          break;
-        }
-        const usage = json.usage as { prompt_tokens?: number } | undefined;
-        const turnPromptTokens = usage?.prompt_tokens ?? 0;
-        promptTokens += turnPromptTokens;
-        peakPromptTokens = Math.max(peakPromptTokens, turnPromptTokens);
+        promptTokens += result.promptTokens;
+        peakPromptTokens = Math.max(peakPromptTokens, result.promptTokens);
         turns.push({
           step,
-          finishReason: String(choice.finish_reason ?? "stop"),
+          finishReason: result.finishReason,
           rawChars,
           estimatedTokens: estimatedTokens(
             messages
               .map((message) => (typeof message.content === "string" ? message.content : ""))
               .join(""),
           ),
-          promptTokens: turnPromptTokens,
+          promptTokens: result.promptTokens,
+          hops: result.hops,
         });
 
-        const calls = choice.message.tool_calls ?? [];
+        const calls = result.toolCalls;
         if (calls.length === 0) {
-          answer = typeof choice.message.content === "string" ? choice.message.content : "";
+          answer = result.content ?? "";
           answers.push(answer);
           termination = "answer";
           break;
@@ -294,8 +274,8 @@ export async function runAgentScenario(
         messages.push({ role: "assistant", content: null, tool_calls: calls });
         for (const call of calls) {
           toolCalls += 1;
-          const result = await toolkit.execute(call);
-          if (!result.validJson) invalidToolCalls += 1;
+          const execution = await toolkit.execute(call);
+          if (!execution.validJson) invalidToolCalls += 1;
           if (call.function.name === "web_fetch") {
             try {
               const args = JSON.parse(call.function.arguments) as { url?: string };
@@ -307,7 +287,7 @@ export async function runAgentScenario(
           messages.push({
             role: "tool",
             tool_call_id: call.id,
-            content: result.output,
+            content: execution.output,
           });
         }
         options.onEvent?.(`${scenario.id} ${options.strategy}/${options.compression} step ${step}`);
@@ -334,6 +314,7 @@ export async function runAgentScenario(
       steps,
       toolCalls,
       invalidToolCalls,
+      hops,
       turns,
       rawChars: messageChars(messages),
       estimatedTokens: estimatedTokens(
