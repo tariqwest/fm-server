@@ -37,7 +37,11 @@ export const FAKE_TOKEN_COUNT = 7;
 /** Usage the fake reports when a stream asks for it. */
 export const FAKE_USAGE = { prompt_tokens: 40, completion_tokens: 3, total_tokens: 43 };
 
-const OVERFLOW = "The session's transcript exceeded the model's context size.";
+/** Recorded from a live `system` stream; no `[DONE]` follows it. */
+const OVERFLOW_EVENT = `event: error
+data: {"error":{"type":"server_error","code":"500","message":"The session's transcript exceeded the model's context size."}}
+
+`;
 
 /** Each model answers in its own words, so a misrouted request is visible. */
 export function fakeReply(model: string): string {
@@ -80,11 +84,14 @@ export function startFakeFmServe(reply: (model: string) => string = fakeReply): 
         .split(/(?= )/)
         .map((content) => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`);
       if (cutText !== undefined) {
-        events.push(`data: ${JSON.stringify({ error: { message: OVERFLOW, code: 500 } })}\n\n`);
-      } else if (call.stream_options?.include_usage) {
-        events.push(`data: ${JSON.stringify({ choices: [], usage: FAKE_USAGE })}\n\n`);
+        events.push(OVERFLOW_EVENT);
+      } else {
+        if (call.stream_options?.include_usage) {
+          events.push(`data: ${JSON.stringify({ choices: [], usage: FAKE_USAGE })}\n\n`);
+        }
+        events.push("data: [DONE]\n\n");
       }
-      return new Response(`${events.join("")}data: [DONE]\n\n`, {
+      return new Response(events.join(""), {
         headers: { "content-type": "text/event-stream" },
       });
     },
