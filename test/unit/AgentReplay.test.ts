@@ -19,16 +19,21 @@ const repoRoot = join(import.meta.dir, "..", "..");
 const childPath = "./test/support/agent-eval/replay-child.ts";
 
 interface ReplayRow {
+  target: string;
   id: string;
+  inputBudget: number;
   rawTokens: number;
-  toolCharsBefore: number;
   baseline: { status: number; promptTokens: number };
-  virtual: { promptTokens: number; wholeRequestReductionPct: number };
-  required: number;
+  outcome: string;
+  gap?: { kind: string; reason: string };
+  firstPromptTokens: number;
+  peakCallTokens: number;
+  reductionPct: number;
+  schemaCopies: number;
+  factCount: number;
   missing: string[];
   confirmedLost: string[];
   resolvedKnown: string[];
-  hopMissReasons?: Array<{ fact: string; reason: string }>;
   orderChecks: string[];
   deterministic: boolean;
 }
@@ -40,25 +45,32 @@ interface ReplayReport {
 
 function scorecard(report: ReplayReport): string {
   const header = [
+    "target".padEnd(10),
     "case".padEnd(29),
-    "raw".padStart(7),
-    "none".padStart(6),
-    "virtual".padStart(8),
+    "raw".padStart(6),
+    "none".padStart(5),
+    "budget".padStart(6),
+    "first".padStart(6),
+    "peak".padStart(6),
     "saved".padStart(6),
+    "schemas".padStart(7),
     "facts".padStart(5),
-    "lost".padStart(4),
     "order".padStart(5),
     "det".padStart(4),
+    "outcome",
   ].join(" ");
   const lines = report.rows.map((row) =>
     [
+      row.target.padEnd(10),
       row.id.padEnd(29),
-      String(row.rawTokens).padStart(7),
-      String(row.baseline.status === 400 ? "400" : row.baseline.promptTokens).padStart(6),
-      String(row.virtual.promptTokens).padStart(8),
-      `${row.virtual.wholeRequestReductionPct}%`.padStart(6),
-      String(row.required).padStart(5),
-      String(row.confirmedLost.length).padStart(4),
+      String(row.rawTokens).padStart(6),
+      String(row.baseline.status === 400 ? "400" : row.baseline.promptTokens).padStart(5),
+      String(row.inputBudget).padStart(6),
+      String(row.firstPromptTokens).padStart(6),
+      String(row.peakCallTokens || "-").padStart(6),
+      `${row.reductionPct}%`.padStart(6),
+      String(row.schemaCopies || "-").padStart(7),
+      `${row.factCount - row.missing.length}/${row.factCount}`.padStart(5),
       (row.orderChecks.length === 0
         ? "-"
         : row.orderChecks.every((c) => c.endsWith(":ok"))
@@ -66,30 +78,36 @@ function scorecard(report: ReplayReport): string {
           : "bad"
       ).padStart(5),
       (row.deterministic ? "yes" : "no").padStart(4),
+      row.outcome,
     ].join(" "),
   );
-  const losses = report.rows
-    .filter((row) => row.confirmedLost.length > 0)
-    .map((row) => `  ${row.id}: ${row.confirmedLost.join(", ")}`);
-  const resolved = report.rows
-    .filter((row) => row.resolvedKnown.length > 0)
-    .map((row) => `  ${row.id}: ${row.resolvedKnown.join(", ")}`);
   const sections = [header, ...lines];
-  if (losses.length > 0) sections.push("", "Measured losses (documented, not failures)", ...losses);
-  const hopMisses = report.rows.flatMap((row) =>
-    (row.hopMissReasons ?? []).map((miss) => `  ${row.id}: ${miss.fact} — ${miss.reason}`),
+  const list = (title: string, entries: string[]) => {
+    if (entries.length > 0) sections.push("", title, ...entries.map((entry) => `  ${entry}`));
+  };
+  list(
+    "Documented gaps (virtualize cannot serve the case on this window)",
+    report.rows.flatMap((row) =>
+      row.gap ? [`${row.target}/${row.id}: ${row.gap.kind} — ${row.gap.reason}`] : [],
+    ),
   );
-  if (hopMisses.length > 0) {
-    sections.push("", "Hop misses (fact still unreachable after inspect/search)", ...hopMisses);
-  }
-  if (resolved.length > 0) {
-    sections.push("", "Known losses that now survive — update knownLostFacts", ...resolved);
-  }
+  list(
+    "Measured losses (documented, not failures)",
+    report.rows
+      .filter((row) => row.confirmedLost.length > 0)
+      .map((row) => `${row.target}/${row.id}: ${row.confirmedLost.join(", ")}`),
+  );
+  list(
+    "Known losses that now survive — update knownLostFacts",
+    report.rows
+      .filter((row) => row.resolvedKnown.length > 0)
+      .map((row) => `${row.target}/${row.id}: ${row.resolvedKnown.join(", ")}`),
+  );
   return sections.join("\n");
 }
 
 describe("agent context replay", () => {
-  test("holds the input budget while keeping required facts", async () => {
+  test("keeps required facts inside the system 4k/8k and pcc 32k windows", async () => {
     const proc = Bun.spawn(["bun", "test", childPath], {
       cwd: repoRoot,
       env: { ...process.env, NO_COLOR: "1" },
@@ -115,13 +133,11 @@ describe("agent context replay", () => {
     const report = JSON.parse(reportLine) as ReplayReport;
     console.log(`\n${scorecard(report)}\n`);
 
-    for (const row of report.rows) {
-      expect({ id: row.id, missing: row.missing }).toEqual({ id: row.id, missing: [] });
-      expect({ id: row.id, deterministic: row.deterministic }).toEqual({
-        id: row.id,
-        deterministic: true,
-      });
-    }
+    expect([...new Set(report.rows.map((row) => row.target))]).toEqual([
+      "system-4k",
+      "system-8k",
+      "pcc-32k",
+    ]);
     expect(report.failures).toEqual([]);
   }, 300_000);
 });

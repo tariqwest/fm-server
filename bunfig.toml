@@ -1,0 +1,2 @@
+[test]
+preload = ["./test/support/no-live-models.ts"]

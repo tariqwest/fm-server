@@ -8,7 +8,9 @@
 //
 // The stub records the exact prompt and instructions the route would have sent
 // to the model. Retention is therefore measured on the prepared payload, with
-// no dependence on model behaviour or real inference.
+// no dependence on model behaviour or real inference. It also enforces the
+// target's window the way `fm serve` does, so a fact only counts when the call
+// carrying it would have been accepted.
 // ============================================================================
 
 import { expect, mock, test } from "bun:test";
@@ -16,15 +18,21 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InferenceService } from "../../../src/server/sdk/InferenceService.js";
-import type { ReplayCase } from "./replay.js";
+import type { ReplayCase, ReplayOutcomeKind, ReplayTarget } from "./replay.js";
 
 interface CapturedPayload {
-  prompt: string;
-  instructions?: string;
+  model?: string;
+  text: string;
+  tokens: number;
+  accepted: boolean;
 }
 
 const payloads: CapturedPayload[] = [];
 let replayHop = 0;
+let activeWindow = 0;
+
+/** Verbatim `fm serve` message for a prompt larger than the model's window. */
+const WINDOW_ERROR = "The session's transcript exceeded the model's context size.";
 
 function artifactIdFrom(text: string): string | undefined {
   const perTurn = text.split("Per-turn artifacts:")[1];
@@ -49,46 +57,65 @@ function hopToolCalls(
   });
 }
 
+function scriptedAnswer(
+  prompt: string,
+  options?: { model?: string; instructions?: string },
+): { text: string } {
+  const payload = `${options?.instructions ?? ""}\n${prompt}`;
+  const tokens = Math.ceil(payload.length / 4);
+  const accepted = tokens <= activeWindow;
+  payloads.push({
+    ...(options?.model ? { model: options.model } : {}),
+    text: payload,
+    tokens,
+    accepted,
+  });
+  if (!accepted) throw new Error(WINDOW_ERROR);
+  if (!prompt.includes("Internal retrieval results:")) replayHop = 0;
+  if (prompt.includes("Internal retrieval results:")) {
+    const ids = [...new Set(prompt.match(/[a-f0-9]{64}/g) ?? [])].slice(0, 5);
+    if (replayHop < 2 && ids.length > 0) {
+      replayHop += 1;
+      return {
+        text: hopToolCalls(
+          ids.map((id) => ({
+            name: "ccr_inspect" as const,
+            args: { id, start: 1, end: 200 },
+          })),
+        ),
+      };
+    }
+    return { text: "replayed answer" };
+  }
+  const artifactId = artifactIdFrom(payload);
+  const calls: Array<{ name: "ccr_inspect" | "memory_search"; args: Record<string, unknown> }> = [];
+  if (payload.includes("ccr_inspect") && artifactId) {
+    calls.push({ name: "ccr_inspect", args: { id: artifactId, start: 1, end: 400 } });
+  }
+  if (payload.includes("memory_search")) {
+    calls.push({ name: "memory_search", args: { query: prompt } });
+  }
+  if (calls.length > 0) {
+    replayHop = 1;
+    return { text: hopToolCalls(calls) };
+  }
+  return { text: "replayed answer" };
+}
+
 mock.module("fm-serve-anywhere", () => ({
   countTokens: async (text: string, options?: { instructions?: string }) => ({
     count: Math.ceil((text.length + (options?.instructions?.length ?? 0)) / 4),
   }),
-  respond: async (prompt: string, options?: { instructions?: string }) => {
-    payloads.push({
-      prompt,
-      ...(options?.instructions ? { instructions: options.instructions } : {}),
-    });
-    const payload = `${options?.instructions ?? ""}\n${prompt}`;
-    if (!prompt.includes("Internal retrieval results:")) replayHop = 0;
-    if (prompt.includes("Internal retrieval results:")) {
-      const ids = [...new Set(prompt.match(/[a-f0-9]{64}/g) ?? [])].slice(0, 5);
-      if (replayHop < 2 && ids.length > 0) {
-        replayHop += 1;
-        return {
-          text: hopToolCalls(
-            ids.map((id) => ({
-              name: "ccr_inspect" as const,
-              args: { id, start: 1, end: 200 },
-            })),
-          ),
-        };
-      }
-      return { text: "replayed answer" };
+  respond: (
+    prompt: string,
+    options?: { model?: string; instructions?: string; stream?: boolean },
+  ) => {
+    if (options?.stream) {
+      return (async function* () {
+        yield scriptedAnswer(prompt, options);
+      })();
     }
-    const artifactId = artifactIdFrom(payload);
-    const calls: Array<{ name: "ccr_inspect" | "memory_search"; args: Record<string, unknown> }> =
-      [];
-    if (payload.includes("ccr_inspect") && artifactId) {
-      calls.push({ name: "ccr_inspect", args: { id: artifactId, start: 1, end: 400 } });
-    }
-    if (payload.includes("memory_search")) {
-      calls.push({ name: "memory_search", args: { query: prompt } });
-    }
-    if (calls.length > 0) {
-      replayHop = 1;
-      return { text: hopToolCalls(calls) };
-    }
-    return { text: "replayed answer" };
+    return (async () => scriptedAnswer(prompt, options))();
   },
   fmServeAvailable: async () => [],
   getQuotaUsage: async () => [],
@@ -96,11 +123,8 @@ mock.module("fm-serve-anywhere", () => ({
 
 const { closeAppContext, createApp } = await import("../../../src/server/app.js");
 const { AGENT_TOOLS } = await import("./tools.js");
-const { buildReplayCases, transcriptTokens } = await import("./replay.js");
-
-const CONTEXT_WINDOW = 32_768;
-const OUTPUT_RESERVE = 6000;
-const INPUT_BUDGET = CONTEXT_WINDOW - OUTPUT_RESERVE;
+const { isContextOverflow, postChat } = await import("./chat-client.js");
+const { REPLAY_TARGETS, buildReplayCases, transcriptTokens } = await import("./replay.js");
 
 const stubInference = {
   contextSize: 4096,
@@ -112,59 +136,77 @@ const stubInference = {
 } as unknown as InferenceService;
 
 interface ReplayOutcome {
+  kind: ReplayOutcomeKind;
   status: number;
   promptTokens: number;
+  /** First prompt size, including one the server refused to send. */
   firstPromptTokens: number;
-  payload: string | null;
-  hopPayload: string | null;
+  peakCallTokens: number;
+  payload: string;
+  /** Every accepted call joined; the only text that counts as delivered. */
+  delivered: string;
   inferenceCalls: number;
+  hops: number;
+  models: string[];
+  wire: string;
   error?: string;
+}
+
+function outcomeKind(
+  error: string | undefined,
+  calls: CapturedPayload[],
+  status: number,
+): ReplayOutcomeKind {
+  if (!error) return "fits";
+  if (!isContextOverflow(error)) return "error";
+  if (calls.length === 0) return status === 400 ? "prompt-overflow" : "error";
+  return calls[0]?.accepted ? "hop-overflow" : "error";
 }
 
 async function runReplay(
   testCase: ReplayCase,
+  target: ReplayTarget,
   strategy: "none" | "virtualize",
+  stream = false,
 ): Promise<ReplayOutcome> {
   const contextCacheDir = mkdtempSync(join(tmpdir(), "fm-replay-"));
   const app = createApp({
     inference: stubInference,
     contextCacheDir,
-    contextWindow: CONTEXT_WINDOW,
-    contextOutputReserve: OUTPUT_RESERVE,
+    // `pcc` runs without an override so the route's own window stays covered.
+    // `system` depends on the host's SDK, so both host sizes are pinned.
+    ...(target.model === "pcc" ? {} : { contextWindow: target.contextWindow }),
+    contextOutputReserve: target.outputReserve,
     contextMaxRecentTurns: 4,
   });
+  activeWindow = target.contextWindow;
   const before = payloads.length;
   try {
-    const response = await app.request("/v1/chat/completions", {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-session-id": "replay" },
-      body: JSON.stringify({
-        model: "system",
-        messages: testCase.messages,
-        tools: AGENT_TOOLS,
-        x_context_strategy: strategy,
-        x_context_output_reserve: OUTPUT_RESERVE,
-        x_session_id: "replay",
-      }),
+    const result = await postChat(app, {
+      model: target.model,
+      messages: testCase.messages,
+      tools: AGENT_TOOLS,
+      stream,
+      x_context_strategy: strategy,
+      x_context_output_reserve: target.outputReserve,
+      x_session_id: "replay",
     });
-    const body = (await response.json()) as {
-      usage?: { prompt_tokens?: number };
-      error?: { message?: string };
-    };
-    const captured = payloads.slice(before);
-    const first = captured[0];
-    const joined = captured
-      .map((entry) => `${entry.instructions ?? ""}\n${entry.prompt}`)
-      .join("\n\n");
-    const firstPayload = first ? `${first.instructions ?? ""}\n${first.prompt}` : null;
+    const calls = payloads.slice(before);
+    const accepted = calls.filter((call) => call.accepted);
+    const refusedTokens = Number(result.error?.match(/\((\d+) (?:estimated )?tokens/)?.[1] ?? 0);
     return {
-      status: response.status,
-      promptTokens: body.usage?.prompt_tokens ?? 0,
-      firstPromptTokens: firstPayload ? Math.ceil(firstPayload.length / 4) : 0,
-      payload: firstPayload,
-      hopPayload: captured.length > 0 ? joined : null,
-      inferenceCalls: payloads.length - before,
-      ...(body.error?.message ? { error: body.error.message } : {}),
+      kind: outcomeKind(result.error, calls, result.status),
+      status: result.status,
+      promptTokens: result.promptTokens,
+      firstPromptTokens: calls[0]?.tokens ?? refusedTokens,
+      peakCallTokens: Math.max(0, ...calls.map((call) => call.tokens)),
+      payload: accepted[0]?.text ?? "",
+      delivered: accepted.map((call) => call.text).join("\n\n"),
+      inferenceCalls: calls.length,
+      hops: result.hops,
+      models: [...new Set(calls.map((call) => call.model ?? "unset"))],
+      wire: result.wire,
+      ...(result.error ? { error: result.error } : {}),
     };
   } finally {
     closeAppContext(app);
@@ -177,127 +219,142 @@ function percentReduction(before: number, after: number): number {
   return Math.round(((before - after) / before) * 1000) / 10;
 }
 
-test("replay cases keep their required facts inside the input budget", async () => {
+function missingFacts(testCase: ReplayCase, text: string): string[] {
+  return testCase.requiredFacts.filter((fact) => !text.includes(fact));
+}
+
+const SCHEMA_HEADING = "Additional function schemas (text fallback)";
+
+async function replayCase(
+  testCase: ReplayCase,
+  target: ReplayTarget,
+): Promise<{ row: Record<string, unknown>; failures: string[] }> {
+  const label = `${target.id}/${testCase.id}`;
   const failures: string[] = [];
-  const rows: Record<string, unknown>[] = [];
+  const fail = (message: string) => failures.push(`${label}: ${message}`);
+  const inputBudget = target.contextWindow - target.outputReserve;
 
-  for (const testCase of buildReplayCases()) {
-    const rawTokens = transcriptTokens(testCase.messages);
-    const [minRaw, maxRaw] = testCase.rawTokenRange;
-    if (rawTokens < minRaw || rawTokens > maxRaw) {
-      failures.push(
-        `${testCase.id}: transcript is ${rawTokens} tokens, outside ${minRaw}-${maxRaw}`,
-      );
-    }
+  const rawTokens = transcriptTokens(testCase.messages);
+  const [minRaw, maxRaw] = testCase.rawTokenRange;
+  if (rawTokens < minRaw || rawTokens > maxRaw) {
+    fail(`transcript is ${rawTokens} tokens, outside ${minRaw}-${maxRaw}`);
+  }
 
-    const baseline = await runReplay(testCase, "none");
-    if (testCase.expectBaselineOverflow) {
-      if (baseline.status !== 400) {
-        failures.push(`${testCase.id}: none/plain returned ${baseline.status}, expected 400`);
-      }
-      if (baseline.inferenceCalls !== 0) {
-        failures.push(
-          `${testCase.id}: none/plain called inference ${baseline.inferenceCalls} times`,
-        );
-      }
-    } else if (baseline.status !== 200) {
-      failures.push(`${testCase.id}: none/plain returned ${baseline.status}`);
+  const baseline = await runReplay(testCase, target, "none");
+  if (testCase.expectBaselineOverflow) {
+    if (baseline.status !== 400) fail(`none/plain returned ${baseline.status}, expected 400`);
+    if (baseline.inferenceCalls !== 0) {
+      fail(`none/plain called inference ${baseline.inferenceCalls} times`);
     }
+  } else if (baseline.status !== 200) {
+    fail(`none/plain returned ${baseline.status}`);
+  }
 
-    const first = await runReplay(testCase, "virtualize");
-    const second = await runReplay(testCase, "virtualize");
-    if (first.status !== 200) {
-      failures.push(
-        `${testCase.id}: virtualize returned ${first.status} (${first.error ?? "no error"})`,
-      );
-      continue;
-    }
-    if (first.firstPromptTokens > INPUT_BUDGET) {
-      failures.push(
-        `${testCase.id}: virtualize used ${first.firstPromptTokens} tokens, over ${INPUT_BUDGET}`,
-      );
-    }
-    const payload = first.payload ?? "";
-    const hopPayload = first.hopPayload ?? payload;
-    const singleShotMissing = testCase.requiredFacts.filter((fact) => !payload.includes(fact));
-    const missing = testCase.requiredFacts.filter((fact) => !hopPayload.includes(fact));
-    if (missing.length > 0) {
-      failures.push(`${testCase.id}: missing required facts ${JSON.stringify(missing)}`);
-    }
-    if (!payload.includes("Additional function schemas (text fallback)")) {
-      failures.push(`${testCase.id}: tool schemas were not injected`);
-    }
-    if (
-      !payload.includes('"name": "ccr_inspect"') ||
-      !payload.includes('"name": "memory_search"')
-    ) {
-      failures.push(`${testCase.id}: internal retrieval schemas were not injected`);
-    }
-    for (const tool of AGENT_TOOLS) {
-      if (!payload.includes(`"name": "${tool.function.name}"`)) {
-        failures.push(`${testCase.id}: tool ${tool.function.name} missing from the payload`);
-      }
-    }
-    if (first.hopPayload !== second.hopPayload) {
-      failures.push(`${testCase.id}: captured payload is not deterministic`);
-    }
+  const first = await runReplay(testCase, target, "virtualize");
+  const second = await runReplay(testCase, target, "virtualize");
+  const streamed = await runReplay(testCase, target, "virtualize", true);
 
-    const orderChecks: string[] = [];
+  const gap = testCase.knownGaps?.[target.id];
+  const expected = gap?.kind ?? "fits";
+  if (first.kind !== expected) {
+    fail(
+      gap && first.kind === "fits"
+        ? `documented ${gap.kind} gap no longer reproduces; remove it from knownGaps`
+        : `virtualize ended as ${first.kind}, expected ${expected} (${first.error ?? "no error"})`,
+    );
+  }
+
+  const deterministic =
+    first.delivered === second.delivered && first.peakCallTokens === second.peakCallTokens;
+  if (!deterministic) fail("captured payload is not deterministic");
+  if (streamed.kind !== first.kind || streamed.delivered !== first.delivered) {
+    fail(`streaming ended as ${streamed.kind} or sent different payloads than buffered`);
+  }
+  if (streamed.kind === "fits" && streamed.hops !== streamed.inferenceCalls - 1) {
+    fail(`stream reported ${streamed.hops} hops for ${streamed.inferenceCalls} inference calls`);
+  }
+  for (const [mode, outcome] of [
+    ["buffered", first],
+    ["streamed", streamed],
+  ] as const) {
+    if (/ccr_inspect|memory_search/.test(outcome.wire)) {
+      fail(`${mode} response leaked an internal tool name`);
+    }
+  }
+  const wrongModels = first.models.filter((model) => model !== target.model);
+  if (wrongModels.length > 0) fail(`inference ran on ${wrongModels.join(", ")}`);
+
+  const { payload, delivered } = first;
+  const missing = missingFacts(testCase, delivered);
+  const orderChecks: string[] = [];
+
+  // A refused prompt delivers nothing, so its facts are lost by definition and
+  // stay visible in `missing`. Everything the model did receive is asserted.
+  if (first.inferenceCalls > 0) {
+    if (first.firstPromptTokens > inputBudget) {
+      fail(`first prompt used ${first.firstPromptTokens} tokens, over ${inputBudget}`);
+    }
+    if (missing.length > 0) fail(`missing required facts ${JSON.stringify(missing)}`);
+    if (!payload.includes(SCHEMA_HEADING)) fail("tool schemas were not injected");
+    for (const name of [
+      "ccr_inspect",
+      "memory_search",
+      ...AGENT_TOOLS.map((tool) => tool.function.name),
+    ]) {
+      if (!payload.includes(`"name": "${name}"`)) fail(`tool ${name} missing from the payload`);
+    }
     for (const pair of testCase.orderedFacts ?? []) {
-      const earlierIndex = hopPayload.indexOf(pair.earlier);
-      const laterIndex = hopPayload.indexOf(pair.later);
+      const earlierIndex = delivered.indexOf(pair.earlier);
+      const laterIndex = delivered.indexOf(pair.later);
       const ordered = laterIndex >= 0 && (earlierIndex < 0 || laterIndex > earlierIndex);
       orderChecks.push(`${pair.later}:${ordered ? "ok" : "out-of-order"}`);
-      if (!ordered) {
-        failures.push(`${testCase.id}: ${pair.later} is missing or precedes ${pair.earlier}`);
-      }
+      if (!ordered) fail(`${pair.later} is missing or precedes ${pair.earlier}`);
     }
-
-    const confirmedLost = testCase.knownLostFacts.filter((fact) => !hopPayload.includes(fact));
-    const resolvedKnown = testCase.knownLostFacts.filter((fact) => hopPayload.includes(fact));
-    const resolvedContext = resolvedKnown.map((fact) => {
-      const index = hopPayload.indexOf(fact);
-      return hopPayload.slice(Math.max(0, index - 80), index + fact.length + 40);
-    });
-    const hopMissReasons = confirmedLost.map((fact) => ({
-      fact,
-      reason: payload.includes(fact)
-        ? "present in the first prompt"
-        : "absent from the first prompt and from hop inspect/search results; likely dropped before CCR spill",
-    }));
-
     if (testCase.maxOverheadRatio != null && baseline.promptTokens > 0) {
       const ratio = first.firstPromptTokens / baseline.promptTokens;
       if (ratio > testCase.maxOverheadRatio) {
-        failures.push(
-          `${testCase.id}: virtualize overhead ${ratio.toFixed(2)}x exceeds ${testCase.maxOverheadRatio}x`,
-        );
+        fail(`virtualize overhead ${ratio.toFixed(2)}x exceeds ${testCase.maxOverheadRatio}x`);
       }
     }
-
-    rows.push({
-      id: testCase.id,
-      rawTokens,
-      baseline: { status: baseline.status, promptTokens: baseline.promptTokens },
-      virtual: {
-        promptTokens: first.firstPromptTokens,
-        wholeRequestReductionPct: percentReduction(rawTokens, first.firstPromptTokens),
-      },
-      toolCharsBefore: toolChars(testCase.messages),
-      required: testCase.requiredFacts.length - missing.length,
-      missing,
-      singleShotMissing,
-      inferenceCalls: first.inferenceCalls,
-      confirmedLost,
-      resolvedKnown,
-      resolvedContext,
-      hopMissReasons,
-      payloadChars: { baseline: baseline.payload?.length ?? 0, virtual: payload.length },
-      orderChecks,
-      deterministic: first.hopPayload === second.hopPayload,
-    });
   }
 
+  return {
+    failures,
+    row: {
+      target: target.id,
+      id: testCase.id,
+      inputBudget,
+      rawTokens,
+      baseline: { status: baseline.status, promptTokens: baseline.promptTokens },
+      outcome: first.kind,
+      ...(gap ? { gap } : {}),
+      firstPromptTokens: first.firstPromptTokens,
+      peakCallTokens: first.peakCallTokens,
+      reductionPct: percentReduction(rawTokens, first.firstPromptTokens),
+      schemaCopies: payload.split(SCHEMA_HEADING).length - 1,
+      toolCharsBefore: toolChars(testCase.messages),
+      factCount: testCase.requiredFacts.length,
+      missing,
+      singleShotMissing: missingFacts(testCase, payload),
+      confirmedLost: testCase.knownLostFacts.filter((fact) => !delivered.includes(fact)),
+      resolvedKnown: testCase.knownLostFacts.filter((fact) => delivered.includes(fact)),
+      inferenceCalls: first.inferenceCalls,
+      orderChecks,
+      deterministic,
+    },
+  };
+}
+
+test("replay cases keep their facts inside every model window or fail as documented", async () => {
+  const failures: string[] = [];
+  const rows: Record<string, unknown>[] = [];
+  for (const target of REPLAY_TARGETS) {
+    for (const testCase of buildReplayCases()) {
+      const result = await replayCase(testCase, target);
+      rows.push(result.row);
+      failures.push(...result.failures);
+    }
+  }
   console.log(JSON.stringify({ rows, failures }));
   expect(failures).toEqual([]);
 }, 300_000);

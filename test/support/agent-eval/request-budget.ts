@@ -1,0 +1,310 @@
+// ============================================================================
+// request-budget.ts — What a live scorecard may send, and a hard stop on it.
+//
+// `pcc` draws on a small daily allowance shared with everything else the
+// signed-in Apple ID does. A live run therefore prints how many model requests
+// it plans to make, and a counter on the fm-serve adapter refuses to go past
+// the cap. Every request passes that adapter, including hidden retrieval hops
+// and rate-limit retries, so the count is what is really sent.
+// ============================================================================
+
+import * as fmServe from "fm-serve-anywhere";
+import type { FmModel } from "fm-serve-anywhere";
+import { resolveContextConfig } from "../../../src/server/context/config.js";
+import { FmServeInferenceService } from "../../../src/server/fm-serve/FmServeInferenceService.js";
+import { CONTEXT_SUITE, type ContextCase } from "../context-suite.js";
+import type { ModelCall } from "./failure-record.js";
+import {
+  type AgentScenario,
+  type EvalCompression,
+  type EvalStrategy,
+  LIVE_SCENARIOS,
+} from "./scenarios.js";
+
+/**
+ * Default cap for `pcc`. Its daily allowance is unpublished and may be as low as
+ * about 45 prompts, so one run must not be able to use all of it.
+ */
+export const PCC_REQUEST_CAP = 40;
+
+/** Rate-limited requests are not retried on `pcc`: each retry spends quota. */
+export function maxRateLimitRetries(model: unknown): number {
+  return model === "pcc" ? 0 : 2;
+}
+
+// MARK: - Run selection
+
+export type EvalSet = "core" | "full";
+/** `virtualize` streams; `virtualize-buffered` sends the same request without streaming. */
+export type ContextMode = "off" | "lite" | "filler" | "virtualize" | "virtualize-buffered";
+
+export interface AgentMode {
+  strategy: EvalStrategy;
+  compression: EvalCompression;
+}
+
+const CONTEXT_MODES: ContextMode[] = ["off", "lite", "filler", "virtualize", "virtualize-buffered"];
+
+export function isVirtualize(mode: ContextMode): boolean {
+  return mode.startsWith("virtualize");
+}
+
+/** Baseline, then each progressive pipeline stage on the same scenarios. */
+const AGENT_MODES: AgentMode[] = [
+  { strategy: "none", compression: "off" },
+  { strategy: "compact", compression: "off" },
+  { strategy: "compact", compression: "lite" },
+  { strategy: "compact", compression: "filler" },
+  { strategy: "virtualize", compression: "ccr" },
+];
+
+/**
+ * The rows worth spending scarce quota on, most informative first, because the
+ * cap can stop the run before the last one. Virtualize goes before its
+ * comparison row, and the context suite before the agent loop: its worst case
+ * leaves the agent loop more requests than it is expected to need.
+ */
+const CORE = {
+  contextCases: ["aggregation-vendors", "multi-hop-red-key", "exact-quote-incident"],
+  contextModes: ["virtualize", "off"] as ContextMode[],
+  scenarios: ["decisive-diff-hunk"],
+  agentModes: [
+    { strategy: "virtualize", compression: "ccr" },
+    { strategy: "compact", compression: "lite" },
+  ] as AgentMode[],
+};
+
+export interface EvalSelection {
+  set: EvalSet;
+  contextCases: ContextCase[];
+  contextModes: ContextMode[];
+  scenarios: AgentScenario[];
+  agentModes: AgentMode[];
+}
+
+/**
+ * Cases and modes for a run. `system` defaults to everything and `pcc` to the
+ * core set. FM_SERVER_EVAL_CASE picks one case or scenario from either suite.
+ */
+export function selectEvals(
+  model: FmModel,
+  env: Record<string, string | undefined> = process.env,
+): EvalSelection {
+  const set = env.FM_SERVER_EVAL_SET ?? (model === "pcc" ? "core" : "full");
+  if (set !== "core" && set !== "full") {
+    throw new Error(`FM_SERVER_EVAL_SET must be 'core' or 'full', got '${set}'`);
+  }
+  const only = env.FM_SERVER_EVAL_CASE;
+  const pick = <T extends { id: string }>(items: T[], core: string[]): T[] => {
+    if (only) return items.filter((item) => item.id === only);
+    if (set === "full") return items;
+    return core.flatMap((id) => items.filter((item) => item.id === id));
+  };
+  const selection: EvalSelection = {
+    set,
+    contextCases: pick(CONTEXT_SUITE, CORE.contextCases),
+    contextModes: set === "full" ? CONTEXT_MODES : CORE.contextModes,
+    scenarios: pick(LIVE_SCENARIOS, CORE.scenarios),
+    agentModes: set === "full" ? AGENT_MODES : CORE.agentModes,
+  };
+  if (selection.contextCases.length + selection.scenarios.length === 0) {
+    throw new Error(`Unknown FM_SERVER_EVAL_CASE '${only}'`);
+  }
+  return selection;
+}
+
+// MARK: - Request counts
+
+export interface RequestCount {
+  /** Efficient tool use, one hidden hop per virtualize turn, no retries. */
+  expected: number;
+  /** Every step, hop, unusable-reply retry, and rate-limit retry used. */
+  worst: number;
+}
+
+export interface RequestPlan {
+  context: RequestCount;
+  agent: RequestCount;
+  total: RequestCount;
+}
+
+export function planRequests(model: FmModel, selection: EvalSelection): RequestPlan {
+  const attempts = 1 + maxRateLimitRetries(model);
+  const maxHops = resolveContextConfig().maxInternalHops;
+  const count = (turns: { expected: number; worst: number }, virtualize: boolean) => ({
+    expected: turns.expected * (virtualize ? 2 : 1),
+    // The server asks once more per turn when a virtualize reply is unusable.
+    worst: turns.worst * (virtualize ? 1 + maxHops + 1 : 1) * attempts,
+  });
+  const sum = (counts: RequestCount[]): RequestCount => ({
+    expected: counts.reduce((total, item) => total + item.expected, 0),
+    worst: counts.reduce((total, item) => total + item.worst, 0),
+  });
+
+  const context = sum(
+    selection.contextCases.flatMap(() =>
+      selection.contextModes.map((mode) => count({ expected: 1, worst: 1 }, isVirtualize(mode))),
+    ),
+  );
+  const agent = sum(
+    selection.scenarios.flatMap((scenario) => {
+      const phases = scenario.followUp === undefined ? 1 : 2;
+      const turns = { expected: scenario.expectedSteps, worst: scenario.maxSteps * phases };
+      return selection.agentModes.map((mode) => count(turns, mode.strategy === "virtualize"));
+    }),
+  );
+  return { context, agent, total: sum([context, agent]) };
+}
+
+/** FM_SERVER_EVAL_MAX_REQUESTS, else the `pcc` default. `system` is uncapped. */
+export function requestCap(
+  model: FmModel,
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const raw = env.FM_SERVER_EVAL_MAX_REQUESTS;
+  if (raw === undefined || raw === "") {
+    return model === "pcc" ? PCC_REQUEST_CAP : Number.POSITIVE_INFINITY;
+  }
+  const cap = Number(raw);
+  if (!Number.isInteger(cap) || cap < 1) {
+    throw new Error(`FM_SERVER_EVAL_MAX_REQUESTS must be a positive integer, got '${raw}'`);
+  }
+  return cap;
+}
+
+export function describePlan(
+  model: FmModel,
+  selection: EvalSelection,
+  plan: RequestPlan,
+  cap: number,
+): string {
+  const line = (name: string, count: RequestCount) =>
+    `  ${name.padEnd(14)} ${String(count.expected).padStart(5)} expected ${String(count.worst).padStart(5)} worst case`;
+  return [
+    `Planned ${model} requests (${selection.set} set), hidden hops and retries included:`,
+    line("context suite", plan.context),
+    line("agent loop", plan.agent),
+    line("both", plan.total),
+    Number.isFinite(cap)
+      ? `  The run stops after ${cap} requests (FM_SERVER_EVAL_MAX_REQUESTS).${
+          plan.total.worst > cap ? " The last rows may not run." : ""
+        }`
+      : "  No request cap (set FM_SERVER_EVAL_MAX_REQUESTS to add one).",
+  ].join("\n");
+}
+
+// MARK: - Enforcement
+
+export interface RequestBudget {
+  /** The only model this run may reach; `auto` or a bug must not spend PCC quota. */
+  model: FmModel;
+  cap: number;
+  sent: number;
+  /** True once a request was refused, which cuts the current row short. */
+  refused: boolean;
+  /** Every request sent, in order, with the model's unmodified reply. */
+  calls: ModelCall[];
+}
+
+type Adapter = Pick<typeof FmServeInferenceService, "respond" | "stream">;
+
+/**
+ * Count and record every call on the adapter, and refuse the ones past the cap.
+ * The refusal happens before anything is sent. Returns a function that restores the adapter.
+ */
+export function enforceBudget(
+  budget: RequestBudget,
+  adapter: Adapter = FmServeInferenceService,
+): () => void {
+  const { respond, stream } = adapter;
+  const spend = (prompt: string, system: string | undefined, model: FmModel) => {
+    if (model !== budget.model) {
+      throw new Error(`Evaluation on ${budget.model} tried to reach ${model}; request not sent`);
+    }
+    if (budget.sent >= budget.cap) {
+      budget.refused = true;
+      throw new Error(`Evaluation request cap of ${budget.cap} reached; request not sent`);
+    }
+    budget.sent += 1;
+    const call: ModelCall = {
+      model,
+      prompt,
+      ...(system ? { instructions: system } : {}),
+      reply: "",
+      estimatedTokens: Math.ceil((prompt.length + (system?.length ?? 0)) / 4),
+    };
+    budget.calls.push(call);
+    return call;
+  };
+  const recordFailure = async (call: ModelCall, err: unknown, prompt: string, system?: string) => {
+    call.error = err instanceof Error ? err.message : String(err);
+    // A refused request reports no usage, so size its prompt with the tokenizer.
+    const counted = await fmServe
+      .countTokens(prompt, system ? { instructions: system } : undefined)
+      .catch(() => undefined);
+    if (counted) call.promptTokens = counted.count;
+  };
+  adapter.respond = async (...args) => {
+    const call = spend(args[0], args[1], args[2]);
+    try {
+      const result = await respond(...args);
+      call.reply = result.content;
+      call.promptTokens = result.usage.promptTokens;
+      return result;
+    } catch (err) {
+      await recordFailure(call, err, args[0], args[1]);
+      throw err;
+    }
+  };
+  adapter.stream = async function* (...args) {
+    const call = spend(args[0], args[1], args[2]);
+    try {
+      for await (const event of stream(...args)) {
+        if (event.kind === "delta") call.reply += event.text;
+        else call.promptTokens = event.usage.promptTokens;
+        yield event;
+      }
+    } catch (err) {
+      await recordFailure(call, err, args[0], args[1]);
+      throw err;
+    }
+  };
+  return () => {
+    adapter.respond = respond;
+    adapter.stream = stream;
+  };
+}
+
+export function budgetStopReason(budget: RequestBudget): string | undefined {
+  return budget.sent >= budget.cap ? `the ${budget.cap}-request cap was used up` : undefined;
+}
+
+/**
+ * State plainly which rows a stopped run covers. An interrupted row used some
+ * requests but was not scored, so it must not be read as a failure.
+ */
+export function describePartialRun(
+  reason: string,
+  rows: string[],
+  finished: string[],
+  interrupted?: string,
+): string {
+  const notRun = rows.filter((row) => row !== interrupted && !finished.includes(row));
+  return [
+    `PARTIAL RESULTS: ${reason}. Scores cover only the finished rows.`,
+    `  finished (${finished.length} of ${rows.length}): ${finished.join(", ") || "none"}`,
+    `  interrupted, not scored: ${interrupted ?? "none"}`,
+    `  not run: ${notRun.join(", ") || "none"}`,
+  ].join("\n");
+}
+
+let shared: RequestBudget | undefined;
+
+/** One budget per process, so both scorecards in a run share the cap. */
+export function sharedBudget(model: FmModel, cap: number): RequestBudget {
+  if (!shared) {
+    shared = { model, cap, sent: 0, refused: false, calls: [] };
+    enforceBudget(shared);
+  }
+  return shared;
+}

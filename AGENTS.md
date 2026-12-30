@@ -77,7 +77,9 @@ HTTP request
 | `test/support/context-suite.ts` | Shared compression/virtualization prompt suite fixtures |
 | `test/support/agent-eval/` | Agent tool harness: seeded fixtures, tool sandbox, live scenarios + graders, offline replay |
 | `test/eval/` | Opt-in live scorecards: context suite and agent loop (require fm-serve) |
-| `test/e2e/` | Live HTTP server tests (require native SDK) |
+| `test/support/no-live-models.ts` | `bun test` preload that keeps plain runs off live models |
+| `test/support/fake-fm-serve.ts` | Fake `fm serve` daemon for the HTTP e2e tests |
+| `test/e2e/` | HTTP tests against a spawned server with a fake backend (require native SDK) |
 | `scripts/release.js` | Release + Homebrew formula pipeline |
 
 ## Public API
@@ -121,20 +123,25 @@ pnpm run build        # compile TypeScript to dist/
 pnpm run typecheck
 bun test              # unit and HTTP e2e tests
 bun run test:unit     # unit tests only
+FM_SERVER_E2E_MODEL=system bun run test:e2e # HTTP e2e plus one live request (system | pcc)
 bun run test:e2e      # HTTP e2e only
 bun run test:context-suite  # deterministic compression + virtualization fidelity suite
 bun run test:agent-replay  # deterministic agent-transcript replay (offline)
 bun run eval:context  # live context suite scorecard (requires fm-serve, FM_SERVER_EVAL=1)
 bun run eval:agent    # live agent-loop matrix across strategies (requires fm-serve, FM_SERVER_EVAL=1)
+bun run eval:system   # both live scorecards on system (4k/8k window)
+bun run eval:pcc      # core live set on pcc (32k window; about 21 requests, capped at 40)
 bun run ci            # typecheck + bun test
 pnpm run release      # GitHub release + Homebrew tap (requires gh auth)
 ```
 
-HTTP e2e tests call `isNativeAvailable()` from `javascript-apple-fm-sdk` and skip when native bindings are unavailable.
+HTTP e2e tests call `isNativeAvailable()` from `javascript-apple-fm-sdk` and skip when native bindings are unavailable. They spawn the real launcher against `test/support/fake-fm-serve.ts`, a stand-in `fm serve` on a private socket.
+
+Plain `bun test` must never contact a live model, because `pcc` spends the owner's Apple ID quota. `bunfig.toml` preloads `test/support/no-live-models.ts`, which points `fm serve` at a socket that does not exist unless `FM_SERVER_EVAL` or `FM_SERVER_E2E_MODEL` is set. Put any new live test behind one of those, and cover the same behavior with a mock.
 
 The context suite lives in `test/support/context-suite.ts` (fixtures, seeded filler, answer scoring, optional `knownGaps` for documented live misses). `test/unit/ContextSuite.test.ts` asserts deterministic fact retention and reachability; `test/unit/ContextSuiteApp.test.ts` captures mocked `respond` arguments to check the virtualize and `ccr` HTTP paths; `test/eval/ContextSuite.eval.test.ts` is the opt-in live scorecard, reporting `yes`/`no`/`known` per case and mode and flagging known gaps that start passing.
 
-The agent harness lives in `test/support/agent-eval/`: `fixtures.ts` (seeded logs, specs, JSON pages, diffs, pressure turns), `tools.ts` (`SandboxedToolkit`: allowlisted `bash`, path-guarded `read_file`/`write_file`, fixture `web_fetch`), `scenarios.ts` (live scenarios plus graders that run in a temp dir outside the workspace and assert on the produced code), `runner.ts` (bounded client tool loop against `/v1/chat/completions`), and `replay.ts` (recorded transcripts with `requiredFacts`, `knownLostFacts`, `orderedFacts`, calibration ranges, and baseline-overflow expectations). `test/support/agent-eval/replay-child.ts` is a process-isolated worker — not a `.test` file, so `bun test` never picks it up; it stubs `fm-serve-anywhere` and captures the prepared prompt, so `bun test test/unit/AgentReplay.test.ts` measures payload retention deterministically. The worker must stay process-isolated because `mock.module` is process-wide. `test/support/agent-eval/diagnostics.ts` explains skipped or failed live runs via `/v1/quota-usage` and the `fm serve` health quota fields. `test/eval/AgentLoop.eval.test.ts` is the opt-in live matrix (`none/off`, `compact/off`, `compact/lite`, `compact/filler`, `virtualize/ccr`) reporting grade, misses, termination, steps, invalid tool calls, overflow, tokens, latency, and per-turn estimated vs server tokens.
+The agent harness lives in `test/support/agent-eval/`: `fixtures.ts` (seeded logs, specs, JSON pages, diffs, pressure turns), `tools.ts` (`SandboxedToolkit`: allowlisted `bash`, path-guarded `read_file`/`write_file`, fixture `web_fetch`), `scenarios.ts` (live scenarios plus graders that run in a temp dir outside the workspace and assert on the produced code), `chat-client.ts` (buffered/SSE client that counts hidden hops), `runner.ts` (bounded client tool loop against `/v1/chat/completions`), and `replay.ts` (recorded transcripts with `requiredFacts`, `knownLostFacts`, `orderedFacts`, calibration ranges, baseline-overflow expectations, and `REPLAY_TARGETS`: `system` 4k, `system` 8k, `pcc` 32k). `request-budget.ts` picks the rows (`core` on `pcc`, most informative first; `full` on `system`), prints planned request counts, and enforces `FM_SERVER_EVAL_MAX_REQUESTS` at the fm-serve adapter, where it also records every raw reply; `failure-record.ts` labels each virtualize failure (overflow, cut-off tool call, empty reply, wrong answer) from those records; `test/unit/RequestBudget.test.ts` pins the `pcc` counts, so update them when you change scenarios, steps, or hops. A case that virtualize cannot serve on a target needs a `knownGaps` entry; undocumented gaps and stale entries both fail the replay. `test/support/agent-eval/replay-child.ts` is a process-isolated worker — not a `.test` file, so `bun test` never picks it up; it stubs `fm-serve-anywhere` and captures the prepared prompt, so `bun test test/unit/AgentReplay.test.ts` measures payload retention deterministically. The worker must stay process-isolated because `mock.module` is process-wide. `test/support/agent-eval/diagnostics.ts` gates both live scorecards (model, window, quota stop) and explains skipped or failed live runs via `/v1/quota-usage` and the `fm serve` health quota fields. `test/eval/AgentLoop.eval.test.ts` is the opt-in live matrix (`none/off`, `compact/off`, `compact/lite`, `compact/filler`, `virtualize/ccr`) reporting grade, misses, termination, steps, invalid tool calls, overflow, tokens, latency, and per-turn estimated vs server tokens.
 
 ## Conventions
 

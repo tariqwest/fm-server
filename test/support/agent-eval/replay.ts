@@ -7,6 +7,13 @@
 // results do not depend on a model's behaviour.
 // ============================================================================
 
+import type { ModelID } from "../../../src/server/backend/ModelBackend.js";
+import {
+  PCC_CONTEXT_WINDOW,
+  SYSTEM_CONTEXT_WINDOW_8K,
+  SYSTEM_CONTEXT_WINDOW_FALLBACK,
+  defaultOutputReserveForWindow,
+} from "../../../src/server/context/config.js";
 import type { OpenAIMessage } from "../../../src/server/openai/index.js";
 import {
   BUILD_LOG_TARGET,
@@ -28,6 +35,46 @@ import {
   pressureTurns,
   retrySpec,
 } from "./fixtures.js";
+
+// MARK: - Targets
+
+export type ReplayTargetId = "system-4k" | "system-8k" | "pcc-32k";
+
+export interface ReplayTarget {
+  id: ReplayTargetId;
+  model: ModelID;
+  contextWindow: number;
+  outputReserve: number;
+}
+
+function target(id: ReplayTargetId, model: ModelID, contextWindow: number): ReplayTarget {
+  return {
+    id,
+    model,
+    contextWindow,
+    outputReserve: defaultOutputReserveForWindow(contextWindow),
+  };
+}
+
+/** Every case runs against every target; both `system` host sizes are pinned. */
+export const REPLAY_TARGETS: ReplayTarget[] = [
+  target("system-4k", "system", SYSTEM_CONTEXT_WINDOW_FALLBACK),
+  target("system-8k", "system", SYSTEM_CONTEXT_WINDOW_8K),
+  target("pcc-32k", "pcc", PCC_CONTEXT_WINDOW),
+];
+
+/**
+ * How a virtualized request ends on one target.
+ * - `fits`: every inference call stays inside the window.
+ * - `prompt-overflow`: rejected with 400 before any inference.
+ * - `hop-overflow`: the first prompt fits, but a hidden-hop follow-up does not.
+ */
+export type ReplayOutcomeKind = "fits" | "prompt-overflow" | "hop-overflow" | "error";
+
+export interface ReplayGap {
+  kind: "prompt-overflow" | "hop-overflow";
+  reason: string;
+}
 
 export interface OrderedFact {
   earlier: string;
@@ -51,7 +98,18 @@ export interface ReplayCase {
   expectBaselineOverflow: boolean;
   /** Upper bound on virtualize token overhead over the `none` baseline. */
   maxOverheadRatio?: number;
+  /**
+   * Targets where virtualize cannot serve this case today. The replay fails when
+   * a gap appears without an entry here, and when an entry no longer reproduces.
+   */
+  knownGaps?: Partial<Record<ReplayTargetId, ReplayGap>>;
 }
+
+const RETAINED_TURNS_GAP: ReplayGap = {
+  kind: "prompt-overflow",
+  reason:
+    "virtualize keeps a fixed number of recent turns and never sheds them to fit the window, so the first prompt is over budget",
+};
 
 /** Approximate counter used to calibrate transcripts (4 characters per token). */
 export function transcriptTokens(messages: OpenAIMessage[]): number {
@@ -127,6 +185,7 @@ function buildPatchCase(): ReplayCase {
     knownLostFacts: [],
     rawTokenRange: [27_000, 60_000],
     expectBaselineOverflow: true,
+    knownGaps: { "system-4k": RETAINED_TURNS_GAP, "system-8k": RETAINED_TURNS_GAP },
   };
 }
 
@@ -156,6 +215,7 @@ function specRecentCase(): ReplayCase {
     knownLostFacts: [],
     rawTokenRange: [27_000, 60_000],
     expectBaselineOverflow: true,
+    knownGaps: { "system-4k": RETAINED_TURNS_GAP, "system-8k": RETAINED_TURNS_GAP },
   };
 }
 
@@ -186,6 +246,7 @@ function specEvictedCase(): ReplayCase {
     knownLostFacts: [],
     rawTokenRange: [27_000, 60_000],
     expectBaselineOverflow: true,
+    knownGaps: { "system-4k": RETAINED_TURNS_GAP, "system-8k": RETAINED_TURNS_GAP },
   };
 }
 
@@ -209,6 +270,7 @@ function diffCase(): ReplayCase {
     knownLostFacts: [],
     rawTokenRange: [27_000, 60_000],
     expectBaselineOverflow: true,
+    knownGaps: { "system-4k": RETAINED_TURNS_GAP, "system-8k": RETAINED_TURNS_GAP },
   };
 }
 
@@ -245,6 +307,7 @@ function repeatedReadCase(): ReplayCase {
     orderedFacts: [{ earlier: "$42,000", later: "$47,500" }],
     rawTokenRange: [27_000, 60_000],
     expectBaselineOverflow: true,
+    knownGaps: { "system-4k": RETAINED_TURNS_GAP },
   };
 }
 
@@ -303,6 +366,7 @@ function jsonTriageCase(): ReplayCase {
     knownLostFacts: [],
     rawTokenRange: [20_000, 60_000],
     expectBaselineOverflow: true,
+    knownGaps: { "system-4k": RETAINED_TURNS_GAP },
   };
 }
 

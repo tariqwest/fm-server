@@ -77,6 +77,8 @@ export interface AgentScenario {
   /** Exact commands the `bash` tool accepts. */
   allowedCommands: string[];
   maxSteps: number;
+  /** Model turns an efficient run needs, follow-up included; used to plan quota. */
+  expectedSteps: number;
   /** Padding turns inserted before the task to create real window pressure. */
   pressureTurns: number;
   grade: (context: GradeContext) => Promise<GradeReport>;
@@ -248,6 +250,7 @@ function buildPatchScenario(): AgentScenario {
     },
     allowedCommands: ["bun test"],
     maxSteps: 10,
+    expectedSteps: 5,
     pressureTurns: 14,
     async grade({ workspaceDir, runCommand }) {
       const checks = await runGradeScript(buildPatchGrader(workspaceDir));
@@ -352,6 +355,7 @@ function retryScenario(reversed: boolean): AgentScenario {
     webFixtures: { [RETRY_SPEC_URL]: retrySpec() },
     allowedCommands: ["bun test"],
     maxSteps: 10,
+    expectedSteps: reversed ? 5 : 3,
     pressureTurns: 14,
     async grade({ workspaceDir }) {
       return { checks: await runGradeScript(retryGrader(workspaceDir, reversed)) };
@@ -423,6 +427,7 @@ function triageScenario(): AgentScenario {
     webFixtures: incidentPages(),
     allowedCommands: ["bun test"],
     maxSteps: 14,
+    expectedSteps: 6,
     pressureTurns: 12,
     async grade({ workspaceDir }) {
       return { checks: await runGradeScript(triageGrader(workspaceDir)) };
@@ -659,6 +664,7 @@ function refactorScenario(): AgentScenario {
     },
     allowedCommands: ["bun test"],
     maxSteps: 16,
+    expectedSteps: 15,
     pressureTurns: 12,
     async grade({ workspaceDir, runCommand }) {
       const checks = await runGradeScript(refactorGrader(workspaceDir));
@@ -724,6 +730,7 @@ function diffScenario(): AgentScenario {
     files: { "parser.diff": noisyDiff(), "src/core/parser.ts": DIFF_SOURCE },
     allowedCommands: ["bun test"],
     maxSteps: 8,
+    expectedSteps: 4,
     pressureTurns: 10,
     async grade({ workspaceDir }) {
       return { checks: await runGradeScript(diffGrader(workspaceDir)) };
