@@ -3,6 +3,7 @@ import { messageText } from "../openai/index.js";
 import type { OpenAITool } from "../openai/index.js";
 import { ContextCompactor } from "./compactor.js";
 import { PayloadPreprocessor } from "./preprocessors.js";
+import { DEFAULT_CONTEXT_SESSION_ID } from "./session-id.js";
 import type { ContextStore } from "./store.js";
 import { ToolSchemaThinner } from "./tool-thinner.js";
 import type { ContextEngineConfig } from "./types.js";
@@ -22,6 +23,7 @@ export class VirtualizedRunner {
   prepare(
     messages: OpenAIMessage[],
     tools: OpenAITool[] = [],
+    sessionId = DEFAULT_CONTEXT_SESSION_ID,
   ): { messages: OpenAIMessage[]; tools: OpenAITool[]; compactedMessages: number } {
     let processed = this.preprocessor.process(messages);
     const latestUser = [...processed].reverse().find((message) => message.role === "user");
@@ -37,21 +39,21 @@ export class VirtualizedRunner {
         typeof message.content === "string" &&
         message.content.length > 4000
       ) {
-        this.store.put(message.content, "tool-output");
+        this.store.put(message.content, "tool-output", sessionId);
       }
       if (
         message !== latestUser &&
         message.role !== "system" &&
         typeof message.content === "string"
       ) {
-        this.store.put(`${message.role}: ${message.content}`, "turn");
+        this.store.put(`${message.role}: ${message.content}`, "turn", sessionId);
       }
     }
     const query = messageText(latestUser ?? { role: "user", content: "" }) ?? "";
-    const memories = this.store.search(query, 3);
-    const artifactIds = this.store.listArtifactIds();
+    const memories = this.store.search(query, 3, sessionId);
+    const artifactIds = this.store.listArtifactIds(sessionId);
     const explicit = [...new Set([...referenced, ...artifactIds])]
-      .map((id) => ({ id, body: this.store.get(id) }))
+      .map((id) => ({ id, body: this.store.get(id, sessionId) }))
       .filter((item): item is { id: string; body: string } => Boolean(item.body));
     const relevantMemories =
       explicit.length > 0
@@ -68,7 +70,7 @@ export class VirtualizedRunner {
       const insertion = processed.indexOf(latestUser);
       processed = [...processed.slice(0, insertion), expansion, ...processed.slice(insertion)];
     }
-    const compacted = this.compactor.compact(processed, this.config.maxRecentTurns);
+    const compacted = this.compactor.compact(processed, this.config.maxRecentTurns, sessionId);
     const hinted: OpenAIMessage[] = [
       {
         role: "system",

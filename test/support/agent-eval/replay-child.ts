@@ -132,13 +132,14 @@ async function runReplay(
   try {
     const response = await app.request("/v1/chat/completions", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-session-id": "replay" },
       body: JSON.stringify({
         model: "system",
         messages: testCase.messages,
         tools: AGENT_TOOLS,
         x_context_strategy: strategy,
         x_context_output_reserve: OUTPUT_RESERVE,
+        x_session_id: "replay",
       }),
     });
     const body = (await response.json()) as {

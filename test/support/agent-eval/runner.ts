@@ -149,7 +149,10 @@ async function postChat(
   for (let attempt = 0; ; attempt += 1) {
     const response = await app.request("/v1/chat/completions", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        ...(typeof body.x_session_id === "string" ? { "x-session-id": body.x_session_id } : {}),
+      },
       body: payload,
     });
     const json = (await response.json().catch(() => ({
@@ -247,6 +250,7 @@ export async function runAgentScenario(
           x_context_strategy: options.strategy,
           x_context_compression: options.compression,
           x_context_output_reserve: outputReserve,
+          x_session_id: `eval-${scenario.id}`,
         };
         const { status, json } = await postChat(app, body);
         if (status !== 200) {
