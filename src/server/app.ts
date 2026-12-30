@@ -366,44 +366,11 @@ export function createApp(config: AppConfig): Hono {
           mcpClients: resolved.injected ? config.mcpClients : undefined,
         });
       }
-      const modelTools = [...virtual.tools, ...enclosure.definitions()];
-      const modelToolDefs = modelTools.map((tool) => ({
-        name: tool.function.name,
-        description: tool.function.description,
-        parametersJSON: tool.function.parameters
-          ? JSON.stringify(tool.function.parameters)
-          : undefined,
-      }));
-      const virtualMessages = virtual.messages.map((message) => {
-        if (message.role !== "system") return message;
-        const sections = [typeof message.content === "string" ? message.content : ""];
-        sections.push(
-          ToolCallHandler.buildOutputFormatInstructions(
-            modelTools.map((tool) => tool.function.name),
-          ),
-        );
-        sections.push(ToolCallHandler.buildFallbackPrompt(modelToolDefs));
-        if (request.response_format?.type === "json_object")
-          sections.push("Respond with valid JSON only, without markdown fences.");
-        if (request.response_format?.type === "json_schema")
-          sections.push(
-            `Respond with JSON matching this schema: ${JSON.stringify(request.response_format.json_schema.schema)}`,
-          );
-        return { ...message, content: sections.filter(Boolean).join("\n\n") };
-      });
-      const translated = translateMessagesForFm(virtualMessages);
-      let virtualInstructions = translated.instructions;
-      if (!(virtualInstructions ?? "").includes("Additional function schemas")) {
-        virtualInstructions = [
-          virtualInstructions,
-          ToolCallHandler.buildOutputFormatInstructions(
-            modelTools.map((tool) => tool.function.name),
-          ),
-          ToolCallHandler.buildFallbackPrompt(modelToolDefs),
-        ]
-          .filter(Boolean)
-          .join("\n\n");
-      }
+      const translated = translateMessagesForFm(virtual.messages);
+      const virtualInstructions = virtualizedInstructions(request, translated.instructions, [
+        ...virtual.tools,
+        ...enclosure.definitions(),
+      ]);
       const countVirtualTokens = (text: string, instructions?: string) =>
         cachedTokenizer.count(text, instructions);
       let contextTokens: number;
@@ -437,11 +404,7 @@ export function createApp(config: AppConfig): Hono {
       debug(
         `virtualized context: compacted=${virtual.compactedMessages}, tools=${virtual.tools.length}, tokens=${contextTokens}`,
       );
-      instructions = withGenerationControlInstructions(virtualInstructions, {
-        temperature: request.temperature,
-        maxTokens: request.max_tokens,
-        seed: request.seed,
-      });
+      instructions = virtualInstructions;
       promptText = translated.prompt;
     } else {
       // Prepare and budget the full folded context before opening an inference session.
@@ -1012,13 +975,6 @@ export function createApp(config: AppConfig): Hono {
       maxTokens: request.max_tokens,
       seed: request.seed,
     };
-    const instructionsWith = (base: string | undefined, tools: OpenAITool[]) =>
-      withGenerationControlInstructions(
-        [base, toolInstructions(tools), responseFormatInstructions(request)]
-          .filter(Boolean)
-          .join("\n\n") || undefined,
-        generation,
-      );
     const tier = (model: ModelID) => {
       const contextWindow = resolveModelWindow(model, "fmServe", {
         contextWindow: config.contextWindow,
@@ -1042,12 +998,12 @@ export function createApp(config: AppConfig): Hono {
       startModel: turn.startModel,
       messages: virtual.messages,
       question: latestUserText(request.messages),
-      instructions: instructionsWith(translated.instructions, [
+      instructions: virtualizedInstructions(request, translated.instructions, [
         ...virtual.tools,
         ...turn.enclosure.definitions(),
       ]),
       prompt: translated.prompt,
-      answerInstructions: instructionsWith(clientSystem, virtual.tools),
+      answerInstructions: virtualizedInstructions(request, clientSystem, virtual.tools),
       tools: turn.tools,
       multiFile: isMultiFileTurn(request.messages),
       tiers: { system: tier("system"), pcc: tier("pcc") },
@@ -1186,6 +1142,20 @@ export function createApp(config: AppConfig): Hono {
   }
 
   return app;
+}
+
+/** Add tool schemas, the response format, and generation controls once, after all context. */
+function virtualizedInstructions(
+  request: ChatCompletionRequest,
+  context: string | undefined,
+  tools: OpenAITool[],
+): string | undefined {
+  return withGenerationControlInstructions(
+    [context, toolInstructions(tools), responseFormatInstructions(request)]
+      .filter(Boolean)
+      .join("\n\n") || undefined,
+    { temperature: request.temperature, maxTokens: request.max_tokens, seed: request.seed },
+  );
 }
 
 function toolInstructions(tools: OpenAITool[]): string {

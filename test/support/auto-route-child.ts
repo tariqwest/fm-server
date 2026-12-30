@@ -4,7 +4,7 @@
 // fm-serve is stubbed with a per-model script, so no live PCC quota is spent.
 // ============================================================================
 
-import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -367,6 +367,61 @@ test("MCP tools run once when the follow-up escalates", async () => {
   expect(choice.message.content).toBe("pcc answer");
   expect(executions).toBe(1);
   expect(modelsCalled()).toEqual(["system", "pcc"]);
+});
+
+describe("tool schemas appear once in the prompt", () => {
+  const history = [
+    { role: "user", content: "Store warehouse code WH-4417." },
+    { role: "assistant", content: "Stored." },
+    { role: "user", content: "Which warehouse code did I store?" },
+  ];
+  const systems = [
+    { role: "system", content: "You are a warehouse agent." },
+    { role: "system", content: "Answer in one line." },
+  ];
+  const response_format = {
+    type: "json_schema",
+    json_schema: { name: "code", schema: { type: "object", title: "warehouse_answer" } },
+  };
+  const routes = {
+    explicit: { model: "system", x_context_strategy: "virtualize" },
+    auto: { model: "auto" },
+  };
+
+  for (const [route, fields] of Object.entries(routes)) {
+    for (const [prefix, messages] of [
+      ["several system messages", [...systems, ...history]],
+      ["no system message", history],
+    ] as const) {
+      for (const source of ["client", "mcp"]) {
+        test(`${route}: ${prefix}, ${source} tools`, async () => {
+          if (source === "mcp") {
+            start({ mcpClients: [{ listTools: async () => [READ_FILE_TOOL] }] as never });
+          }
+          const tools = source === "client" ? [READ_FILE_TOOL] : undefined;
+          await answer({ ...fields, messages, tools, response_format });
+
+          expect(calls).toHaveLength(1);
+          const instructions = calls[0]?.instructions ?? "";
+          // The proactive memory makes this more than one system message in every case.
+          expect(instructions).toContain("<proactive_memory>");
+          for (const once of [
+            "## Tool Calling Format",
+            "Additional function schemas",
+            '"name": "read_file"',
+            '"name": "ccr_inspect"',
+            '"name": "memory_search"',
+            "warehouse_answer",
+          ]) {
+            expect(instructions.split(once).length - 1, once).toBe(1);
+          }
+          if (messages.length > history.length) {
+            for (const { content } of systems) expect(instructions).toContain(content);
+          }
+        });
+      }
+    }
+  }
 });
 
 test("an aborted request does not fall through to pcc", async () => {
