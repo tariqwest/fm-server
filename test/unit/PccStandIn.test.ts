@@ -494,7 +494,9 @@ describe("runner", () => {
   test("without a price it counts requests and tokens, and refuses a cost limit", async () => {
     const edit = { apiKeyEnv: null, models: { main: { id: "some/model" } } };
     const plan = await run(["--repeat", "3"], {}, edit);
-    expect(plan.out).toMatch(/Requests\s+about 63, at most 198/);
+    // Worst case includes the extra unusable-reply retry per virtualize turn
+    // added with the token-budget fit work (77 per pass × 3 repeats).
+    expect(plan.out).toMatch(/Requests\s+about 63, at most 231/);
     expect(plan.out).toMatch(/Tokens\s+about [\d,]+ in, [\d,]+ out/);
     expect(plan.out).toContain("price unknown");
     expect(plan.out).not.toContain("$");
