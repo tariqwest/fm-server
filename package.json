@@ -24,6 +24,8 @@
     "eval:agent": "FM_SERVER_EVAL=1 bun test test/eval/AgentLoop.eval.test.ts --timeout 1800000",
     "eval:system": "FM_SERVER_EVAL=1 FM_SERVER_EVAL_MODEL=system bun test ./test/eval/ContextSuite.eval.test.ts ./test/eval/AgentLoop.eval.test.ts",
     "eval:pcc": "FM_SERVER_EVAL=1 FM_SERVER_EVAL_MODEL=pcc bun test ./test/eval/ContextSuite.eval.test.ts ./test/eval/AgentLoop.eval.test.ts",
+    "eval:stand-in": "bun test/support/pcc-stand-in/run.ts",
+    "calibrate:stand-in": "bun test/support/pcc-stand-in/calibrate.ts",
     "typecheck": "tsc --build",
     "clean": "tsc --build --clean && rm -rf dist",
     "format": "biome format --write .",
