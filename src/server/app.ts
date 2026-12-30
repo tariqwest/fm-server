@@ -13,6 +13,8 @@ import {
   withGenerationControlInstructions,
 } from "./context/backend-adapter.js";
 import { resolveContextConfig, resolveModelWindow } from "./context/config.js";
+import { BoundaryEnclosure } from "./context/enclosure.js";
+import { HopBudgetError, HopLimitError, resolveVirtualizeHops } from "./context/hop-loop.js";
 import { ContextStore } from "./context/store.js";
 import { CachedTokenizer } from "./context/tokenizer.js";
 import { VirtualizedRunner } from "./context/virtualized-runner.js";
@@ -69,6 +71,7 @@ export function createApp(config: AppConfig): Hono {
   const contextConfig = resolveContextConfig(config);
   const contextStore = new ContextStore(contextConfig);
   const contextRunner = new VirtualizedRunner(contextStore, contextConfig);
+  const enclosure = new BoundaryEnclosure(contextStore);
   const cachedTokenizer = new CachedTokenizer();
   const quotaUsage = config.quotaUsage ?? createQuotaUsageService();
   contextCleanup.set(app, () => contextRunner.close());
@@ -277,6 +280,7 @@ export function createApp(config: AppConfig): Hono {
 
     const strategy = request.x_context_strategy ?? "compact";
     let instructions: string | undefined;
+    let hopInputBudget: number | undefined;
     let promptText: string;
     if (strategy === "virtualize") {
       if (backend !== "fmServe") {
@@ -298,27 +302,23 @@ export function createApp(config: AppConfig): Hono {
         debug(`virtualized context preparation failed: ${message}`);
         return c.json({ error: { message, type: "invalid_request_error" } }, 400);
       }
+      const modelTools = [...virtual.tools, ...enclosure.definitions()];
+      const modelToolDefs = modelTools.map((tool) => ({
+        name: tool.function.name,
+        description: tool.function.description,
+        parametersJSON: tool.function.parameters
+          ? JSON.stringify(tool.function.parameters)
+          : undefined,
+      }));
       const virtualMessages = virtual.messages.map((message) => {
         if (message.role !== "system") return message;
         const sections = [typeof message.content === "string" ? message.content : ""];
-        if (effectiveTools?.length) {
-          sections.push(
-            ToolCallHandler.buildOutputFormatInstructions(
-              virtual.tools.map((tool) => tool.function.name),
-            ),
-          );
-          sections.push(
-            ToolCallHandler.buildFallbackPrompt(
-              virtual.tools.map((tool) => ({
-                name: tool.function.name,
-                description: tool.function.description,
-                parametersJSON: tool.function.parameters
-                  ? JSON.stringify(tool.function.parameters)
-                  : undefined,
-              })),
-            ),
-          );
-        }
+        sections.push(
+          ToolCallHandler.buildOutputFormatInstructions(
+            modelTools.map((tool) => tool.function.name),
+          ),
+        );
+        sections.push(ToolCallHandler.buildFallbackPrompt(modelToolDefs));
         if (request.response_format?.type === "json_object")
           sections.push("Respond with valid JSON only, without markdown fences.");
         if (request.response_format?.type === "json_schema")
@@ -329,24 +329,13 @@ export function createApp(config: AppConfig): Hono {
       });
       const translated = translateMessagesForFm(virtualMessages);
       let virtualInstructions = translated.instructions;
-      if (
-        effectiveTools?.length &&
-        !(virtualInstructions ?? "").includes("Additional function schemas")
-      ) {
+      if (!(virtualInstructions ?? "").includes("Additional function schemas")) {
         virtualInstructions = [
           virtualInstructions,
           ToolCallHandler.buildOutputFormatInstructions(
-            virtual.tools.map((tool) => tool.function.name),
+            modelTools.map((tool) => tool.function.name),
           ),
-          ToolCallHandler.buildFallbackPrompt(
-            virtual.tools.map((tool) => ({
-              name: tool.function.name,
-              description: tool.function.description,
-              parametersJSON: tool.function.parameters
-                ? JSON.stringify(tool.function.parameters)
-                : undefined,
-            })),
-          ),
+          ToolCallHandler.buildFallbackPrompt(modelToolDefs),
         ]
           .filter(Boolean)
           .join("\n\n");
@@ -370,6 +359,7 @@ export function createApp(config: AppConfig): Hono {
         request.max_tokens ??
         config.contextOutputReserve ??
         512;
+      hopInputBudget = contextWindow - outputReserve;
       if (contextTokens + outputReserve > contextWindow) {
         return c.json(
           {
@@ -508,7 +498,8 @@ export function createApp(config: AppConfig): Hono {
             maxTokens: request.max_tokens,
             seed: request.seed,
           };
-          const bufferForTools = Boolean(effectiveTools && effectiveTools.length > 0);
+          const virtualize = strategy === "virtualize";
+          const bufferForTools = virtualize || Boolean(effectiveTools && effectiveTools.length > 0);
           let buffered = "";
 
           const writeContentDelta = async (text: string) => {
@@ -542,7 +533,117 @@ export function createApp(config: AppConfig): Hono {
             }
           }
 
-          if (bufferForTools) {
+          if (virtualize) {
+            try {
+              const hopped = await resolveVirtualizeHops({
+                initial: {
+                  content: buffered,
+                  finishReason,
+                  usage: {
+                    promptTokens,
+                    completionTokens,
+                    totalTokens: promptTokens + completionTokens,
+                  },
+                },
+                prompt: promptText,
+                maxInternalHops: contextConfig.maxInternalHops,
+                enclosure,
+                inputBudget: hopInputBudget,
+                countTokens: (followupPrompt) =>
+                  cachedTokenizer.count(followupPrompt, instructions),
+                infer: async (followupPrompt) => {
+                  const followup = await session.respond(
+                    followupPrompt,
+                    generation,
+                    c.req.raw.signal,
+                  );
+                  return {
+                    content: followup.content,
+                    finishReason: followup.finishReason,
+                    usage: followup.usage,
+                  };
+                },
+                onHop: async (hop) => {
+                  await stream.write(`: hop=${hop}\n\n`);
+                },
+              });
+              buffered = hopped.content;
+              finishReason = hopped.finishReason;
+              promptTokens = hopped.usage.promptTokens;
+              completionTokens = hopped.usage.completionTokens;
+              const calls = hopped.clientCalls;
+              if (calls && calls.length > 0 && resolved.injected && config.mcpClients) {
+                const executed = await runMcpTools(calls, config.mcpClients, debug);
+                const followupPrompt = buildToolFollowupPrompt(promptText, executed);
+                for await (const event of session.stream(
+                  followupPrompt,
+                  generation,
+                  c.req.raw.signal,
+                )) {
+                  if (event.kind === "delta") {
+                    await writeContentDelta(event.text);
+                  } else {
+                    promptTokens += event.usage.promptTokens;
+                    completionTokens += event.usage.completionTokens;
+                    finishReason = event.finishReason;
+                  }
+                }
+              } else if (calls && calls.length > 0) {
+                finishReason = FinishReason.openAIValue(
+                  FinishReasonResolver.resolve({
+                    hasToolCalls: true,
+                    completionTokens,
+                    maxTokens: request.max_tokens,
+                  }),
+                );
+                await stream.writeSSE({
+                  data: JSON.stringify({
+                    id: requestId,
+                    object: "chat.completion.chunk",
+                    created,
+                    model: modelName,
+                    choices: [
+                      {
+                        index: 0,
+                        delta: {
+                          tool_calls: calls.map((call, index) => ({
+                            index,
+                            id: call.id,
+                            type: "function",
+                            function: { name: call.name, arguments: call.argumentsString },
+                          })),
+                        },
+                        finish_reason: null,
+                        logprobs: null,
+                      },
+                    ],
+                  }),
+                });
+              } else {
+                await writeContentDelta(cleanContent(buffered));
+              }
+            } catch (err) {
+              if (err instanceof HopLimitError) {
+                await stream.writeSSE({
+                  data: JSON.stringify({
+                    error: { message: err.message, type: "server_error" },
+                  }),
+                });
+                await stream.writeSSE({ data: "[DONE]" });
+                return;
+              }
+              if (err instanceof HopBudgetError) {
+                await stream.writeSSE({
+                  data: JSON.stringify({
+                    error: { message: err.message, type: "invalid_request_error" },
+                  }),
+                });
+                await stream.writeSSE({ data: "[DONE]" });
+                return;
+              }
+              throw err;
+            }
+          } else if (bufferForTools) {
             const calls = ToolCallHandler.detectToolCall(buffered);
             if (calls && calls.length > 0 && resolved.injected && config.mcpClients) {
               const executed = await runMcpTools(calls, config.mcpClients, debug);
@@ -662,13 +763,80 @@ export function createApp(config: AppConfig): Hono {
         c.req.raw.signal,
       );
 
+      let content = result.content;
+      let finishReason = result.finishReason;
+      let usage = result.usage;
+      let hoppedClientCalls: ReturnType<typeof ToolCallHandler.detectToolCall> = null;
+      if (strategy === "virtualize") {
+        try {
+          const hopped = await resolveVirtualizeHops({
+            initial: {
+              content: result.content,
+              finishReason: result.finishReason,
+              usage: result.usage,
+            },
+            prompt: promptText,
+            maxInternalHops: contextConfig.maxInternalHops,
+            enclosure,
+            inputBudget: hopInputBudget,
+            countTokens: (followupPrompt) => cachedTokenizer.count(followupPrompt, instructions),
+            infer: async (followupPrompt) => {
+              const followup = await session.respond(
+                followupPrompt,
+                {
+                  temperature: request.temperature,
+                  maxTokens: request.max_tokens,
+                  seed: request.seed,
+                },
+                c.req.raw.signal,
+              );
+              return {
+                content: followup.content,
+                finishReason: followup.finishReason,
+                usage: followup.usage,
+              };
+            },
+          });
+          content = hopped.content;
+          finishReason = hopped.finishReason;
+          usage = hopped.usage;
+          hoppedClientCalls = hopped.clientCalls;
+        } catch (err) {
+          if (err instanceof HopLimitError) {
+            return c.json(
+              {
+                error: {
+                  message: err.message,
+                  type: "server_error",
+                },
+              },
+              500,
+            );
+          }
+          if (err instanceof HopBudgetError) {
+            return c.json(
+              {
+                error: {
+                  message: err.message,
+                  type: "invalid_request_error",
+                },
+              },
+              400,
+            );
+          }
+          throw err;
+        }
+      }
+
       // Tool-call detection: when the model emitted the documented
       // {"tool_calls": ...} envelope, surface it as proper OpenAI
       // tool_calls on the assistant message with finish_reason=tool_calls.
       const calls =
-        effectiveTools && effectiveTools.length > 0
-          ? ToolCallHandler.detectToolCall(result.content)
-          : null;
+        strategy === "virtualize"
+          ? hoppedClientCalls
+          : effectiveTools && effectiveTools.length > 0
+            ? ToolCallHandler.detectToolCall(content)
+            : null;
 
       // MCP auto-execute: when MCP injected the tool list, we run the tool
       // ourselves and re-prompt for the final natural-language answer.
@@ -698,18 +866,18 @@ export function createApp(config: AppConfig): Hono {
             },
           ],
           usage: {
-            prompt_tokens: result.usage.promptTokens + followup.usage.promptTokens,
-            completion_tokens: result.usage.completionTokens + followup.usage.completionTokens,
-            total_tokens: result.usage.totalTokens + followup.usage.totalTokens,
+            prompt_tokens: usage.promptTokens + followup.usage.promptTokens,
+            completion_tokens: usage.completionTokens + followup.usage.completionTokens,
+            total_tokens: usage.totalTokens + followup.usage.totalTokens,
           },
         });
       }
 
       if (calls && calls.length > 0) {
-        const finishReason = FinishReason.openAIValue(
+        const toolFinishReason = FinishReason.openAIValue(
           FinishReasonResolver.resolve({
             hasToolCalls: true,
-            completionTokens: result.usage.completionTokens,
+            completionTokens: usage.completionTokens,
             maxTokens: request.max_tokens,
           }),
         );
@@ -730,14 +898,14 @@ export function createApp(config: AppConfig): Hono {
                   function: { name: c.name, arguments: c.argumentsString },
                 })),
               },
-              finish_reason: finishReason,
+              finish_reason: toolFinishReason,
               logprobs: null,
             },
           ],
           usage: {
-            prompt_tokens: result.usage.promptTokens,
-            completion_tokens: result.usage.completionTokens,
-            total_tokens: result.usage.totalTokens,
+            prompt_tokens: usage.promptTokens,
+            completion_tokens: usage.completionTokens,
+            total_tokens: usage.totalTokens,
           },
         });
       }
@@ -750,15 +918,15 @@ export function createApp(config: AppConfig): Hono {
         choices: [
           {
             index: 0,
-            message: { role: "assistant", content: cleanContent(result.content) },
-            finish_reason: result.finishReason,
+            message: { role: "assistant", content: cleanContent(content) },
+            finish_reason: finishReason,
             logprobs: null,
           },
         ],
         usage: {
-          prompt_tokens: result.usage.promptTokens,
-          completion_tokens: result.usage.completionTokens,
-          total_tokens: result.usage.totalTokens,
+          prompt_tokens: usage.promptTokens,
+          completion_tokens: usage.completionTokens,
+          total_tokens: usage.totalTokens,
         },
       });
     } catch (err) {
