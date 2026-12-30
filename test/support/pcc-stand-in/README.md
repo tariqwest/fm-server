@@ -66,7 +66,9 @@ Run these from your own Terminal, in the repository.
      shows request and token counts and "price unknown".
    - `extraBody` holds extra request fields. Use it to turn thinking off, because PCC's
      replies through `fm serve` have none. The field depends on the provider. Gemma
-     needs none on this route. The summary warns when a model was thinking anyway.
+     has no field set. In its first core run 1 of 9 replies had thinking and 2 had no
+     text, cause unknown. The summary warns about both, and `summary.json` keeps such
+     replies whole in `oddReply`.
    - `quantizations` keeps both models off 4-bit builds, going by what each host
      reports. A request fails if no host matches.
    - Both models name one route on purpose. The gateway's routing group for Gemma can

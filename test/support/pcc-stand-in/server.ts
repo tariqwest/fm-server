@@ -72,6 +72,9 @@ export interface RequestRecord {
   measured?: boolean;
   thinking?: boolean;
   cutOff?: boolean;
+  /** Set when the reply had no text; `fm serve` clients report that as an error. */
+  empty?: boolean;
+  oddReply?: string;
   /** Set for replies from a provider; the other sources are in `servedBy`. */
   upstream?: Upstream;
   servedBy?: string;
@@ -197,7 +200,7 @@ export function startPccStandIn(options: StandInOptions): StandIn {
       signal,
     });
     const { text, ...details } = reply;
-    Object.assign(record, details, { outcome: "answered" });
+    Object.assign(record, details, { outcome: "answered", empty: text.trim() === "" });
     if (options.pace) {
       const target = pccDelayMs(reply.promptTokens, reply.completionTokens);
       await Bun.sleep(Math.max(0, target - (performance.now() - started)));

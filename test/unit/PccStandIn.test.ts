@@ -197,6 +197,21 @@ describe("live stand-in", () => {
     expect(server.requests.map((item) => item.thinking)).toEqual([true, true, false]);
   });
 
+  test("flags a reply without text and keeps what came instead", async () => {
+    const { fake, server } = live();
+    const message = { content: null, tool_calls: [{ function: { name: "read_file" } }] };
+    fake.failNext(() => Response.json({ choices: [{ message, finish_reason: "tool_calls" }] }));
+    await post(server.socket, ask("read it"));
+    await post(server.socket, ask("hello"));
+    const [empty, normal] = server.requests;
+    expect(empty).toMatchObject({ outcome: "answered", empty: true });
+    expect(empty?.oddReply).toContain("read_file");
+    expect(normal).toMatchObject({ empty: false, oddReply: undefined });
+    expect(summarize(server.requests, undefined).lines.join("\n")).toContain(
+      "1 replies had no text",
+    );
+  });
+
   test("retries a busy provider and counts every try against the cap", async () => {
     const { fake, guard, server } = live({}, new SpendGuard(2, 5));
     fake.failNext(() => new Response("", { status: 503 }));
