@@ -35,8 +35,13 @@ let activeWindow = 0;
 const WINDOW_ERROR = "The session's transcript exceeded the model's context size.";
 
 function artifactIdFrom(text: string): string | undefined {
+  const perTurn = text.split("Per-turn artifacts:")[1];
+  const source = perTurn ?? text;
   return (
-    text.match(/artifact ([a-f0-9]{64})/)?.[1] ?? text.match(/\[([a-f0-9]{64})\]/)?.[1] ?? undefined
+    source.match(/artifact ([a-f0-9]{64})/)?.[1] ??
+    text.match(/artifact ([a-f0-9]{64})/)?.[1] ??
+    text.match(/\[([a-f0-9]{64})\]/)?.[1] ??
+    undefined
   );
 }
 

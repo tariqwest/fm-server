@@ -172,3 +172,69 @@ const ANSI_ESCAPE = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-?]*[ -/]*[@-~]
 function stripAnsi(value: string): string {
   return value.replace(ANSI_ESCAPE, "");
 }
+
+// MARK: - PCC availability
+
+export interface PccStatus {
+  available: boolean;
+  limitReached: boolean;
+  /** ISO timestamp from fm serve; present even while quota remains. */
+  resetsAt?: string;
+  reason?: string;
+}
+
+/** Reports whether `pcc` can run now. Never runs inference or spends quota. */
+export type PccStatusProbe = (signal?: AbortSignal) => Promise<PccStatus>;
+
+export interface PccHealthClient {
+  fmServeHealth: typeof fmServe.fmServeHealth;
+  getAvailableModels: typeof fmServe.getAvailableModels;
+}
+
+/** `quota` is present at runtime but absent from the published health type. */
+type HealthModel = {
+  name: string;
+  available: boolean;
+  reason?: string;
+  quota?: { limit_reached?: boolean; resets_at?: string };
+};
+
+/**
+ * Read PCC state from the `fm serve` health payload. `fm quota-usage` is not
+ * used here: outside Terminal it reports PCC as unavailable even when the
+ * Terminal-hosted socket can run it.
+ */
+export function createPccStatusProbe(client?: PccHealthClient): PccStatusProbe {
+  // Resolved lazily for the same reason as the quota client above.
+  const health: PccHealthClient = client ?? {
+    fmServeHealth: (...args) => fmServe.fmServeHealth(...args),
+    getAvailableModels: (...args) => fmServe.getAvailableModels(...args),
+  };
+  const readPcc = async (signal?: AbortSignal): Promise<HealthModel | undefined> => {
+    const payload = await health.fmServeHealth(undefined, signal);
+    return (payload?.models as HealthModel[] | undefined)?.find((entry) => entry.name === "pcc");
+  };
+
+  return async (signal) => {
+    try {
+      let entry = await readPcc(signal);
+      if (!entry) {
+        // Listing models auto-starts fm serve when it is not running yet.
+        const [listed] = await health.getAvailableModels("pcc");
+        entry = (await readPcc(signal)) ?? (listed && { name: "pcc", ...listed });
+      }
+      return {
+        available: entry?.available ?? false,
+        limitReached: entry?.quota?.limit_reached ?? false,
+        resetsAt: entry?.quota?.resets_at,
+        reason: entry ? entry.reason : "fm serve did not report the pcc model",
+      };
+    } catch (err) {
+      return {
+        available: false,
+        limitReached: false,
+        reason: err instanceof Error ? err.message : String(err),
+      };
+    }
+  };
+}

@@ -15,8 +15,11 @@ export { ModelAvailability } from "./backend/ModelAvailability.js";
 export { AfmError } from "./errors/AfmError.js";
 export { Session, type SessionOptions, type SessionRespondResult } from "./session/Session.js";
 export {
+  createPccStatusProbe,
   createQuotaUsageService,
   type FmServeQuotaClient,
+  type PccStatus,
+  type PccStatusProbe,
   type QuotaUsageEntry,
   type QuotaUsageService,
   type QuotaUsageStatus,
