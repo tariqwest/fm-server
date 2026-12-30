@@ -3,32 +3,54 @@
 // apfel-plus's Server.swift: /health, /v1/models, /v1/chat/completions.
 // ============================================================================
 
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
 import { streamSSE } from "hono/streaming";
-import { ModelBackend } from "./backend/ModelBackend.js";
+import { AUTO_MODEL_ID, ModelBackend, type ModelID } from "./backend/ModelBackend.js";
 import { FinishReason, FinishReasonResolver } from "./chat/FinishReasonResolver.js";
 import { ToolResolution } from "./chat/ToolResolution.js";
 import {
   translateMessagesForFm,
   withGenerationControlInstructions,
 } from "./context/backend-adapter.js";
-import { resolveContextConfig, resolveModelWindow } from "./context/config.js";
+import {
+  defaultOutputReserveForWindow,
+  resolveContextConfig,
+  resolveModelWindow,
+} from "./context/config.js";
 import { BoundaryEnclosure } from "./context/enclosure.js";
-import { HopBudgetError, HopLimitError, resolveVirtualizeHops } from "./context/hop-loop.js";
+import {
+  HopBudgetError,
+  addUsage,
+  containsInternalToolLeak,
+  resolveVirtualizeHops,
+} from "./context/hop-loop.js";
+import { latestUserText } from "./context/map-reduce.js";
 import { resolveContextSessionId } from "./context/session-id.js";
 import { ContextStore } from "./context/store.js";
 import { CachedTokenizer } from "./context/tokenizer.js";
 import { VirtualizedRunner } from "./context/virtualized-runner.js";
 import { AfmError } from "./errors/AfmError.js";
 import type { McpStdioClient } from "./mcp/McpClient.js";
-import { ChatCompletionRequest, type OpenAITool } from "./openai/index.js";
-import { type QuotaUsageService, createQuotaUsageService } from "./quota/QuotaService.js";
+import { ChatCompletionRequest, type OpenAITool, messageText } from "./openai/index.js";
+import {
+  type PccStatusProbe,
+  type QuotaUsageService,
+  createPccStatusProbe,
+  createQuotaUsageService,
+} from "./quota/QuotaService.js";
+import {
+  type AutoRouteOptions,
+  type AutoRouteResult,
+  PccGate,
+  isMultiFileTurn,
+  runAutoRoute,
+} from "./router/escalation.js";
 import type { InferenceService } from "./sdk/InferenceService.js";
 import { prepareBudgetedContext } from "./session/ContextBudget.js";
 import { type PromptCompressionMode, compressMessages } from "./session/PromptCompressor.js";
 import { Session } from "./session/Session.js";
 import { JSONFenceStripper } from "./tools/JSONFenceStripper.js";
-import { ToolCallHandler } from "./tools/ToolCallHandler.js";
+import { type ParsedToolCall, ToolCallHandler } from "./tools/ToolCallHandler.js";
 import { ChatRequestValidator } from "./validators/ChatRequestValidator.js";
 import { VERSION } from "./version.js";
 
@@ -62,6 +84,8 @@ export interface AppConfig {
   mcpClients?: McpStdioClient[];
   /** Quota usage provider; defaults to `fm quota-usage` via fm-serve-anywhere. */
   quotaUsage?: QuotaUsageService;
+  /** PCC availability for automatic routing; defaults to the `fm serve` health payload. */
+  pccStatus?: PccStatusProbe;
   /** Debug log function. */
   debug?: (msg: string) => void;
 }
@@ -74,6 +98,7 @@ export function createApp(config: AppConfig): Hono {
   const contextRunner = new VirtualizedRunner(contextStore, contextConfig);
   const cachedTokenizer = new CachedTokenizer();
   const quotaUsage = config.quotaUsage ?? createQuotaUsageService();
+  const pccGate = new PccGate(config.pccStatus ?? createPccStatusProbe());
   contextCleanup.set(app, () => contextRunner.close());
 
   // MARK: - Bearer auth
@@ -159,6 +184,18 @@ export function createApp(config: AppConfig): Hono {
             "The `pcc` model on the fm-serve backend, invoked via fm-serve-anywhere and Apple's fm CLI. " +
             "Runs inference on Apple's Private Cloud Compute infrastructure.",
         },
+        {
+          id: AUTO_MODEL_ID,
+          object: "model",
+          created: 1719792000,
+          owned_by: "apple",
+          context_window: pccContextWindow,
+          supported_parameters: sharedParams,
+          unsupported_parameters: unsupported,
+          notes:
+            "Pseudo-model: `system` with escalation to `pcc`. Requests use the virtualize context strategy, " +
+            "start on `system`, and may spend PCC quota. Completions report the model that answered.",
+        },
       ],
     });
   });
@@ -242,7 +279,9 @@ export function createApp(config: AppConfig): Hono {
     }
 
     const route = ModelBackend.resolveRoute(request.model, config.useSdkForSystem);
-    const backend = route.backend;
+    const autoRoute = ModelBackend.isAuto(request.model) || request.x_route === "auto";
+    // Automatic routing virtualizes, which needs fm-serve even for `system`.
+    const backend = autoRoute ? "fmServe" : route.backend;
     for (const [name, value] of [
       ["x_context_output_reserve", request.x_context_output_reserve],
       ["x_context_max_turns", request.x_context_max_turns],
@@ -278,7 +317,7 @@ export function createApp(config: AppConfig): Hono {
     const resolved = ToolResolution.resolve(request.tools ?? null, mcpTools);
     const effectiveTools = resolved.tools ?? undefined;
 
-    const strategy = request.x_context_strategy ?? "compact";
+    const strategy = request.x_context_strategy ?? (autoRoute ? "virtualize" : "compact");
     let instructions: string | undefined;
     let hopInputBudget: number | undefined;
     let promptText: string;
@@ -322,44 +361,34 @@ export function createApp(config: AppConfig): Hono {
         debug(`virtualized context preparation failed: ${message}`);
         return c.json({ error: { message, type: "invalid_request_error" } }, 400);
       }
-      const modelTools = [...virtual.tools, ...enclosure.definitions()];
-      const modelToolDefs = modelTools.map((tool) => ({
-        name: tool.function.name,
-        description: tool.function.description,
-        parametersJSON: tool.function.parameters
-          ? JSON.stringify(tool.function.parameters)
-          : undefined,
-      }));
-      const virtualMessages = virtual.messages.map((message) => {
-        if (message.role !== "system") return message;
-        const sections = [typeof message.content === "string" ? message.content : ""];
-        sections.push(
-          ToolCallHandler.buildOutputFormatInstructions(
-            modelTools.map((tool) => tool.function.name),
-          ),
+      // With nothing stored, a retrieval call can only fail, so the runner's
+      // hint about those tools goes too.
+      const retrievalTools = enclosure.hasContent() ? enclosure.definitions() : [];
+      if (retrievalTools.length === 0) {
+        virtual.messages = virtual.messages.filter(
+          (message) =>
+            message.role !== "system" ||
+            request.messages.some((sent) => sent.content === message.content) ||
+            !containsInternalToolLeak(messageText(message) ?? ""),
         );
-        sections.push(ToolCallHandler.buildFallbackPrompt(modelToolDefs));
-        if (request.response_format?.type === "json_object")
-          sections.push("Respond with valid JSON only, without markdown fences.");
-        if (request.response_format?.type === "json_schema")
-          sections.push(
-            `Respond with JSON matching this schema: ${JSON.stringify(request.response_format.json_schema.schema)}`,
-          );
-        return { ...message, content: sections.filter(Boolean).join("\n\n") };
-      });
-      const translated = translateMessagesForFm(virtualMessages);
-      let virtualInstructions = translated.instructions;
-      if (!(virtualInstructions ?? "").includes("Additional function schemas")) {
-        virtualInstructions = [
-          virtualInstructions,
-          ToolCallHandler.buildOutputFormatInstructions(
-            modelTools.map((tool) => tool.function.name),
-          ),
-          ToolCallHandler.buildFallbackPrompt(modelToolDefs),
-        ]
-          .filter(Boolean)
-          .join("\n\n");
       }
+      if (autoRoute) {
+        return respondAuto(c, {
+          request,
+          virtual,
+          enclosure,
+          retrievalTools,
+          sessionId: session.sessionId,
+          startModel: route.model,
+          tools: effectiveTools ?? [],
+          mcpClients: resolved.injected ? config.mcpClients : undefined,
+        });
+      }
+      const translated = translateMessagesForFm(virtual.messages);
+      const virtualInstructions = virtualizedInstructions(request, translated.instructions, [
+        ...virtual.tools,
+        ...retrievalTools,
+      ]);
       const countVirtualTokens = (text: string, instructions?: string) =>
         cachedTokenizer.count(text, instructions);
       let contextTokens: number;
@@ -394,11 +423,7 @@ export function createApp(config: AppConfig): Hono {
       debug(
         `virtualized context: compacted=${virtual.compactedMessages}, tools=${virtual.tools.length}, tokens=${contextTokens}`,
       );
-      instructions = withGenerationControlInstructions(virtualInstructions, {
-        temperature: request.temperature,
-        maxTokens: request.max_tokens,
-        seed: request.seed,
-      });
+      instructions = virtualInstructions;
       promptText = translated.prompt;
     } else {
       // Prepare and budget the full folded context before opening an inference session.
@@ -486,6 +511,40 @@ export function createApp(config: AppConfig): Hono {
       request.response_format?.type === "json_schema";
     const cleanContent = (raw: string): string => (wantsJson ? JSONFenceStripper.strip(raw) : raw);
 
+    const generation = {
+      temperature: request.temperature,
+      maxTokens: request.max_tokens,
+      seed: request.seed,
+    };
+
+    /**
+     * Resolve hidden hops, and MCP calls when the server injected those tools.
+     * Always uses the buffered call: virtualize never streams partial text, and
+     * fm-serve-anywhere drops an error that arrives inside a stream, which would
+     * make a cut-off reply look complete.
+     */
+    const resolveVirtualTurn = async (onHop?: (hop: number) => Promise<void>) => {
+      const retriever = enclosure;
+      if (!retriever) throw new Error("Virtualize session enclosure was not initialized.");
+      const infer = (prompt: string) => session.respond(prompt, generation, c.req.raw.signal);
+      const resolvePrompt = async (prompt: string) =>
+        resolveVirtualizeHops({
+          initial: await infer(prompt),
+          prompt,
+          maxInternalHops: contextConfig.maxInternalHops,
+          enclosure: retriever,
+          inputBudget: hopInputBudget,
+          countTokens: (next) => cachedTokenizer.count(next, instructions),
+          infer,
+          onHop,
+        });
+      const first = await resolvePrompt(promptText);
+      if (!first.clientCalls || !resolved.injected || !config.mcpClients) return first;
+      const executed = await runMcpTools(first.clientCalls, config.mcpClients, debug);
+      const followup = await resolvePrompt(buildToolFollowupPrompt(promptText, executed));
+      return { ...followup, usage: addUsage(first.usage, followup.usage), clientCalls: null };
+    };
+
     // MARK: - Streaming branch
     if (request.stream) {
       const includeUsage = request.stream_options?.include_usage === true;
@@ -513,13 +572,7 @@ export function createApp(config: AppConfig): Hono {
             }),
           });
 
-          const generation = {
-            temperature: request.temperature,
-            maxTokens: request.max_tokens,
-            seed: request.seed,
-          };
-          const virtualize = strategy === "virtualize";
-          const bufferForTools = virtualize || Boolean(effectiveTools && effectiveTools.length > 0);
+          const bufferForTools = Boolean(effectiveTools && effectiveTools.length > 0);
           let buffered = "";
 
           const writeContentDelta = async (text: string) => {
@@ -542,130 +595,61 @@ export function createApp(config: AppConfig): Hono {
             });
           };
 
-          for await (const event of session.stream(promptText, generation, c.req.raw.signal)) {
-            if (event.kind === "delta") {
-              if (bufferForTools) buffered += event.text;
-              else await writeContentDelta(event.text);
-            } else {
-              completionTokens = event.usage.completionTokens;
-              promptTokens = event.usage.promptTokens;
-              finishReason = event.finishReason;
+          const writeToolCalls = async (calls: ParsedToolCall[]) => {
+            finishReason = FinishReason.openAIValue(
+              FinishReasonResolver.resolve({
+                hasToolCalls: true,
+                completionTokens,
+                maxTokens: request.max_tokens,
+              }),
+            );
+            await stream.writeSSE({
+              data: JSON.stringify({
+                id: requestId,
+                object: "chat.completion.chunk",
+                created,
+                model: modelName,
+                choices: [
+                  {
+                    index: 0,
+                    delta: {
+                      tool_calls: calls.map((call, index) => ({
+                        index,
+                        id: call.id,
+                        type: "function",
+                        function: { name: call.name, arguments: call.argumentsString },
+                      })),
+                    },
+                    finish_reason: null,
+                    logprobs: null,
+                  },
+                ],
+              }),
+            });
+          };
+
+          if (strategy !== "virtualize") {
+            for await (const event of session.stream(promptText, generation, c.req.raw.signal)) {
+              if (event.kind === "delta") {
+                if (bufferForTools) buffered += event.text;
+                else await writeContentDelta(event.text);
+              } else {
+                completionTokens = event.usage.completionTokens;
+                promptTokens = event.usage.promptTokens;
+                finishReason = event.finishReason;
+              }
             }
           }
 
-          if (virtualize) {
-            if (!enclosure) {
-              throw new Error("Virtualize session enclosure was not initialized.");
-            }
-            try {
-              const hopped = await resolveVirtualizeHops({
-                initial: {
-                  content: buffered,
-                  finishReason,
-                  usage: {
-                    promptTokens,
-                    completionTokens,
-                    totalTokens: promptTokens + completionTokens,
-                  },
-                },
-                prompt: promptText,
-                maxInternalHops: contextConfig.maxInternalHops,
-                enclosure,
-                inputBudget: hopInputBudget,
-                countTokens: (followupPrompt) =>
-                  cachedTokenizer.count(followupPrompt, instructions),
-                infer: async (followupPrompt) => {
-                  const followup = await session.respond(
-                    followupPrompt,
-                    generation,
-                    c.req.raw.signal,
-                  );
-                  return {
-                    content: followup.content,
-                    finishReason: followup.finishReason,
-                    usage: followup.usage,
-                  };
-                },
-                onHop: async (hop) => {
-                  await stream.write(`: hop=${hop}\n\n`);
-                },
-              });
-              buffered = hopped.content;
-              finishReason = hopped.finishReason;
-              promptTokens = hopped.usage.promptTokens;
-              completionTokens = hopped.usage.completionTokens;
-              const calls = hopped.clientCalls;
-              if (calls && calls.length > 0 && resolved.injected && config.mcpClients) {
-                const executed = await runMcpTools(calls, config.mcpClients, debug);
-                const followupPrompt = buildToolFollowupPrompt(promptText, executed);
-                for await (const event of session.stream(
-                  followupPrompt,
-                  generation,
-                  c.req.raw.signal,
-                )) {
-                  if (event.kind === "delta") {
-                    await writeContentDelta(event.text);
-                  } else {
-                    promptTokens += event.usage.promptTokens;
-                    completionTokens += event.usage.completionTokens;
-                    finishReason = event.finishReason;
-                  }
-                }
-              } else if (calls && calls.length > 0) {
-                finishReason = FinishReason.openAIValue(
-                  FinishReasonResolver.resolve({
-                    hasToolCalls: true,
-                    completionTokens,
-                    maxTokens: request.max_tokens,
-                  }),
-                );
-                await stream.writeSSE({
-                  data: JSON.stringify({
-                    id: requestId,
-                    object: "chat.completion.chunk",
-                    created,
-                    model: modelName,
-                    choices: [
-                      {
-                        index: 0,
-                        delta: {
-                          tool_calls: calls.map((call, index) => ({
-                            index,
-                            id: call.id,
-                            type: "function",
-                            function: { name: call.name, arguments: call.argumentsString },
-                          })),
-                        },
-                        finish_reason: null,
-                        logprobs: null,
-                      },
-                    ],
-                  }),
-                });
-              } else {
-                await writeContentDelta(cleanContent(buffered));
-              }
-            } catch (err) {
-              if (err instanceof HopLimitError) {
-                await stream.writeSSE({
-                  data: JSON.stringify({
-                    error: { message: err.message, type: "server_error" },
-                  }),
-                });
-                await stream.writeSSE({ data: "[DONE]" });
-                return;
-              }
-              if (err instanceof HopBudgetError) {
-                await stream.writeSSE({
-                  data: JSON.stringify({
-                    error: { message: err.message, type: "invalid_request_error" },
-                  }),
-                });
-                await stream.writeSSE({ data: "[DONE]" });
-                return;
-              }
-              throw err;
-            }
+          if (strategy === "virtualize") {
+            const turn = await resolveVirtualTurn(async (hop) => {
+              await stream.write(`: hop=${hop}\n\n`);
+            });
+            promptTokens = turn.usage.promptTokens;
+            completionTokens = turn.usage.completionTokens;
+            finishReason = turn.finishReason;
+            if (turn.clientCalls) await writeToolCalls(turn.clientCalls);
+            else await writeContentDelta(cleanContent(turn.content));
           } else if (bufferForTools) {
             const calls = ToolCallHandler.detectToolCall(buffered);
             if (calls && calls.length > 0 && resolved.injected && config.mcpClients) {
@@ -685,36 +669,7 @@ export function createApp(config: AppConfig): Hono {
                 }
               }
             } else if (calls && calls.length > 0) {
-              finishReason = FinishReason.openAIValue(
-                FinishReasonResolver.resolve({
-                  hasToolCalls: true,
-                  completionTokens,
-                  maxTokens: request.max_tokens,
-                }),
-              );
-              await stream.writeSSE({
-                data: JSON.stringify({
-                  id: requestId,
-                  object: "chat.completion.chunk",
-                  created,
-                  model: modelName,
-                  choices: [
-                    {
-                      index: 0,
-                      delta: {
-                        tool_calls: calls.map((call, index) => ({
-                          index,
-                          id: call.id,
-                          type: "function",
-                          function: { name: call.name, arguments: call.argumentsString },
-                        })),
-                      },
-                      finish_reason: null,
-                      logprobs: null,
-                    },
-                  ],
-                }),
-              });
+              await writeToolCalls(calls);
             } else {
               await writeContentDelta(cleanContent(buffered));
             }
@@ -757,16 +712,23 @@ export function createApp(config: AppConfig): Hono {
 
           await stream.writeSSE({ data: "[DONE]" });
         } catch (err) {
-          const classified = AfmError.classify(err);
-          debug(`stream error: ${AfmError.cliLabel(classified)}`);
-          await stream.writeSSE({
-            data: JSON.stringify({
-              error: {
-                message: AfmError.openAIMessage(classified),
-                type: AfmError.openAIType(classified),
-              },
-            }),
-          });
+          const failure = describeFailure(err);
+          debug(`stream error: ${failure.label}`);
+          if (failure.refusal) {
+            for (const choice of refusalChunks(failure.refusal)) {
+              await stream.writeSSE({
+                data: JSON.stringify({
+                  id: requestId,
+                  object: "chat.completion.chunk",
+                  created,
+                  model: modelName,
+                  choices: [choice],
+                }),
+              });
+            }
+          } else {
+            await stream.writeSSE({ data: JSON.stringify(failure.body) });
+          }
           await stream.writeSSE({ data: "[DONE]" });
         } finally {
           await session.close();
@@ -776,108 +738,25 @@ export function createApp(config: AppConfig): Hono {
 
     // MARK: - Non-streaming branch
     try {
-      const result = await session.respond(
-        promptText,
-        {
-          temperature: request.temperature,
-          maxTokens: request.max_tokens,
-          seed: request.seed,
-        },
-        c.req.raw.signal,
-      );
-
-      let content = result.content;
-      let finishReason = result.finishReason;
-      let usage = result.usage;
-      let hoppedClientCalls: ReturnType<typeof ToolCallHandler.detectToolCall> = null;
-      if (strategy === "virtualize") {
-        if (!enclosure) {
-          throw new Error("Virtualize session enclosure was not initialized.");
-        }
-        try {
-          const hopped = await resolveVirtualizeHops({
-            initial: {
-              content: result.content,
-              finishReason: result.finishReason,
-              usage: result.usage,
-            },
-            prompt: promptText,
-            maxInternalHops: contextConfig.maxInternalHops,
-            enclosure,
-            inputBudget: hopInputBudget,
-            countTokens: (followupPrompt) => cachedTokenizer.count(followupPrompt, instructions),
-            infer: async (followupPrompt) => {
-              const followup = await session.respond(
-                followupPrompt,
-                {
-                  temperature: request.temperature,
-                  maxTokens: request.max_tokens,
-                  seed: request.seed,
-                },
-                c.req.raw.signal,
-              );
-              return {
-                content: followup.content,
-                finishReason: followup.finishReason,
-                usage: followup.usage,
-              };
-            },
-          });
-          content = hopped.content;
-          finishReason = hopped.finishReason;
-          usage = hopped.usage;
-          hoppedClientCalls = hopped.clientCalls;
-        } catch (err) {
-          if (err instanceof HopLimitError) {
-            return c.json(
-              {
-                error: {
-                  message: err.message,
-                  type: "server_error",
-                },
-              },
-              500,
-            );
-          }
-          if (err instanceof HopBudgetError) {
-            return c.json(
-              {
-                error: {
-                  message: err.message,
-                  type: "invalid_request_error",
-                },
-              },
-              400,
-            );
-          }
-          throw err;
-        }
-      }
+      const virtualTurn = strategy === "virtualize" ? await resolveVirtualTurn() : undefined;
+      const { content, finishReason, usage } =
+        virtualTurn ?? (await session.respond(promptText, generation, c.req.raw.signal));
 
       // Tool-call detection: when the model emitted the documented
       // {"tool_calls": ...} envelope, surface it as proper OpenAI
       // tool_calls on the assistant message with finish_reason=tool_calls.
-      const calls =
-        strategy === "virtualize"
-          ? hoppedClientCalls
-          : effectiveTools && effectiveTools.length > 0
-            ? ToolCallHandler.detectToolCall(content)
-            : null;
+      const calls = virtualTurn
+        ? virtualTurn.clientCalls
+        : effectiveTools && effectiveTools.length > 0
+          ? ToolCallHandler.detectToolCall(content)
+          : null;
 
       // MCP auto-execute: when MCP injected the tool list, we run the tool
       // ourselves and re-prompt for the final natural-language answer.
       if (calls && calls.length > 0 && resolved.injected && config.mcpClients) {
         const executed = await runMcpTools(calls, config.mcpClients, debug);
         const followupPrompt = buildToolFollowupPrompt(promptText, executed);
-        const followup = await session.respond(
-          followupPrompt,
-          {
-            temperature: request.temperature,
-            maxTokens: request.max_tokens,
-            seed: request.seed,
-          },
-          c.req.raw.signal,
-        );
+        const followup = await session.respond(followupPrompt, generation, c.req.raw.signal);
         return c.json({
           id: requestId,
           object: "chat.completion",
@@ -956,25 +835,282 @@ export function createApp(config: AppConfig): Hono {
         },
       });
     } catch (err) {
-      const classified = AfmError.classify(err);
-      debug(
-        `chat completion error: ${AfmError.cliLabel(classified)} ${AfmError.openAIMessage(classified)}`,
-      );
-      return c.json(
-        {
-          error: {
-            message: AfmError.openAIMessage(classified),
-            type: AfmError.openAIType(classified),
-          },
-        },
-        AfmError.httpStatusCode(classified) as 400 | 401 | 403 | 404 | 429 | 500 | 503,
-      );
+      const failure = describeFailure(err);
+      debug(`chat completion error: ${failure.label}`);
+      return failure.refusal
+        ? c.json(refusalCompletion(requestId, created, modelName, failure.refusal))
+        : c.json(failure.body, failure.status);
     } finally {
       await session.close();
     }
   });
 
+  /** Serve a request routed by `auto` or `x_route: "auto"`. */
+  async function respondAuto(
+    c: Context,
+    turn: {
+      request: ChatCompletionRequest;
+      virtual: ReturnType<VirtualizedRunner["prepare"]>;
+      enclosure: BoundaryEnclosure;
+      retrievalTools: OpenAITool[];
+      sessionId: string;
+      startModel: ModelID;
+      tools: OpenAITool[];
+      mcpClients: McpStdioClient[] | undefined;
+    },
+  ): Promise<Response> {
+    const { request, virtual } = turn;
+    const signal = c.req.raw.signal;
+    const generation = {
+      temperature: request.temperature,
+      maxTokens: request.max_tokens,
+      seed: request.seed,
+    };
+    const tier = (model: ModelID) => {
+      const contextWindow = resolveModelWindow(model, "fmServe", {
+        contextWindow: config.contextWindow,
+        inference: config.inference,
+      });
+      const outputReserve =
+        request.x_context_output_reserve ??
+        request.max_tokens ??
+        config.contextOutputReserve ??
+        Math.min(defaultOutputReserveForWindow(contextWindow), Math.floor(contextWindow / 2));
+      return { contextWindow, outputReserve };
+    };
+
+    const translated = translateMessagesForFm(virtual.messages);
+    const clientSystem = request.messages
+      .filter((message) => message.role === "system")
+      .map((message) => messageText(message))
+      .filter(Boolean)
+      .join("\n\n");
+    let lastModel = turn.startModel;
+    const base: Omit<AutoRouteOptions, "onProgress"> = {
+      startModel: turn.startModel,
+      messages: virtual.messages,
+      question: latestUserText(request.messages),
+      instructions: virtualizedInstructions(request, translated.instructions, [
+        ...virtual.tools,
+        ...turn.retrievalTools,
+      ]),
+      prompt: translated.prompt,
+      answerInstructions: virtualizedInstructions(request, clientSystem, virtual.tools),
+      tools: turn.tools,
+      multiFile: isMultiFileTurn(request.messages),
+      tiers: { system: tier("system"), pcc: tier("pcc") },
+      gate: pccGate,
+      enclosure: turn.enclosure,
+      maxInternalHops: contextConfig.maxInternalHops,
+      store: contextStore,
+      sessionId: turn.sessionId,
+      countTokens: (text, instructions) => cachedTokenizer.count(text, instructions),
+      infer: async (model, prompt, instructions) => {
+        lastModel = model;
+        const session = Session.open(config.inference, "fmServe", instructions, model);
+        try {
+          return await session.respond(prompt, generation, signal);
+        } finally {
+          await session.close();
+        }
+      },
+      signal,
+      debug,
+    };
+
+    const run = async (onProgress?: AutoRouteOptions["onProgress"]): Promise<AutoRouteResult> => {
+      const first = await runAutoRoute({ ...base, onProgress });
+      if (!first.clientCalls || !turn.mcpClients) return first;
+      const executed = await runMcpTools(first.clientCalls, turn.mcpClients, debug);
+      const results = executed.map((entry) => `${entry.name}: ${entry.result}`).join("\n");
+      // The tools already ran, so only the follow-up may change tier.
+      const followup = await runAutoRoute({
+        ...base,
+        onProgress,
+        startModel: first.model,
+        messages: [...virtual.messages, { role: "tool", content: results }],
+        prompt: buildToolFollowupPrompt(translated.prompt, executed),
+      });
+      return { ...followup, usage: addUsage(first.usage, followup.usage), clientCalls: null };
+    };
+
+    const id = `chatcmpl-${cryptoRandomId()}`;
+    const created = Math.floor(Date.now() / 1000);
+    const wantsJson =
+      request.response_format?.type === "json_object" ||
+      request.response_format?.type === "json_schema";
+    const present = (result: AutoRouteResult) => {
+      const calls = result.clientCalls?.map((call) => ({
+        id: call.id,
+        type: "function" as const,
+        function: { name: call.name, arguments: call.argumentsString },
+      }));
+      return {
+        calls,
+        content: wantsJson ? JSONFenceStripper.strip(result.content) : result.content,
+        finishReason: calls ? FinishReason.openAIValue("toolCalls") : result.finishReason,
+        usage: {
+          prompt_tokens: result.usage.promptTokens,
+          completion_tokens: result.usage.completionTokens,
+          total_tokens: result.usage.totalTokens,
+        },
+      };
+    };
+    if (!request.stream) {
+      try {
+        const result = await run();
+        const { calls, content, finishReason, usage } = present(result);
+        return c.json({
+          id,
+          object: "chat.completion",
+          created,
+          model: result.model,
+          choices: [
+            {
+              index: 0,
+              message: calls
+                ? { role: "assistant", content: null, tool_calls: calls }
+                : { role: "assistant", content },
+              finish_reason: finishReason,
+              logprobs: null,
+            },
+          ],
+          usage,
+        });
+      } catch (err) {
+        const failure = describeFailure(err);
+        debug(`auto route error: ${failure.label}`);
+        return failure.refusal
+          ? c.json(refusalCompletion(id, created, lastModel, failure.refusal))
+          : c.json(failure.body, failure.status);
+      }
+    }
+
+    return streamSSE(c, async (stream) => {
+      const writeChunk = (model: ModelID, fields: Record<string, unknown>) =>
+        stream.writeSSE({
+          data: JSON.stringify({ id, object: "chat.completion.chunk", created, model, ...fields }),
+        });
+      try {
+        // Chunks carry the model that answered, so none is sent until routing
+        // settles. Comments keep the connection alive meanwhile.
+        const result = await run(async (event) => {
+          await stream.write(`: ${event}\n\n`);
+        });
+        const { calls, content, finishReason, usage } = present(result);
+        const write = (fields: Record<string, unknown>) => writeChunk(result.model, fields);
+        const writeDelta = (delta: Record<string, unknown>, finish: string | null = null) =>
+          write({ choices: [{ index: 0, delta, finish_reason: finish, logprobs: null }] });
+        await writeDelta({ role: "assistant" });
+        if (calls) {
+          await writeDelta({ tool_calls: calls.map((call, index) => ({ index, ...call })) });
+        } else if (content) {
+          await writeDelta({ content });
+        }
+        await writeDelta({}, finishReason);
+        if (request.stream_options?.include_usage === true) await write({ choices: [], usage });
+      } catch (err) {
+        const failure = describeFailure(err);
+        debug(`auto route error: ${failure.label}`);
+        if (failure.refusal) {
+          for (const choice of refusalChunks(failure.refusal)) {
+            await writeChunk(lastModel, { choices: [choice] });
+          }
+        } else {
+          await stream.writeSSE({ data: JSON.stringify(failure.body) });
+        }
+      }
+      await stream.writeSSE({ data: "[DONE]" });
+    });
+  }
+
   return app;
+}
+
+/** Turn a thrown value into the wire error, or into a refusal to report as a completion. */
+function describeFailure(err: unknown) {
+  if (err instanceof HopBudgetError) {
+    return {
+      label: err.message,
+      refusal: undefined,
+      status: 400 as const,
+      body: { error: { message: err.message, type: "invalid_request_error" } },
+    };
+  }
+  const classified = AfmError.classify(err);
+  const message = AfmError.openAIMessage(classified);
+  return {
+    label: `${AfmError.cliLabel(classified)} ${message}`,
+    refusal: classified.kind === "refusal" ? classified.explanation : undefined,
+    status: AfmError.httpStatusCode(classified) as 400 | 429 | 500 | 503,
+    body: { error: { message, type: AfmError.openAIType(classified) } },
+  };
+}
+
+function refusalCompletion(id: string, created: number, model: ModelID, refusal: string) {
+  return {
+    id,
+    object: "chat.completion",
+    created,
+    model,
+    choices: [
+      {
+        index: 0,
+        message: { role: "assistant", content: null, refusal },
+        finish_reason: FinishReason.openAIValue("contentFilter"),
+        logprobs: null,
+      },
+    ],
+    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+  };
+}
+
+function refusalChunks(refusal: string) {
+  return [
+    { index: 0, delta: { role: "assistant", refusal }, finish_reason: null, logprobs: null },
+    {
+      index: 0,
+      delta: {},
+      finish_reason: FinishReason.openAIValue("contentFilter"),
+      logprobs: null,
+    },
+  ];
+}
+
+/** Add tool schemas, the response format, and generation controls once, after all context. */
+function virtualizedInstructions(
+  request: ChatCompletionRequest,
+  context: string | undefined,
+  tools: OpenAITool[],
+): string | undefined {
+  return withGenerationControlInstructions(
+    [context, toolInstructions(tools), responseFormatInstructions(request)]
+      .filter(Boolean)
+      .join("\n\n") || undefined,
+    { temperature: request.temperature, maxTokens: request.max_tokens, seed: request.seed },
+  );
+}
+
+function toolInstructions(tools: OpenAITool[]): string {
+  if (tools.length === 0) return "";
+  return [
+    ToolCallHandler.buildOutputFormatInstructions(tools.map((tool) => tool.function.name)),
+    ToolCallHandler.buildFallbackPrompt(
+      tools.map(({ function: { name, description, parameters } }) => ({
+        name,
+        description,
+        parametersJSON: parameters ? JSON.stringify(parameters) : undefined,
+      })),
+    ),
+  ].join("\n\n");
+}
+
+function responseFormatInstructions(request: ChatCompletionRequest): string {
+  if (request.response_format?.type === "json_object")
+    return "Respond with valid JSON only, without markdown fences.";
+  if (request.response_format?.type === "json_schema")
+    return `Respond with JSON matching this schema: ${JSON.stringify(request.response_format.json_schema.schema)}`;
+  return "";
 }
 
 export function closeAppContext(app: Hono): void {

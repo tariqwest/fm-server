@@ -4,6 +4,7 @@
 // accepted-model set + last-message-role guard.
 // ============================================================================
 
+import { ModelBackend } from "../backend/ModelBackend.js";
 import type { ChatCompletionRequest } from "../openai/index.js";
 
 export type ChatRequestValidationFailure =
@@ -34,7 +35,7 @@ export const ChatRequestValidator = {
    * `ModelBackend.fromModelName`. Comparison is case-insensitive after
    * trimming whitespace.
    */
-  acceptedModelIDs: new Set<string>(["system", "pcc"]),
+  acceptedModelIDs: new Set<string>(["system", "pcc", "auto"]),
 
   validate(request: ChatCompletionRequest): ChatRequestValidationFailure | null {
     if (request.messages.length === 0) {
@@ -44,6 +45,24 @@ export const ChatRequestValidator = {
     const normalized = request.model.trim().toLowerCase();
     if (!ChatRequestValidator.acceptedModelIDs.has(normalized)) {
       return { kind: "invalidModel", model: request.model };
+    }
+
+    const auto = ModelBackend.isAuto(request.model);
+    if (auto && request.x_route === "explicit") {
+      return {
+        kind: "invalidParameterValue",
+        detail: "Model 'auto' cannot be combined with x_route 'explicit'. Use 'system' or 'pcc'.",
+      };
+    }
+    if (
+      (auto || request.x_route === "auto") &&
+      request.x_context_strategy != null &&
+      request.x_context_strategy !== "virtualize"
+    ) {
+      return {
+        kind: "invalidParameterValue",
+        detail: `Automatic routing requires x_context_strategy 'virtualize', not '${request.x_context_strategy}'.`,
+      };
     }
 
     if (request.logprobs === true) {
@@ -89,7 +108,8 @@ export const ChatRequestValidator = {
       case "invalidModel":
         return (
           `The model '${f.model}' does not exist. Available models: ` +
-          "'system' (fm-serve by default), 'pcc' (fm-serve model)."
+          "'system' (fm-serve by default), 'pcc' (fm-serve model), " +
+          "'auto' ('system' with escalation to 'pcc')."
         );
     }
   },
