@@ -106,8 +106,8 @@ describe("live evaluation request cap", () => {
     expect({ reached, sent: budget.sent }).toEqual({ reached: 2, sent: 2 });
 
     expect(budget.calls).toEqual([
-      { reply: "ok", promptTokens: 5 },
-      { reply: "ok", promptTokens: 6 },
+      { reply: "ok", promptTokens: 5, estimatedTokens: 1 },
+      { reply: "ok", promptTokens: 6, estimatedTokens: 1 },
     ]);
 
     restore();
@@ -151,8 +151,12 @@ describe("virtualize failure records", () => {
   });
 
   test("prints the raw reply and prompt size of every call", () => {
-    expect(describeFailure("a/virtualize", [{ promptTokens: 2309, reply: cutOff }])).toBe(
-      `a/virtualize: cut-off tool call\n  call 1: prompt=2309 tokens reply=${JSON.stringify(cutOff)}`,
+    expect(
+      describeFailure("a/virtualize", [
+        { promptTokens: 2309, estimatedTokens: 1800, reply: cutOff },
+      ]),
+    ).toBe(
+      `a/virtualize: cut-off tool call\n  call 1: prompt=2309 tokens (chars/4: 1800) reply=${JSON.stringify(cutOff)}`,
     );
   });
 });

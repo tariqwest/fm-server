@@ -13,6 +13,8 @@ import { isContextOverflow } from "./chat-client.js";
 /** One model request, as the adapter saw it. */
 export interface ModelCall {
   promptTokens?: number;
+  /** Four characters per token, the estimate the offline replay relies on. */
+  estimatedTokens?: number;
   /** Unmodified model output; partial when a stream failed midway. */
   reply: string;
   error?: string;
@@ -51,7 +53,7 @@ export function describeFailure(label: string, calls: ModelCall[], error?: strin
   for (const [index, call] of calls.entries()) {
     const outcome = call.error ? ` error=${JSON.stringify(call.error)}` : "";
     lines.push(
-      `  call ${index + 1}: prompt=${call.promptTokens ?? "?"} tokens${outcome} reply=${JSON.stringify(call.reply)}`,
+      `  call ${index + 1}: prompt=${call.promptTokens ?? "?"} tokens (chars/4: ${call.estimatedTokens ?? "?"})${outcome} reply=${JSON.stringify(call.reply)}`,
     );
   }
   return lines.join("\n");

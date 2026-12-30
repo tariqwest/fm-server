@@ -209,13 +209,16 @@ export function enforceBudget(
   adapter: Adapter = FmServeInferenceService,
 ): () => void {
   const { respond, stream } = adapter;
-  const spend = () => {
+  const spend = (prompt: string, system = "") => {
     if (budget.sent >= budget.cap) {
       budget.refused = true;
       throw new Error(`Evaluation request cap of ${budget.cap} reached; request not sent`);
     }
     budget.sent += 1;
-    const call: ModelCall = { reply: "" };
+    const call: ModelCall = {
+      reply: "",
+      estimatedTokens: Math.ceil((prompt.length + system.length) / 4),
+    };
     budget.calls.push(call);
     return call;
   };
@@ -228,7 +231,7 @@ export function enforceBudget(
     if (counted) call.promptTokens = counted.count;
   };
   adapter.respond = async (...args) => {
-    const call = spend();
+    const call = spend(args[0], args[1]);
     try {
       const result = await respond(...args);
       call.reply = result.content;
@@ -240,7 +243,7 @@ export function enforceBudget(
     }
   };
   adapter.stream = async function* (...args) {
-    const call = spend();
+    const call = spend(args[0], args[1]);
     try {
       for await (const event of stream(...args)) {
         if (event.kind === "delta") call.reply += event.text;
