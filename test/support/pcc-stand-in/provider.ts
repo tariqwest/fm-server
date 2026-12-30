@@ -24,6 +24,8 @@ export interface ProviderReply {
   measured: boolean;
   /** The model produced hidden reasoning although it should be off. */
   thinking: boolean;
+  /** What came back in place of an answer, kept when there is no text or some thinking. */
+  oddReply?: string;
   /** The reply hit the output limit. */
   cutOff: boolean;
   upstream: Upstream;
@@ -168,17 +170,20 @@ function readReply(
     promptTokens: usage?.prompt_tokens ?? promptTokens,
     completionTokens: usage?.completion_tokens ?? Math.ceil(content.length / 3),
   };
+  const thinking = Boolean(
+    thought ||
+      choice.message.reasoning ||
+      choice.message.reasoning_content ||
+      usage?.completion_tokens_details?.reasoning_tokens,
+  );
+  const odd = thinking || content.trim() === "";
   return {
     text: content,
     ...tokens,
     costUsd: typeof usage?.cost === "number" ? usage.cost : costOf(model, tokens),
     measured,
-    thinking: Boolean(
-      thought ||
-        choice.message.reasoning ||
-        choice.message.reasoning_content ||
-        usage?.completion_tokens_details?.reasoning_tokens,
-    ),
+    thinking,
+    oddReply: odd ? JSON.stringify({ choice, usage }).slice(0, 4_000) : undefined,
     cutOff: choice.finish_reason === "length",
     upstream: readUpstream(body, headers, model.id),
   };

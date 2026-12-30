@@ -432,6 +432,7 @@ export function summarize(requests: RequestRecord[], stopReason: string | undefi
   const answered = requests.filter((item) => item.outcome === "answered");
   const broken = requests.filter((item) => UNUSABLE.has(item.outcome));
   const thinking = answered.filter((item) => item.thinking).length;
+  const empty = answered.filter((item) => item.empty).length;
   const cutOff = answered.filter((item) => item.cutOff).length;
   const unmeasured = answered.filter((item) => item.measured === false).length;
   const hosts = checkHosts(answered.flatMap((item) => item.upstream ?? []));
@@ -469,6 +470,11 @@ export function summarize(requests: RequestRecord[], stopReason: string | undefi
   if (stopReason) lines.push(`STOPPED EARLY: ${stopReason}. Later rows are not results.`);
   if (thinking > 0) {
     lines.push(`WARNING: thinking was on in ${thinking} replies; turn it off to compare with PCC`);
+  }
+  if (empty > 0) {
+    lines.push(
+      `WARNING: ${empty} replies had no text; see oddReply in summary.json before blaming the model or fm-server`,
+    );
   }
   if (cutOff > 0) lines.push(`WARNING: ${cutOff} replies were cut off at the output limit`);
   if (unmeasured > 0) lines.push(`WARNING: token counts are estimated for ${unmeasured} replies`);
