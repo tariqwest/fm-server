@@ -13,6 +13,7 @@ import {
   withGenerationControlInstructions,
 } from "./context/backend-adapter.js";
 import {
+  AUTO_ROUTE_RECENT_TURNS,
   defaultOutputReserveForWindow,
   resolveContextConfig,
   resolveModelWindow,
@@ -28,7 +29,7 @@ import { latestUserText } from "./context/map-reduce.js";
 import { resolveContextSessionId } from "./context/session-id.js";
 import { ContextStore } from "./context/store.js";
 import { CachedTokenizer } from "./context/tokenizer.js";
-import { VirtualizedRunner } from "./context/virtualized-runner.js";
+import { type VirtualizedContext, VirtualizedRunner } from "./context/virtualized-runner.js";
 import { AfmError } from "./errors/AfmError.js";
 import type { McpStdioClient } from "./mcp/McpClient.js";
 import { ChatCompletionRequest, type OpenAITool, messageText } from "./openai/index.js";
@@ -42,6 +43,7 @@ import {
   type AutoRouteOptions,
   type AutoRouteResult,
   PccGate,
+  type RouteTier,
   isMultiFileTurn,
   runAutoRoute,
 } from "./router/escalation.js";
@@ -69,7 +71,10 @@ export interface AppConfig {
    * and `pcc` uses 32768.
    */
   contextWindow?: number;
-  /** Maximum number of recent user/assistant turns to retain during compaction (default 4). */
+  /**
+   * Maximum number of recent user/assistant turns to retain. `compact` defaults
+   * to 4; `virtualize` keeps what fits the token budget unless this is set.
+   */
   contextMaxRecentTurns?: number;
   /** Default output-token reservation when max_tokens is omitted (default 512). */
   contextOutputReserve?: number;
@@ -353,9 +358,46 @@ export function createApp(config: AppConfig): Hono {
         );
       }
       enclosure = new BoundaryEnclosure(contextStore, session.sessionId);
-      let virtual: ReturnType<VirtualizedRunner["prepare"]>;
+      const internalTools = enclosure.definitions();
+      const countVirtualTokens = (text: string, instructions?: string) =>
+        cachedTokenizer.count(text, instructions);
+      const contextWindow = resolveModelWindow(route.model, backend, {
+        contextWindow: config.contextWindow,
+        inference: config.inference,
+      });
+      const outputReserve =
+        request.x_context_output_reserve ??
+        request.max_tokens ??
+        config.contextOutputReserve ??
+        512;
+      const pccTier = routeTier("pcc", request);
+      const render = (context: VirtualizedContext) => {
+        const translated = translateMessagesForFm(context.messages);
+        return {
+          prompt: translated.prompt,
+          instructions: virtualizedInstructions(request, translated.instructions, [
+            ...context.tools,
+            ...internalTools,
+          ]),
+        };
+      };
+      let virtual: VirtualizedContext;
       try {
-        virtual = contextRunner.prepare(request.messages, effectiveTools ?? [], session.sessionId);
+        virtual = await contextRunner.prepareWithinBudget(
+          request.messages,
+          effectiveTools ?? [],
+          session.sessionId,
+          {
+            render,
+            countTokens: countVirtualTokens,
+            ...(autoRoute
+              ? {
+                  inputTokens: pccTier.contextWindow - pccTier.outputReserve,
+                  maxRecentTurns: contextConfig.maxRecentTurns ?? AUTO_ROUTE_RECENT_TURNS,
+                }
+              : { inputTokens: contextWindow - outputReserve }),
+          },
+        );
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         debug(`virtualized context preparation failed: ${message}`);
@@ -372,30 +414,15 @@ export function createApp(config: AppConfig): Hono {
           mcpClients: resolved.injected ? config.mcpClients : undefined,
         });
       }
-      const translated = translateMessagesForFm(virtual.messages);
-      const virtualInstructions = virtualizedInstructions(request, translated.instructions, [
-        ...virtual.tools,
-        ...enclosure.definitions(),
-      ]);
-      const countVirtualTokens = (text: string, instructions?: string) =>
-        cachedTokenizer.count(text, instructions);
+      const translated = render(virtual);
       let contextTokens: number;
       try {
-        contextTokens = await countVirtualTokens(translated.prompt, virtualInstructions);
+        contextTokens = await countVirtualTokens(translated.prompt, translated.instructions);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         debug(`virtualized token counting failed: ${message}`);
         return c.json({ error: { message, type: "invalid_request_error" } }, 400);
       }
-      const contextWindow = resolveModelWindow(route.model, backend, {
-        contextWindow: config.contextWindow,
-        inference: config.inference,
-      });
-      const outputReserve =
-        request.x_context_output_reserve ??
-        request.max_tokens ??
-        config.contextOutputReserve ??
-        512;
       hopInputBudget = contextWindow - outputReserve;
       if (contextTokens + outputReserve > contextWindow) {
         return c.json(
@@ -411,7 +438,7 @@ export function createApp(config: AppConfig): Hono {
       debug(
         `virtualized context: compacted=${virtual.compactedMessages}, tools=${virtual.tools.length}, tokens=${contextTokens}`,
       );
-      instructions = virtualInstructions;
+      instructions = translated.instructions;
       promptText = translated.prompt;
     } else {
       // Prepare and budget the full folded context before opening an inference session.
@@ -987,12 +1014,26 @@ export function createApp(config: AppConfig): Hono {
     }
   });
 
+  /** Window and output reserve that automatic routing uses for a model. */
+  function routeTier(model: ModelID, request: ChatCompletionRequest): RouteTier {
+    const contextWindow = resolveModelWindow(model, "fmServe", {
+      contextWindow: config.contextWindow,
+      inference: config.inference,
+    });
+    const outputReserve =
+      request.x_context_output_reserve ??
+      request.max_tokens ??
+      config.contextOutputReserve ??
+      Math.min(defaultOutputReserveForWindow(contextWindow), Math.floor(contextWindow / 2));
+    return { contextWindow, outputReserve };
+  }
+
   /** Serve a request routed by `auto` or `x_route: "auto"`. */
   async function respondAuto(
     c: Context,
     turn: {
       request: ChatCompletionRequest;
-      virtual: ReturnType<VirtualizedRunner["prepare"]>;
+      virtual: VirtualizedContext;
       enclosure: BoundaryEnclosure;
       sessionId: string;
       startModel: ModelID;
@@ -1007,19 +1048,6 @@ export function createApp(config: AppConfig): Hono {
       maxTokens: request.max_tokens,
       seed: request.seed,
     };
-    const tier = (model: ModelID) => {
-      const contextWindow = resolveModelWindow(model, "fmServe", {
-        contextWindow: config.contextWindow,
-        inference: config.inference,
-      });
-      const outputReserve =
-        request.x_context_output_reserve ??
-        request.max_tokens ??
-        config.contextOutputReserve ??
-        Math.min(defaultOutputReserveForWindow(contextWindow), Math.floor(contextWindow / 2));
-      return { contextWindow, outputReserve };
-    };
-
     const translated = translateMessagesForFm(virtual.messages);
     const clientSystem = request.messages
       .filter((message) => message.role === "system")
@@ -1038,7 +1066,7 @@ export function createApp(config: AppConfig): Hono {
       answerInstructions: virtualizedInstructions(request, clientSystem, virtual.tools),
       tools: turn.tools,
       multiFile: isMultiFileTurn(request.messages),
-      tiers: { system: tier("system"), pcc: tier("pcc") },
+      tiers: { system: routeTier("system", request), pcc: routeTier("pcc", request) },
       gate: pccGate,
       enclosure: turn.enclosure,
       maxInternalHops: contextConfig.maxInternalHops,

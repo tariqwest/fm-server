@@ -12,6 +12,13 @@ export const SYSTEM_CONTEXT_WINDOW_FALLBACK = 4096;
 /** Cap for `system` on hosts whose SDK reports an 8k (or larger) window. */
 export const SYSTEM_CONTEXT_WINDOW_8K = 8192;
 
+/**
+ * Turn cap for automatic routing when none is configured. That route sizes its
+ * prompt for `pcc`, and the cap keeps long chats small enough to stay on
+ * `system` instead of spending PCC quota.
+ */
+export const AUTO_ROUTE_RECENT_TURNS = 4;
+
 export interface ModelWindowConfig {
   /** Global override. When set, it wins for every model (used by tests). */
   contextWindow?: number;
@@ -101,11 +108,14 @@ export function resolveContextConfig(options: ServerContextOptions = {}): Contex
       "FM_SERVER_CONTEXT_OUTPUT_RESERVE",
       6000,
     ),
-    maxRecentTurns: numberOption(
-      options.contextMaxRecentTurns,
-      "FM_SERVER_CONTEXT_MAX_RECENT_TURNS",
-      4,
-    ),
+    maxRecentTurns:
+      options.contextMaxRecentTurns ?? process.env.FM_SERVER_CONTEXT_MAX_RECENT_TURNS
+        ? numberOption(
+            options.contextMaxRecentTurns,
+            "FM_SERVER_CONTEXT_MAX_RECENT_TURNS",
+            AUTO_ROUTE_RECENT_TURNS,
+          )
+        : undefined,
     cacheDir,
     maxRamMb: numberOption(options.contextMaxRamMb, "FM_SERVER_CONTEXT_MAX_RAM_MB", 85),
     maxDiskMb: numberOption(options.contextMaxDiskMb, "FM_SERVER_CONTEXT_MAX_DISK_MB", 300),

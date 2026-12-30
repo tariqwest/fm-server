@@ -8,6 +8,11 @@ import type { ContextEngineConfig } from "./types.js";
 
 const LEGACY_SESSION_ID = "legacy";
 
+/** Content-addressed id that `put` assigns to a body. */
+export function artifactIdFor(body: string): string {
+  return createHash("sha256").update(body).digest("hex");
+}
+
 export class ContextStore {
   private readonly db: Database.Database;
   private readonly memory: LRUCache<string, string>;
@@ -28,7 +33,7 @@ export class ContextStore {
   }
 
   put(body: string, kind = "turn", sessionId = DEFAULT_CONTEXT_SESSION_ID): string {
-    const id = createHash("sha256").update(body).digest("hex");
+    const id = artifactIdFor(body);
     const path = join(this.blobsDir, id);
     if (!this.memory.has(id)) this.memory.set(id, body);
     writeFileSync(path, body);

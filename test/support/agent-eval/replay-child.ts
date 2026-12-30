@@ -177,7 +177,6 @@ async function runReplay(
     // `system` depends on the host's SDK, so both host sizes are pinned.
     ...(target.model === "pcc" ? {} : { contextWindow: target.contextWindow }),
     contextOutputReserve: target.outputReserve,
-    contextMaxRecentTurns: 4,
   });
   activeWindow = target.contextWindow;
   const before = payloads.length;

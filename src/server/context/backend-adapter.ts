@@ -1,4 +1,4 @@
-import type { OpenAIMessage } from "../openai/index.js";
+import { type OpenAIMessage, messageText } from "../openai/index.js";
 
 export function translateMessagesForFm(messages: OpenAIMessage[]): {
   instructions?: string;
@@ -6,7 +6,7 @@ export function translateMessagesForFm(messages: OpenAIMessage[]): {
 } {
   const system = messages
     .filter((message) => message.role === "system")
-    .map((message) => text(message))
+    .map((message) => renderMessageBody(message))
     .filter(Boolean);
   const conversation = messages.filter((message) => message.role !== "system");
   const last = conversation.at(-1);
@@ -14,12 +14,12 @@ export function translateMessagesForFm(messages: OpenAIMessage[]): {
   const history = conversation
     .slice(0, -1)
     .map((message) => {
-      const body = text(message);
+      const body = renderMessageBody(message);
       if (message.role === "tool") return `Tool result: ${body}`;
       return `${message.role}: ${body}`;
     })
     .join("\n");
-  const final = text(last);
+  const final = renderMessageBody(last);
   return {
     instructions:
       [...system, history ? `Conversation so far:\n${history}` : ""].filter(Boolean).join("\n\n") ||
@@ -28,16 +28,12 @@ export function translateMessagesForFm(messages: OpenAIMessage[]): {
   };
 }
 
-function text(message: OpenAIMessage): string {
-  if (typeof message.content === "string") return message.content;
-  if (Array.isArray(message.content))
-    return message.content
-      .filter((part) => part.type === "text")
-      .map((part) => part.text)
-      .join("");
-  if (message.tool_calls?.length)
-    return `Assistant called tool(s): ${message.tool_calls.map((call) => `${call.function.name}(${call.function.arguments})`).join(", ")}`;
-  return "";
+/** Message text plus any tool calls; clients may send both in one message. */
+export function renderMessageBody(message: OpenAIMessage): string {
+  const calls = message.tool_calls?.length
+    ? `Assistant called tool(s): ${message.tool_calls.map((call) => `${call.function.name}(${call.function.arguments})`).join(", ")}`
+    : "";
+  return [messageText(message), calls].filter(Boolean).join("\n");
 }
 
 /**
