@@ -25,7 +25,7 @@ interface ReplayRow {
   rawTokens: number;
   baseline: { status: number; promptTokens: number };
   outcome: string;
-  gap?: { kind: string; reason: string };
+  gap?: { kind: string; reason: string; facts?: string[] };
   firstPromptTokens: number;
   peakCallTokens: number;
   reductionPct: number;
@@ -86,9 +86,13 @@ function scorecard(report: ReplayReport): string {
     if (entries.length > 0) sections.push("", title, ...entries.map((entry) => `  ${entry}`));
   };
   list(
-    "Documented gaps (virtualize cannot serve the case on this window)",
+    "Documented gaps (virtualize cannot fully serve the case on this window)",
     report.rows.flatMap((row) =>
-      row.gap ? [`${row.target}/${row.id}: ${row.gap.kind} — ${row.gap.reason}`] : [],
+      row.gap
+        ? [
+            `${row.target}/${row.id}: ${row.gap.kind} ${JSON.stringify(row.gap.facts ?? [])} — ${row.gap.reason}`,
+          ]
+        : [],
     ),
   );
   list(
@@ -137,6 +141,7 @@ describe("agent context replay", () => {
       "system-4k",
       "system-8k",
       "pcc-32k",
+      "pcc-32k-4t",
     ]);
     expect(report.failures).toEqual([]);
   }, 300_000);

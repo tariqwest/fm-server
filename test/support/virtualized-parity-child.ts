@@ -104,7 +104,7 @@ function makeApp(
     inference,
     contextCacheDir,
     contextWindow: 4096,
-    contextOutputReserve: 10,
+    contextOutputReserve: 64,
     mcpClients: mcpClients as never,
   });
   return { app, contextCacheDir };

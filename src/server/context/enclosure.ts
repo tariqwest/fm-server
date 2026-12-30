@@ -1,5 +1,6 @@
 import type { OpenAITool } from "../openai/index.js";
 import { type InspectRequest, MAX_INSPECT_CHARS, inspectArtifact } from "./inspect.js";
+import { excerptForQuery } from "./preprocessors.js";
 import { DEFAULT_CONTEXT_SESSION_ID } from "./session-id.js";
 import type { ContextStore } from "./store.js";
 
@@ -35,11 +36,6 @@ export class BoundaryEnclosure {
     private readonly store: ContextStore,
     private readonly sessionId = DEFAULT_CONTEXT_SESSION_ID,
   ) {}
-
-  /** False while a session has nothing the retrieval tools could return. */
-  hasContent(): boolean {
-    return this.store.hasContent(this.sessionId);
-  }
 
   definitions(): OpenAITool[] {
     return [
@@ -127,7 +123,7 @@ export class BoundaryEnclosure {
       text: JSON.stringify(
         hits.map(({ id, body, score }) => ({
           id,
-          body: body.slice(0, limit),
+          body: body.length > limit ? excerptForQuery(body, query, limit) : body,
           score,
           ...(body.length > limit ? { truncated: true } : {}),
         })),

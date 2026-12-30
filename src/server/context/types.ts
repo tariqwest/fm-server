@@ -6,7 +6,8 @@ export type ContextCompressionMode = "off" | "lite" | "filler" | "ccr";
 export interface ContextEngineConfig {
   contextWindow: number;
   outputReserve: number;
-  maxRecentTurns: number;
+  /** Explicit cap on retained turns; unset leaves the token budget in charge. */
+  maxRecentTurns?: number;
   cacheDir: string;
   maxRamMb: number;
   maxDiskMb: number;

@@ -31,6 +31,7 @@ export type FailureKind =
   | "guardrail block"
   | "refusal"
   | "hop limit"
+  | "repeated retrieval"
   | "cut-off tool call"
   | "malformed tool call"
   | "no final answer"
@@ -55,6 +56,7 @@ export function classifyFailure(
     return last ? "overflow after a reply" : "overflow before any model call";
   }
   if (/exceeded the hop limit/.test(error ?? "")) return "hop limit";
+  if (/kept repeating an internal retrieval/.test(error ?? "")) return "repeated retrieval";
   if (/guardrail/i.test(`${error ?? ""} ${last?.error ?? ""}`)) return "guardrail block";
   if (refusal !== undefined) return "refusal";
   const reply = last?.reply.trim() ?? "";

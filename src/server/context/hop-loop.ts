@@ -41,6 +41,15 @@ export class HopLimitError extends Error {
   }
 }
 
+/** The model asked for the same stored text again after being told to answer. */
+export class RepeatedRetrievalError extends HopLimitError {
+  constructor(hops: number) {
+    super(hops);
+    this.message = "The model kept repeating an internal retrieval instead of answering.";
+    this.name = "RepeatedRetrievalError";
+  }
+}
+
 export class HopBudgetError extends Error {
   readonly tokens: number;
   readonly budget: number;
@@ -94,14 +103,23 @@ export function partitionToolCalls(calls: ParsedToolCall[] | null): {
   return { internal, external };
 }
 
-function buildHopFollowupPrompt(userPrompt: string, results: string[]): string {
+const FOLLOWUP_CLOSING =
+  "Answer the user's question using the conversation and these results. A result from an earlier turn may be out of date; where it disagrees with the conversation, the conversation is right. If spilled context is still required, call ccr_inspect or memory_search again. Do not mention internal retrieval tools in the final answer.";
+const FINAL_CLOSING =
+  "Everything these calls can return is already above. Answer the user's question now, using the conversation and the results. A result from an earlier turn may be out of date; where it disagrees with the conversation, the conversation is right. Do not call ccr_inspect or memory_search, and do not mention them in the answer.";
+
+function buildHopFollowupPrompt(
+  userPrompt: string,
+  results: string[],
+  closing = FOLLOWUP_CLOSING,
+): string {
   return [
     `The user asked: ${userPrompt}`,
     "",
     "Internal retrieval results:",
     ...results,
     "",
-    "Answer the user's question using these results. If spilled context is still required, call ccr_inspect or memory_search again. Do not mention internal retrieval tools in the final answer.",
+    closing,
   ].join("\n");
 }
 
@@ -138,6 +156,23 @@ const renderOlder = ({ name, result }: ExecutedInternalCall) =>
   `${name}: ${result.text}${result.notice ? `\n[Partial: ${result.source}]` : ""}`;
 const renderStub = ({ name, result }: ExecutedInternalCall) =>
   `${name}: [Removed to make room: ${result.source}. Call again to re-read it.]`;
+const renderRepeat = ({ name, result }: ExecutedInternalCall) =>
+  `${name}: [Repeated call. Its result (${result.source}) is already above.]`;
+
+/** How one retrieval appears in the latest follow-up. */
+interface ShownResult {
+  call: ExecutedInternalCall;
+  /** Differs from `call` when the text was shortened to fit. */
+  rendered: ExecutedInternalCall;
+  stub: boolean;
+}
+
+/** Compares what came back, so cosmetic argument changes still count as a repeat. */
+function sameResult(left: ExecutedInternalCall, right: ExecutedInternalCall): boolean {
+  const [a, b] = [left.result, right.result];
+  if (left.name !== right.name || a.text !== b.text) return false;
+  return a.source === b.source || (a.ids.length > 0 && a.ids.join() === b.ids.join());
+}
 
 /**
  * Fit retrieval results into the input budget, newest first: older results
@@ -148,45 +183,52 @@ async function fitHopFollowupPrompt(options: {
   userPrompt: string;
   older: ExecutedInternalCall[];
   newest: ExecutedInternalCall[];
+  /** Entries of `older` that were asked for again. */
+  repeated: ExecutedInternalCall[];
   shorten: (maxChars: number) => ExecutedInternalCall[];
   inputBudget?: number;
   countTokens?: (prompt: string) => Promise<number>;
   oversized?: "trim" | "throw";
-}): Promise<string> {
-  const { userPrompt, older, newest, shorten, countTokens } = options;
-  const full = buildHopFollowupPrompt(userPrompt, [
-    ...older.map(renderOlder),
-    ...newest.map(renderNewest),
-  ]);
+}): Promise<{ prompt: string; shown: ShownResult[] }> {
+  const { userPrompt, older, newest, repeated, shorten, countTokens } = options;
+  const build = (stubs: number, rendered: ExecutedInternalCall[]) => ({
+    prompt: buildHopFollowupPrompt(userPrompt, [
+      ...older.slice(0, stubs).map(renderStub),
+      ...older.slice(stubs).map(renderOlder),
+      ...rendered.map(renderNewest),
+      // Only while the result is really there; a stub says how to get it back.
+      ...older
+        .slice(stubs)
+        .filter((call) => repeated.includes(call))
+        .map(renderRepeat),
+    ]),
+    shown: [
+      ...older.map((call, index) => ({ call, rendered: call, stub: index < stubs })),
+      ...newest.map((call, index) => ({ call, rendered: rendered[index] ?? call, stub: false })),
+    ],
+  });
+  const full = build(0, newest);
   if (options.inputBudget == null || !countTokens) return full;
   const budget = options.inputBudget;
-  const fullTokens = await countTokens(full);
+  const fullTokens = await countTokens(full.prompt);
   if (fullTokens <= budget) return full;
   if (options.oversized === "throw") throw new HopBudgetError(fullTokens, budget);
 
   for (let stubs = 1; stubs <= older.length; stubs += 1) {
-    const candidate = buildHopFollowupPrompt(userPrompt, [
-      ...older.slice(0, stubs).map(renderStub),
-      ...older.slice(stubs).map(renderOlder),
-      ...newest.map(renderNewest),
-    ]);
-    if ((await countTokens(candidate)) <= budget) return candidate;
+    const candidate = build(stubs, newest);
+    if ((await countTokens(candidate.prompt)) <= budget) return candidate;
   }
 
-  const shortened = (maxChars: number) =>
-    buildHopFollowupPrompt(userPrompt, [
-      ...older.map(renderStub),
-      ...shorten(maxChars).map(renderNewest),
-    ]);
+  const shortened = (maxChars: number) => build(older.length, shorten(maxChars));
   let best = shortened(MIN_RESULT_CHARS);
-  const minimumTokens = await countTokens(best);
+  const minimumTokens = await countTokens(best.prompt);
   if (minimumTokens > budget) throw new HopBudgetError(minimumTokens, budget);
   let low = MIN_RESULT_CHARS;
   let high = Math.max(...newest.map(({ result }) => result.text.length));
   while (high - low > RESULT_CHARS_STEP) {
     const middle = Math.floor((low + high) / 2);
     const candidate = shortened(middle);
-    if ((await countTokens(candidate)) <= budget) {
+    if ((await countTokens(candidate.prompt)) <= budget) {
       best = candidate;
       low = middle;
     } else {
@@ -205,6 +247,14 @@ export async function resolveVirtualizeHops(options: {
   onHop?: (hop: number) => Promise<void> | void;
   inputBudget?: number;
   countTokens?: (prompt: string) => Promise<number>;
+  /**
+   * Used once the model only repeats itself: the same conversation without the
+   * retrieval tools, so that answering is the only thing left to do.
+   */
+  final?: {
+    infer: (prompt: string) => Promise<HopInferenceResult>;
+    countTokens?: (prompt: string) => Promise<number>;
+  };
   /** `throw` lets a caller with another route avoid answering from partial results. */
   oversized?: "trim" | "throw";
 }): Promise<{
@@ -220,9 +270,12 @@ export async function resolveVirtualizeHops(options: {
   let finishReason = options.initial.finishReason;
   let usage = options.initial.usage;
   let hops = 0;
-  const executed: ExecutedInternalCall[] = [];
+  let executed: ExecutedInternalCall[] = [];
+  let shown: ShownResult[] = [];
   let prompt = options.prompt;
   let retried = false;
+  let answering = false;
+  let { infer, countTokens } = options;
 
   while (true) {
     const calls =
@@ -233,13 +286,13 @@ export async function resolveVirtualizeHops(options: {
       const correction = `${prompt}\n\nYour previous reply was not usable: ${unusable}. Reply again. To call a function, send only the complete tool_calls JSON with every bracket closed. Otherwise answer in plain text.`;
       const fits =
         options.inputBudget == null ||
-        !options.countTokens ||
-        (await options.countTokens(correction)) <= options.inputBudget;
+        !countTokens ||
+        (await countTokens(correction)) <= options.inputBudget;
       if (retried || !fits) {
         throw new UnusableReplyError(`${unusable}${retried ? ", also after one retry" : ""}`);
       }
       retried = true;
-      const retry = await options.infer(correction);
+      const retry = await infer(correction);
       content = retry.content;
       finishReason = retry.finishReason;
       usage = addUsage(usage, retry.usage);
@@ -269,15 +322,26 @@ export async function resolveVirtualizeHops(options: {
       };
     }
 
+    if (answering) throw new RepeatedRetrievalError(hops);
+
     const callsLeft = Math.max(0, options.maxInternalHops - hops - 1);
-    const retrieve = (maxChars?: number) =>
-      internal.map(({ name, argumentsString: args }) => ({
-        name,
-        result: options.enclosure.retrieve(name, args, { maxChars, callsLeft }),
-      }));
+    const retrieve = ({ name, argumentsString: args }: ParsedToolCall, maxChars?: number) => ({
+      name,
+      result: options.enclosure.retrieve(name, args, { maxChars, callsLeft }),
+    });
     // Runs before the cap check so a caller watching the enclosure also learns
     // which artifacts the refused call asked for.
-    const newest = retrieve();
+    const requested = internal.map((call) => ({ call, retrieved: retrieve(call) }));
+    // A stub invites the model to ask again, so only results still shown count.
+    const visible = shown.filter((entry) => !entry.stub).map((entry) => entry.call);
+    const fresh = requested.filter(
+      ({ retrieved }, index) =>
+        !visible.some((call) => sameResult(call, retrieved)) &&
+        !requested.slice(0, index).some((earlier) => sameResult(earlier.retrieved, retrieved)),
+    );
+    const repeated = visible.filter((call) =>
+      requested.some(({ retrieved }) => sameResult(call, retrieved)),
+    );
 
     if (hops >= options.maxInternalHops) {
       throw new HopLimitError(options.maxInternalHops);
@@ -285,17 +349,37 @@ export async function resolveVirtualizeHops(options: {
 
     hops += 1;
     await options.onHop?.(hops);
-    prompt = await fitHopFollowupPrompt({
-      userPrompt: options.prompt,
-      older: executed,
-      newest,
-      shorten: retrieve,
-      inputBudget: options.inputBudget,
-      countTokens: options.countTokens,
-      oversized: options.oversized,
-    });
-    executed.push(...newest);
-    const followup = await options.infer(prompt);
+    if (fresh.length === 0) {
+      answering = true;
+      if (options.final) ({ infer, countTokens } = options.final);
+      const results = shown.map(({ rendered, stub }) =>
+        stub ? `${rendered.name}: [Not shown: ${rendered.result.source}]` : renderOlder(rendered),
+      );
+      prompt = buildHopFollowupPrompt(
+        options.prompt,
+        [...results, ...repeated.map(renderRepeat)],
+        FINAL_CLOSING,
+      );
+      const tokens = options.inputBudget == null ? 0 : ((await countTokens?.(prompt)) ?? 0);
+      if (options.inputBudget != null && tokens > options.inputBudget) {
+        throw new HopBudgetError(tokens, options.inputBudget);
+      }
+    } else {
+      const newest = fresh.map(({ retrieved }) => retrieved);
+      executed = executed.filter((older) => !newest.some((call) => sameResult(call, older)));
+      ({ prompt, shown } = await fitHopFollowupPrompt({
+        userPrompt: options.prompt,
+        older: executed,
+        newest,
+        repeated,
+        shorten: (maxChars) => fresh.map(({ call }) => retrieve(call, maxChars)),
+        inputBudget: options.inputBudget,
+        countTokens,
+        oversized: options.oversized,
+      }));
+      executed.push(...newest);
+    }
+    const followup = await infer(prompt);
     content = followup.content;
     finishReason = followup.finishReason;
     usage = addUsage(usage, followup.usage);

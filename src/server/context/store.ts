@@ -8,6 +8,11 @@ import type { ContextEngineConfig } from "./types.js";
 
 const LEGACY_SESSION_ID = "legacy";
 
+/** Content-addressed id that `put` assigns to a body. */
+export function artifactIdFor(body: string): string {
+  return createHash("sha256").update(body).digest("hex");
+}
+
 export class ContextStore {
   private readonly db: Database.Database;
   private readonly memory: LRUCache<string, string>;
@@ -28,7 +33,7 @@ export class ContextStore {
   }
 
   put(body: string, kind = "turn", sessionId = DEFAULT_CONTEXT_SESSION_ID): string {
-    const id = createHash("sha256").update(body).digest("hex");
+    const id = artifactIdFor(body);
     const path = join(this.blobsDir, id);
     if (!this.memory.has(id)) this.memory.set(id, body);
     writeFileSync(path, body);
@@ -78,11 +83,12 @@ export class ContextStore {
       .run(sessionId, id);
   }
 
-  /** True once the session has stored any turn or tool output. */
-  hasContent(sessionId = DEFAULT_CONTEXT_SESSION_ID): boolean {
-    return Boolean(
-      this.db.prepare("SELECT 1 FROM blobs WHERE session_id = ? LIMIT 1").get(sessionId),
-    );
+  /** Ids of every stored turn and tool output, without the lists that point at them. */
+  listContentIds(sessionId = DEFAULT_CONTEXT_SESSION_ID): string[] {
+    const rows = this.db
+      .prepare("SELECT id FROM blobs WHERE session_id = ? AND kind != 'pointer'")
+      .all(sessionId) as Array<{ id: string }>;
+    return rows.map((row) => row.id);
   }
 
   listArtifactIds(sessionId = DEFAULT_CONTEXT_SESSION_ID): string[] {

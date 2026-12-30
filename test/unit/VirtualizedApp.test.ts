@@ -4,11 +4,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InferenceService } from "../../src/server/sdk/InferenceService.js";
 
+const sentChars: number[] = [];
+
 mock.module("fm-serve-anywhere", () => ({
   countTokens: async (text: string, options?: { instructions?: string }) => ({
     count: text.length + (options?.instructions?.length ?? 0),
   }),
-  respond: async () => ({ text: "virtualized answer" }),
+  respond: async (prompt: string, options?: { instructions?: string }) => {
+    sentChars.push(prompt.length + (options?.instructions?.length ?? 0));
+    return { text: "virtualized answer" };
+  },
   getQuotaUsage: async () => [],
   fmServeAvailable: async () => [],
 }));
@@ -151,6 +156,40 @@ describe("virtualized chat route", () => {
       const pccResponse = await request(app, "pcc", payload);
       expect(pccResponse.status).toBe(200);
       expect((await pccResponse.json()).model).toBe("pcc");
+    } finally {
+      closeAppContext(app);
+    }
+  });
+
+  test("sheds old turns to fit, and rejects before inference when the minimum cannot", async () => {
+    const app = makeApp({ contextWindow: 6000 });
+    const history = Array.from({ length: 20 }, (_, index) => ({
+      role: index % 2 === 0 ? "user" : "assistant",
+      content: `turn ${index} ${"detail ".repeat(100)}`,
+    }));
+    const send = (content: string) =>
+      app.request("/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "system",
+          messages: [...history, { role: "user", content }],
+          x_context_strategy: "virtualize",
+        }),
+      });
+    try {
+      sentChars.length = 0;
+      expect((await send("What next?")).status).toBe(200);
+      expect(sentChars).toHaveLength(1);
+      expect(sentChars[0]).toBeLessThanOrEqual(5990);
+
+      sentChars.length = 0;
+      const rejected = await send("y".repeat(6000));
+      expect(rejected.status).toBe(400);
+      expect((await rejected.json()).error.message).toMatch(
+        /^Request context exceeds the virtualized input budget \(\d+ tokens\)\.$/,
+      );
+      expect(sentChars).toHaveLength(0);
     } finally {
       closeAppContext(app);
     }

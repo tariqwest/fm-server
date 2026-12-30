@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InferenceService } from "../../src/server/sdk/InferenceService.js";
 
-type Script = "inspect-then-answer" | "always-inspect" | "mixed-tools" | "plain";
+type Script = "inspect-then-answer" | "always-inspect" | "always-new" | "mixed-tools" | "plain" | "long";
 
 let script: Script = "plain";
 const respondCalls: Array<{ prompt: string; instructions?: string }> = [];
@@ -72,7 +72,9 @@ mock.module("fm-serve-anywhere", () => ({
     const id = artifactId(payload) ?? "0".repeat(64);
     const finish = async () => {
       if (script === "always-inspect") return inspectCall(id);
+      if (script === "always-new") return inspectCall(String(respondCalls.length).repeat(64));
       if (script === "mixed-tools") return mixedCall(id);
+      if (script === "long") return "x".repeat(4 * 600);
       if (script === "inspect-then-answer") {
         if (prompt.includes("Internal retrieval results:")) return "hop recovered answer";
         return inspectCall(id);
@@ -120,12 +122,18 @@ function countedTokens(call: { prompt: string; instructions?: string }): number 
 }
 
 const HISTORY = [
-  { role: "user", content: "Store the warehouse code WH-4417 for later." },
+  // Too long to repeat in full once evicted, so retrieval stays on offer.
+  {
+    role: "user",
+    content: `Store the warehouse code WH-4417 for later. ${"It is on the blue folder. ".repeat(200)}`,
+  },
   { role: "assistant", content: "Recorded the warehouse code." },
   { role: "user", content: "Unrelated filler about pallets and manifests. ".repeat(20) },
   { role: "assistant", content: "Acknowledged filler." },
   { role: "user", content: "What warehouse code did I give you?" },
 ];
+
+const HELLO = [{ role: "user", content: "hello" }];
 
 const READ_FILE_TOOL = {
   type: "function" as const,
@@ -298,7 +306,7 @@ test("hop follow-ups fit a 32k window minus reserve", async () => {
 });
 
 test("hop cap returns a structured 500 instead of looping", async () => {
-  script = "always-inspect";
+  script = "always-new";
   respondCalls.length = 0;
   const { app, contextCacheDir } = makeApp(2);
   try {
@@ -317,6 +325,80 @@ test("hop cap returns a structured 500 instead of looping", async () => {
     expect(body.error.message).toContain("hop limit");
     expect(JSON.stringify(body)).not.toContain("ccr_inspect");
     expect(respondCalls.length).toBe(3);
+  } finally {
+    closeAppContext(app);
+    rmSync(contextCacheDir, { recursive: true, force: true });
+  }
+});
+
+for (const stream of [false, true]) {
+  test(`a repeated retrieval gets one final request without the tools, stream=${stream}`, async () => {
+    script = "always-inspect";
+    respondCalls.length = 0;
+    const { app, contextCacheDir } = makeApp();
+    try {
+      const response = await app.request("/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "system",
+          messages: HISTORY,
+          tools: [READ_FILE_TOOL],
+          stream,
+          x_context_strategy: "virtualize",
+        }),
+      });
+      const wire = await response.text();
+      expect(response.status).toBe(stream ? 200 : 500);
+      expect(wire).toContain("kept repeating an internal retrieval");
+      expect(wire).not.toContain("ccr_inspect");
+
+      expect(respondCalls).toHaveLength(3);
+      const [first, , last] = respondCalls;
+      expect(first?.instructions).toContain('"name": "ccr_inspect"');
+      expect(last?.instructions).not.toMatch(/ccr_inspect|memory_search/);
+      expect(last?.instructions).toContain('"name": "read_file"');
+      expect(last?.prompt).toContain("[Repeated call. Its result");
+      expect(last?.prompt).toContain("Answer the user's question now");
+    } finally {
+      closeAppContext(app);
+      rmSync(contextCacheDir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("the output reserve is passed as maxTokens when the request sets none", async () => {
+  script = "long";
+  respondCalls.length = 0;
+  const { app, contextCacheDir } = makeApp(4, { contextOutputReserve: 512 });
+  try {
+    const body = await (
+      await app.request("/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "system",
+          messages: HELLO,
+          x_context_strategy: "virtualize",
+        }),
+      })
+    ).json();
+    expect(body.choices[0].finish_reason).toBe("length");
+
+    // A client max_tokens can be larger than the reserve, so 600 tokens stop.
+    const capped = await (
+      await app.request("/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "system",
+          messages: HELLO,
+          max_tokens: 700,
+          x_context_strategy: "virtualize",
+        }),
+      })
+    ).json();
+    expect(capped.choices[0].finish_reason).toBe("stop");
   } finally {
     closeAppContext(app);
     rmSync(contextCacheDir, { recursive: true, force: true });
