@@ -21,8 +21,11 @@ import {
   LIVE_SCENARIOS,
 } from "./scenarios.js";
 
-/** Default cap for `pcc`: half of the roughly 140 prompts a day it allows. */
-export const PCC_REQUEST_CAP = 70;
+/**
+ * Default cap for `pcc`. Its daily allowance is unpublished and may be as low as
+ * about 45 prompts, so one run must not be able to use all of it.
+ */
+export const PCC_REQUEST_CAP = 40;
 
 /** Rate-limited requests are not retried on `pcc`: each retry spends quota. */
 export function maxRateLimitRetries(model: unknown): number {
@@ -50,14 +53,20 @@ const AGENT_MODES: AgentMode[] = [
   { strategy: "virtualize", compression: "ccr" },
 ];
 
-/** Small enough that its worst case stays under PCC_REQUEST_CAP. */
+/**
+ * The rows worth spending scarce quota on, most informative first, because the
+ * cap can stop the run before the last one. Virtualize goes before its
+ * comparison row, and the context suite before the agent loop: its worst case
+ * leaves the agent loop more than half of the default cap.
+ */
 const CORE = {
-  contextCases: ["multi-hop-red-key", "aggregation-vendors", "exact-quote-incident"],
-  contextModes: ["off", "virtualize"] as ContextMode[],
+  contextCases: ["aggregation-vendors", "multi-hop-red-key", "exact-quote-incident"],
+  contextModes: ["virtualize", "off"] as ContextMode[],
   scenarios: ["decisive-diff-hunk"],
-  agentModes: AGENT_MODES.filter(
-    (mode) => mode.compression === "lite" || mode.strategy === "virtualize",
-  ),
+  agentModes: [
+    { strategy: "virtualize", compression: "ccr" },
+    { strategy: "compact", compression: "lite" },
+  ] as AgentMode[],
 };
 
 export interface EvalSelection {
@@ -81,8 +90,11 @@ export function selectEvals(
     throw new Error(`FM_SERVER_EVAL_SET must be 'core' or 'full', got '${set}'`);
   }
   const only = env.FM_SERVER_EVAL_CASE;
-  const pick = <T extends { id: string }>(items: T[], core: string[]): T[] =>
-    items.filter((item) => (only ? item.id === only : set === "full" || core.includes(item.id)));
+  const pick = <T extends { id: string }>(items: T[], core: string[]): T[] => {
+    if (only) return items.filter((item) => item.id === only);
+    if (set === "full") return items;
+    return core.flatMap((id) => items.filter((item) => item.id === id));
+  };
   const selection: EvalSelection = {
     set,
     contextCases: pick(CONTEXT_SUITE, CORE.contextCases),
@@ -168,7 +180,9 @@ export function describePlan(
     line("agent loop", plan.agent),
     line("both", plan.total),
     Number.isFinite(cap)
-      ? `  The run stops after ${cap} requests (FM_SERVER_EVAL_MAX_REQUESTS).`
+      ? `  The run stops after ${cap} requests (FM_SERVER_EVAL_MAX_REQUESTS).${
+          plan.total.worst > cap ? " The last rows may not run." : ""
+        }`
       : "  No request cap (set FM_SERVER_EVAL_MAX_REQUESTS to add one).",
   ].join("\n");
 }
@@ -178,6 +192,8 @@ export function describePlan(
 export interface RequestBudget {
   cap: number;
   sent: number;
+  /** True once a request was refused, which cuts the current row short. */
+  refused: boolean;
   /** Every request sent, in order, with the model's unmodified reply. */
   calls: ModelCall[];
 }
@@ -195,6 +211,7 @@ export function enforceBudget(
   const { respond, stream } = adapter;
   const spend = () => {
     if (budget.sent >= budget.cap) {
+      budget.refused = true;
       throw new Error(`Evaluation request cap of ${budget.cap} reached; request not sent`);
     }
     budget.sent += 1;
@@ -245,12 +262,31 @@ export function budgetStopReason(budget: RequestBudget): string | undefined {
   return budget.sent >= budget.cap ? `the ${budget.cap}-request cap was used up` : undefined;
 }
 
+/**
+ * State plainly which rows a stopped run covers. An interrupted row used some
+ * requests but was not scored, so it must not be read as a failure.
+ */
+export function describePartialRun(
+  reason: string,
+  rows: string[],
+  finished: string[],
+  interrupted?: string,
+): string {
+  const notRun = rows.filter((row) => row !== interrupted && !finished.includes(row));
+  return [
+    `PARTIAL RESULTS: ${reason}. Scores cover only the finished rows.`,
+    `  finished (${finished.length} of ${rows.length}): ${finished.join(", ") || "none"}`,
+    `  interrupted, not scored: ${interrupted ?? "none"}`,
+    `  not run: ${notRun.join(", ") || "none"}`,
+  ].join("\n");
+}
+
 let shared: RequestBudget | undefined;
 
 /** One budget per process, so both scorecards in a run share the cap. */
 export function sharedBudget(cap: number): RequestBudget {
   if (!shared) {
-    shared = { cap, sent: 0, calls: [] };
+    shared = { cap, sent: 0, refused: false, calls: [] };
     enforceBudget(shared);
   }
   return shared;

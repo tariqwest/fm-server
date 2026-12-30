@@ -27,11 +27,12 @@ import type { InferenceService } from "../../src/server/sdk/InferenceService.js"
 import { emptyReplyNote, postChat } from "../support/agent-eval/chat-client.js";
 import {
   describeModelQuota,
+  interruptionReason,
   liveStopReason,
   resolveLiveTarget,
 } from "../support/agent-eval/diagnostics.js";
 import { describeFailure } from "../support/agent-eval/failure-record.js";
-import type { ContextMode } from "../support/agent-eval/request-budget.js";
+import { type ContextMode, describePartialRun } from "../support/agent-eval/request-budget.js";
 import { type ContextCase, scoreAnswer } from "../support/context-suite.js";
 
 const MAX_RECENT_TURNS = 2;
@@ -115,6 +116,9 @@ evalDescribe("context suite — live scorecard", () => {
     const gapNotes: string[] = [];
     const resolvedGaps: string[] = [];
     const virtualizeFailures: string[] = [];
+    const rows = contextCases.flatMap((item) => contextModes.map((mode) => `${item.id}/${mode}`));
+    const finished: string[] = [];
+    let interrupted: string | undefined;
     let stopped: string | undefined;
 
     for (const testCase of contextCases) {
@@ -134,6 +138,15 @@ evalDescribe("context suite — live scorecard", () => {
           result = await runMode(testCase, mode);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
+          stopped = await interruptionReason(live);
+          if (stopped) {
+            interrupted = `${testCase.id}/${mode}`;
+            const calls = live.budget.calls.slice(firstCall);
+            print(`${testCase.id.padEnd(29)} ${mode.padEnd(10)}  interrupted, not scored`);
+            console.log(describeFailure(interrupted, calls, message));
+            break;
+          }
+          finished.push(`${testCase.id}/${mode}`);
           errors.push(`${testCase.id}/${mode}: ${message}`);
           recordFailure(message);
           print(
@@ -150,6 +163,7 @@ evalDescribe("context suite — live scorecard", () => {
           continue;
         }
 
+        finished.push(`${testCase.id}/${mode}`);
         if (mode === "off") baselineTokens = result.promptTokens;
         const passed = scoreAnswer(testCase, result.answer);
         if (!passed) recordFailure();
@@ -191,7 +205,7 @@ evalDescribe("context suite — live scorecard", () => {
       }
       if (stopped) break;
     }
-    if (stopped) console.log(`\nStopped early: ${stopped}. Later rows were not run.`);
+    if (stopped) console.log(`\n${describePartialRun(stopped, rows, finished, interrupted)}`);
     const summary = [...totals.entries()].map(
       ([mode, total]) =>
         `${mode}: ${total.passed}/${total.runs} passed, avg ${Math.round(total.tokens / Math.max(1, total.runs))} prompt tokens${total.known > 0 ? `, ${total.known} known gap` : ""}`,

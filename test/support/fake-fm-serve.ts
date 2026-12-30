@@ -32,7 +32,7 @@ export function fakeReply(model: string): string {
   return `reply from ${model}`;
 }
 
-export function startFakeFmServe(): FakeFmServe {
+export function startFakeFmServe(reply: (model: string) => string = fakeReply): FakeFmServe {
   // Unix socket paths are capped near 104 bytes, so keep the names short.
   const dir = mkdtempSync(join(tmpdir(), "fake-fm-"));
   const socket = join(dir, "s");
@@ -61,7 +61,7 @@ export function startFakeFmServe(): FakeFmServe {
       const call = (await request.json()) as FakeFmServeCall;
       calls.push(call);
       if (failure) return Response.json({ error: { message: failure } }, { status: 500 });
-      const text = fakeReply(call.model);
+      const text = reply(call.model);
       if (!call.stream) return Response.json({ choices: [{ message: { content: text } }] });
       const events = text
         .split(/(?= )/)

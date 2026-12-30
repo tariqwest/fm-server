@@ -26,11 +26,12 @@
 import { describe, expect, test } from "bun:test";
 import {
   describeModelQuota,
+  interruptionReason,
   liveStopReason,
   resolveLiveTarget,
 } from "../support/agent-eval/diagnostics.js";
 import { describeFailure } from "../support/agent-eval/failure-record.js";
-import type { AgentMode } from "../support/agent-eval/request-budget.js";
+import { type AgentMode, describePartialRun } from "../support/agent-eval/request-budget.js";
 import {
   type AgentRunMetrics,
   gradeSeedWorkspace,
@@ -102,9 +103,15 @@ evalDescribe("agent loop — live context matrix", () => {
       string,
       { passed: number; checks: number; seed: number; answered: number; peak: number; runs: number }
     >();
-    let stopped: string | undefined;
+    const rows = scenarios.flatMap((item) =>
+      agentModes.map((mode) => `${item.id}/${modeLabel(mode)}`),
+    );
+    const finished: string[] = [];
+    let interrupted: string | undefined;
+    let stopped = await liveStopReason(live);
 
     for (const scenario of scenarios) {
+      if (stopped) break;
       const seed = summarizeGrade(await gradeSeedWorkspace(scenario)).passed;
       for (const mode of agentModes) {
         stopped ??= await liveStopReason(live);
@@ -120,6 +127,7 @@ evalDescribe("agent loop — live context matrix", () => {
           });
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
+          finished.push(label);
           errors.push(`${label}: ${message}`);
           print(
             [
@@ -141,6 +149,16 @@ evalDescribe("agent loop — live context matrix", () => {
           );
           continue;
         }
+
+        if (result.error) stopped = await interruptionReason(live);
+        if (stopped) {
+          interrupted = label;
+          const calls = live.budget.calls.slice(firstCall);
+          print(`${scenario.id.padEnd(24)} ${modeLabel(mode).padEnd(16)} interrupted, not scored`);
+          console.log(describeFailure(label, calls, result.error));
+          break;
+        }
+        finished.push(label);
 
         const summary = summarizeGrade(result.grade);
         const checks = result.grade?.checks ?? [];
@@ -211,7 +229,7 @@ evalDescribe("agent loop — live context matrix", () => {
       }
       if (stopped) break;
     }
-    if (stopped) console.log(`\nStopped early: ${stopped}. Later rows were not run.`);
+    if (stopped) console.log(`\n${describePartialRun(stopped, rows, finished, interrupted)}`);
 
     const summary = [...totals.entries()].map(
       ([mode, total]) =>

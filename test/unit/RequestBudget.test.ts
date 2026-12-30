@@ -1,10 +1,11 @@
-import { afterAll, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { FmServeInferenceService } from "../../src/server/fm-serve/FmServeInferenceService.js";
 import { classifyFailure, describeFailure } from "../support/agent-eval/failure-record.js";
 import {
   PCC_REQUEST_CAP,
   type RequestBudget,
   budgetStopReason,
+  describePartialRun,
   enforceBudget,
   planRequests,
   requestCap,
@@ -12,20 +13,27 @@ import {
 } from "../support/agent-eval/request-budget.js";
 import { runAgentScenario } from "../support/agent-eval/runner.js";
 import { scenarioById } from "../support/agent-eval/scenarios.js";
+import { type FakeFmServe, startFakeFmServe } from "../support/fake-fm-serve.js";
 
 describe("live evaluation request plan", () => {
-  test("the default pcc set fits its cap even in the worst case", () => {
+  test("the default pcc run spends its cap on the most informative rows first", () => {
     const selection = selectEvals("pcc", {});
     const plan = planRequests("pcc", selection);
 
     expect(selection.set).toBe("core");
-    expect(selection.contextCases.map((item) => item.id)).toContain("aggregation-vendors");
+    expect(selection.contextCases[0]?.id).toBe("aggregation-vendors");
+    expect(selection.contextModes[0]).toBe("virtualize");
+    expect(selection.agentModes[0]?.strategy).toBe("virtualize");
     expect(plan).toEqual({
       context: { expected: 9, worst: 18 },
       agent: { expected: 12, worst: 48 },
       total: { expected: 21, worst: 66 },
     });
-    expect(plan.total.worst).toBeLessThanOrEqual(requestCap("pcc", {}));
+    const cap = requestCap("pcc", {});
+    expect(cap).toBe(40);
+    expect(plan.total.expected).toBeLessThan(cap);
+    // Even a worst-case context suite leaves the agent loop half of the cap.
+    expect(cap - plan.context.worst).toBeGreaterThanOrEqual(cap / 2);
   });
 
   test("the full pcc matrix is far over the cap", () => {
@@ -78,7 +86,7 @@ describe("live evaluation request cap", () => {
         yield { kind: "done", usage: { promptTokens: 6 } };
       },
     } as unknown as Pick<typeof FmServeInferenceService, "respond" | "stream">;
-    const budget: RequestBudget = { cap: 2, sent: 0, calls: [] };
+    const budget: RequestBudget = { cap: 2, sent: 0, refused: false, calls: [] };
     const drain = async () => {
       for await (const _ of adapter.stream("p", undefined, "pcc")) {
         // Drain the stream.
@@ -90,9 +98,11 @@ describe("live evaluation request cap", () => {
     expect(budgetStopReason(budget)).toBeUndefined();
     await drain();
     expect(budgetStopReason(budget)).toContain("2-request cap");
+    expect(budget.refused).toBe(false);
 
     await expect(adapter.respond("p", undefined, "pcc")).rejects.toThrow("cap of 2 reached");
     await expect(drain()).rejects.toThrow("cap of 2 reached");
+    expect(budget.refused).toBe(true);
     expect({ reached, sent: budget.sent }).toEqual({ reached: 2, sent: 2 });
 
     expect(budget.calls).toEqual([
@@ -102,6 +112,19 @@ describe("live evaluation request cap", () => {
 
     restore();
     expect(adapter.respond as unknown).toBe(respond);
+  });
+});
+
+describe("partial run report", () => {
+  test("separates finished, interrupted, and unrun rows", () => {
+    expect(describePartialRun("the 5-request cap was used up", ["a", "b", "c"], ["a"], "b")).toBe(
+      [
+        "PARTIAL RESULTS: the 5-request cap was used up. Scores cover only the finished rows.",
+        "  finished (1 of 3): a",
+        "  interrupted, not scored: b",
+        "  not run: c",
+      ].join("\n"),
+    );
   });
 });
 
@@ -118,6 +141,8 @@ describe("virtualize failure records", () => {
     );
     expect(classifyFailure([{ reply: "call" }], rejected)).toBe("overflow after a reply");
     expect(classifyFailure([{ reply: cutOff }])).toBe("cut-off tool call");
+    const toolCall = `${cutOff}x\\"}"}}]}`;
+    expect(classifyFailure([{ reply: toolCall }])).toBe("no final answer");
     expect(classifyFailure([{ reply: " " }])).toBe("empty reply");
     expect(classifyFailure([{ reply: "Meridian, 3" }])).toBe("wrong answer");
     expect(classifyFailure([{ reply: "", error: "socket closed" }], "socket closed")).toBe(
@@ -134,7 +159,18 @@ describe("virtualize failure records", () => {
 
 describe("agent loop request use", () => {
   const respond = spyOn(FmServeInferenceService, "respond");
-  afterAll(() => respond.mockRestore());
+  // Budgeting shells out to `fm count-tokens`; use the fake one on PATH.
+  const realPath = process.env.PATH;
+  let backend: FakeFmServe;
+  beforeAll(() => {
+    backend = startFakeFmServe();
+    process.env.PATH = backend.env.PATH;
+  });
+  afterAll(() => {
+    respond.mockRestore();
+    backend.stop();
+    process.env.PATH = realPath;
+  });
 
   test("a model that answers at once costs one request per phase", async () => {
     respond.mockResolvedValue({

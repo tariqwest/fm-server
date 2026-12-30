@@ -23,22 +23,25 @@ export type FailureKind =
   | "overflow in a model call"
   | "overflow after a reply"
   | "cut-off tool call"
+  | "no final answer"
   | "empty reply"
   | "wrong answer"
+  | "interrupted"
   | "other error";
 
 /** Only the last call decides the kind: earlier ones led to another request. */
 export function classifyFailure(calls: ModelCall[], error?: string): FailureKind {
+  if (/request cap of \d+ reached/.test(error ?? "")) return "interrupted";
   const last = calls.at(-1);
   if (isContextOverflow(last?.error)) return "overflow in a model call";
   if (isContextOverflow(error)) {
     return last ? "overflow after a reply" : "overflow before any model call";
   }
   const reply = last?.reply.trim() ?? "";
-  if (reply.includes('"tool_calls"') && !ToolCallHandler.detectToolCall(reply)) {
-    return "cut-off tool call";
-  }
+  const toolCall = ToolCallHandler.detectToolCall(reply);
+  if (reply.includes('"tool_calls"') && !toolCall) return "cut-off tool call";
   if (error || last?.error || !last) return "other error";
+  if (toolCall) return "no final answer";
   return reply === "" ? "empty reply" : "wrong answer";
 }
 
