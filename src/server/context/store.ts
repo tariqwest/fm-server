@@ -38,7 +38,7 @@ export class ContextStore {
     this.db
       .prepare("INSERT OR REPLACE INTO blobs (id, bytes, created_at, kind) VALUES (?, ?, ?, ?)")
       .run(id, Buffer.byteLength(body), Date.now(), kind);
-    if (kind === "turn") {
+    if (kind === "turn" || kind === "tool-output") {
       this.db.prepare("DELETE FROM turn_fts WHERE id = ?").run(id);
       this.db.prepare("INSERT INTO turn_fts (id, body) VALUES (?, ?)").run(id, body);
     }

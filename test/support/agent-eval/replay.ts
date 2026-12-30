@@ -144,10 +144,16 @@ function specRecentCase(): ReplayCase {
     id: "spec-recent",
     title: "Retry spec in the recent window",
     purpose:
-      "The spec is still inside the retained window, so only payload preprocessing can lose the mid-document rules.",
+      "The spec is still inside the retained window, so payload preprocessing must keep the mid-document 503 and retry-header rules.",
     messages,
-    requiredFacts: [RETRY_SPEC_MARKER, RETRY_SPEC_HEAD_FACT, RETRY_SPEC_TAIL_FACT],
-    knownLostFacts: [RETRY_SPEC_503_FACT, RETRY_SPEC_HEADER_FACT],
+    requiredFacts: [
+      RETRY_SPEC_MARKER,
+      RETRY_SPEC_HEAD_FACT,
+      RETRY_SPEC_503_FACT,
+      RETRY_SPEC_HEADER_FACT,
+      RETRY_SPEC_TAIL_FACT,
+    ],
+    knownLostFacts: [],
     rawTokenRange: [27_000, 60_000],
     expectBaselineOverflow: true,
   };
@@ -168,10 +174,16 @@ function specEvictedCase(): ReplayCase {
     id: "spec-evicted",
     title: "Retry spec after eviction",
     purpose:
-      "The spec fetch is outside the retained window, so this measures memory recall: the preprocessed head block is recovered (429 rule), the mid/tail rules dropped by preprocessing are not.",
+      "The spec fetch is outside the retained window, so this measures memory recall of the spilled spec, including mid-document 503 and retry-header rules.",
     messages,
-    requiredFacts: ["Earlier context is stored as artifact", RETRY_SPEC_HEAD_FACT],
-    knownLostFacts: [RETRY_SPEC_503_FACT, RETRY_SPEC_HEADER_FACT, RETRY_SPEC_TAIL_FACT],
+    requiredFacts: [
+      "Earlier context is stored as artifact",
+      RETRY_SPEC_HEAD_FACT,
+      RETRY_SPEC_503_FACT,
+      RETRY_SPEC_HEADER_FACT,
+      RETRY_SPEC_TAIL_FACT,
+    ],
+    knownLostFacts: [],
     rawTokenRange: [27_000, 60_000],
     expectBaselineOverflow: true,
   };
@@ -285,10 +297,10 @@ function jsonTriageCase(): ReplayCase {
     id: "json-triage",
     title: "Paginated JSON triage",
     purpose:
-      "Five reduced API pages: the rare error survives, while the unflagged outlier and cross-page join depend on unreduced records.",
+      "Five reduced API pages: the rare error, latency outlier, and cross-page trace join stay reachable after query-aware reduction and CCR spill.",
     messages,
-    requiredFacts: [RARE_ERROR_ID],
-    knownLostFacts: [OUTLIER_ID, TRACE_JOIN_ID],
+    requiredFacts: [RARE_ERROR_ID, OUTLIER_ID, TRACE_JOIN_ID],
+    knownLostFacts: [],
     rawTokenRange: [20_000, 60_000],
     expectBaselineOverflow: true,
   };

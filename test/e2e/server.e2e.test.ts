@@ -2,7 +2,7 @@
 // server.e2e.test.ts — End-to-end tests against live server instance
 // ============================================================================
 
-import { describe, it, expect, beforeAll, afterAll } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { isNativeAvailable } from "javascript-apple-fm-sdk";
@@ -36,26 +36,22 @@ describeE2E("E2E: fm-server serve", () => {
 
   beforeAll(async () => {
     const root = join(import.meta.dirname, "../..");
-    const mainJs = join(root, "dist/cli/main.js");
-    const entryTs = join(root, "src/entry.ts");
+    const launcher = join(root, "bin/fm-server-server.js");
+    const serverJs = join(root, "dist/server/index.js");
     const { existsSync } = await import("node:fs");
-
-    let command: string;
-    let args: string[];
-    if (existsSync(mainJs)) {
-      command = "node";
-      args = [mainJs, "serve", "--port", String(SERVER_PORT), "--token", SERVER_TOKEN];
-    } else if (existsSync(entryTs)) {
-      // Uncompiled path via tsx — no tsc emit required
-      command = join(root, "node_modules/.bin/tsx");
-      args = [entryTs, "serve", "--port", String(SERVER_PORT), "--token", SERVER_TOKEN];
-    } else {
-      throw new Error("Neither dist/cli/main.js nor src/entry.ts found");
+    if (!existsSync(launcher) || !existsSync(serverJs)) {
+      throw new Error("E2E requires bin/fm-server-server.js and a built dist/server/index.js");
     }
 
-    serverProcess = spawn(command, args, {
+    serverProcess = spawn("node", [launcher], {
       stdio: ["inherit", "pipe", "pipe"],
       cwd: root,
+      env: {
+        ...process.env,
+        FM_SERVER_PORT: String(SERVER_PORT),
+        FM_SERVER_HOST: "127.0.0.1",
+        FM_SERVER_TOKEN: SERVER_TOKEN,
+      },
     });
 
     let serverOutput = "";

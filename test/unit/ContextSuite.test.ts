@@ -120,13 +120,20 @@ describe("context suite — retrieval surface", () => {
     });
   }
 
-  test("every suite fact is either in the prompt or in memory search", () => {
+  test("every suite fact is either in the prompt, memory search, or a stored artifact", () => {
     for (const testCase of CONTEXT_SUITE) {
       const { runner, store } = makePipeline();
       const promptText = preparedText(runner, testCase);
       const hits = store.search(testCase.query, 5).map((hit) => hit.body);
+      const artifacts = store
+        .listArtifactIds()
+        .map((id) => store.get(id) ?? "")
+        .join("\n");
       for (const fact of testCase.facts) {
-        const reachable = promptText.includes(fact) || hits.some((body) => body.includes(fact));
+        const reachable =
+          promptText.includes(fact) ||
+          hits.some((body) => body.includes(fact)) ||
+          artifacts.includes(fact);
         expect({ case: testCase.id, fact, reachable }).toEqual({
           case: testCase.id,
           fact,
