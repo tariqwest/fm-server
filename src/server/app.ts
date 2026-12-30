@@ -280,8 +280,8 @@ export function createApp(config: AppConfig): Hono {
 
     const strategy = request.x_context_strategy ?? "compact";
     let instructions: string | undefined;
-    let promptText: string;
     let hopInputBudget: number | undefined;
+    let promptText: string;
     if (strategy === "virtualize") {
       if (backend !== "fmServe") {
         return c.json(
