@@ -56,17 +56,18 @@ describe("fm-serve model routing", () => {
     });
 
     try {
-      const session = Session.open(
-        {} as InferenceService,
-        "fmServe",
-        "instructions",
-        "system",
-      );
+      const session = Session.open({} as InferenceService, "fmServe", "instructions", "system");
       await session.respond("hello", { temperature: 0.5 });
 
-      expect(respondSpy).toHaveBeenCalledWith("hello", "instructions", "system", {
-        temperature: 0.5,
-      });
+      expect(respondSpy).toHaveBeenCalledWith(
+        "hello",
+        "instructions",
+        "system",
+        {
+          temperature: 0.5,
+        },
+        undefined,
+      );
     } finally {
       respondSpy.mockRestore();
     }
