@@ -7,12 +7,14 @@
 //
 // Skipped unless FM_SERVER_EVAL=1 and fm-serve reports the requested model, so
 // the default `bun test` run stays offline and deterministic. A pcc run stops
-// once its quota is reached or nearly reached.
+// at its request cap, or once its quota is reached or nearly reached.
 //
 // Environment:
 //   FM_SERVER_EVAL=1            enable the live run
 //   FM_SERVER_EVAL_CASE=<id>    only run one suite case
 //   FM_SERVER_EVAL_MODEL=system model id (system | pcc), default system
+//   FM_SERVER_EVAL_SET=core     core | full, default core on pcc, full on system
+//   FM_SERVER_EVAL_MAX_REQUESTS=70  stop after this many model requests
 //   FM_SERVER_EVAL_STRICT=1     fail the run when any case errors
 // ============================================================================
 
@@ -25,15 +27,13 @@ import type { InferenceService } from "../../src/server/sdk/InferenceService.js"
 import { emptyReplyNote, postChat } from "../support/agent-eval/chat-client.js";
 import {
   describeModelQuota,
-  quotaStopReason,
+  liveStopReason,
   resolveLiveTarget,
 } from "../support/agent-eval/diagnostics.js";
-import { CONTEXT_SUITE, type ContextCase, scoreAnswer } from "../support/context-suite.js";
+import type { ContextMode } from "../support/agent-eval/request-budget.js";
+import { type ContextCase, scoreAnswer } from "../support/context-suite.js";
 
 const MAX_RECENT_TURNS = 2;
-
-type EvalMode = "off" | "lite" | "filler" | "virtualize";
-const MODES: EvalMode[] = ["off", "lite", "filler", "virtualize"];
 
 interface RunResult {
   answer: string;
@@ -45,10 +45,10 @@ interface RunResult {
 }
 
 const strict = process.env.FM_SERVER_EVAL_STRICT === "1";
-const caseFilter = process.env.FM_SERVER_EVAL_CASE;
 const live = await resolveLiveTarget("context suite", "system");
 const { model } = live;
-const evalDescribe = live.available ? describe : describe.skip;
+const { contextCases, contextModes } = live.selection;
+const evalDescribe = live.available && contextCases.length > 0 ? describe : describe.skip;
 
 const stubInference = {
   contextSize: live.contextWindow,
@@ -57,11 +57,7 @@ const stubInference = {
   },
 } as unknown as InferenceService;
 
-const cases = caseFilter
-  ? CONTEXT_SUITE.filter((testCase) => testCase.id === caseFilter)
-  : CONTEXT_SUITE;
-
-async function runMode(testCase: ContextCase, mode: EvalMode): Promise<RunResult> {
+async function runMode(testCase: ContextCase, mode: ContextMode): Promise<RunResult> {
   const started = performance.now();
   const contextCacheDir = mkdtempSync(join(tmpdir(), "fm-server-eval-"));
   const app = createApp({
@@ -110,7 +106,7 @@ evalDescribe("context suite — live scorecard", () => {
     const print = (line: string) => console.log(line);
     print("case                          mode        pass   tokens  hops     ms answer");
     const totals = new Map<
-      EvalMode,
+      ContextMode,
       { passed: number; known: number; tokens: number; runs: number }
     >();
     const errors: string[] = [];
@@ -119,11 +115,11 @@ evalDescribe("context suite — live scorecard", () => {
     const resolvedGaps: string[] = [];
     let stopped: string | undefined;
 
-    for (const testCase of cases) {
+    for (const testCase of contextCases) {
       let baselineTokens: number | null = null;
 
-      for (const mode of MODES) {
-        stopped ??= await quotaStopReason(model);
+      for (const mode of contextModes) {
+        stopped ??= await liveStopReason(live);
         if (stopped) break;
         let result: RunResult;
         try {
@@ -190,7 +186,8 @@ evalDescribe("context suite — live scorecard", () => {
       ([mode, total]) =>
         `${mode}: ${total.passed}/${total.runs} passed, avg ${Math.round(total.tokens / Math.max(1, total.runs))} prompt tokens${total.known > 0 ? `, ${total.known} known gap` : ""}`,
     );
-    console.log(`\nSummary\n${summary.join("\n")}\n`);
+    console.log(`\nSummary\n${summary.join("\n")}`);
+    console.log(`${live.budget.sent} model requests sent so far in this run\n`);
     if (errors.length > 0) {
       console.log(`Errors\n${errors.join("\n")}\n`);
       console.log(`Quota context\n${await describeModelQuota(model)}\n`);

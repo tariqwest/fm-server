@@ -11,42 +11,31 @@
 // counterpart is test/unit/AgentReplay.test.ts.
 //
 // The model also selects the window: `system` runs at the host's 4k/8k and
-// `pcc` at 32k. A pcc run stops once its quota is reached or nearly reached.
+// `pcc` at 32k. A pcc run stops at its request cap, or once its quota is
+// reached or nearly reached.
 //
 // Environment:
 //   FM_SERVER_EVAL=1            enable the live run
 //   FM_SERVER_EVAL_CASE=<id>    only run one scenario
 //   FM_SERVER_EVAL_MODEL=pcc    model id (system | pcc), default pcc
+//   FM_SERVER_EVAL_SET=core     core | full, default core on pcc, full on system
+//   FM_SERVER_EVAL_MAX_REQUESTS=70  stop after this many model requests
 //   FM_SERVER_EVAL_STRICT=1     fail on graded misses, errors, or overflow
 // ============================================================================
 
 import { describe, expect, test } from "bun:test";
 import {
   describeModelQuota,
-  quotaStopReason,
+  liveStopReason,
   resolveLiveTarget,
 } from "../support/agent-eval/diagnostics.js";
+import type { AgentMode } from "../support/agent-eval/request-budget.js";
 import {
   type AgentRunMetrics,
   gradeSeedWorkspace,
   runAgentScenario,
   summarizeGrade,
 } from "../support/agent-eval/runner.js";
-import { LIVE_SCENARIOS, scenarioById } from "../support/agent-eval/scenarios.js";
-
-interface MatrixRow {
-  strategy: "none" | "compact" | "virtualize";
-  compression: "off" | "lite" | "filler" | "ccr";
-}
-
-/** Baseline, then each progressive pipeline stage on the same scenarios. */
-const MATRIX: MatrixRow[] = [
-  { strategy: "none", compression: "off" },
-  { strategy: "compact", compression: "off" },
-  { strategy: "compact", compression: "lite" },
-  { strategy: "compact", compression: "filler" },
-  { strategy: "virtualize", compression: "ccr" },
-];
 
 /**
  * Modes that cannot start these long sessions on a small window. Overflows here
@@ -59,14 +48,12 @@ const SYSTEM_OVERFLOW_GAPS: Record<string, string> = {
 };
 
 const strict = process.env.FM_SERVER_EVAL_STRICT === "1";
-const caseFilter = process.env.FM_SERVER_EVAL_CASE;
 const live = await resolveLiveTarget("agent eval", "pcc");
 const { model } = live;
-const evalDescribe = live.available ? describe : describe.skip;
+const { scenarios, agentModes } = live.selection;
+const evalDescribe = live.available && scenarios.length > 0 ? describe : describe.skip;
 
-const scenarios = caseFilter ? [scenarioById(caseFilter)] : LIVE_SCENARIOS;
-
-function modeLabel(row: MatrixRow): string {
+function modeLabel(row: AgentMode): string {
   return `${row.strategy}/${row.compression}`;
 }
 
@@ -117,8 +104,8 @@ evalDescribe("agent loop — live context matrix", () => {
 
     for (const scenario of scenarios) {
       const seed = summarizeGrade(await gradeSeedWorkspace(scenario)).passed;
-      for (const mode of MATRIX) {
-        stopped ??= await quotaStopReason(model);
+      for (const mode of agentModes) {
+        stopped ??= await liveStopReason(live);
         if (stopped) break;
         const label = `${scenario.id}/${modeLabel(mode)}`;
         let result: AgentRunMetrics;
@@ -220,7 +207,8 @@ evalDescribe("agent loop — live context matrix", () => {
       ([mode, total]) =>
         `${mode}: ${total.passed}/${total.checks} checks passed (${total.seed} hold before any edit), ${total.answered}/${total.runs} runs answered, peak ${total.peak} prompt tokens`,
     );
-    console.log(`\nSummary\n${summary.join("\n")}\n`);
+    console.log(`\nSummary\n${summary.join("\n")}`);
+    console.log(`${live.budget.sent} model requests sent so far in this run\n`);
 
     console.log(`Per-turn tokens (estimated->server)\n${traces.join("\n")}\n`);
     if (overflow.length > 0) console.log(`Overflow\n${overflow.join("\n")}\n`);

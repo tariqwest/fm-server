@@ -7,6 +7,7 @@
 // ============================================================================
 
 import type { createApp } from "../../../src/server/app.js";
+import { maxRateLimitRetries } from "./request-budget.js";
 import type { ToolCall } from "./tools.js";
 
 export type ChatApp = ReturnType<typeof createApp>;
@@ -149,7 +150,12 @@ export async function postChat(
       ? parseEventStream(response.status, wire)
       : parseBuffered(response.status, wire);
     // Retry only transient throttling, not quota exhaustion or other failures.
-    if (!/is rate limited/i.test(result.error ?? "") || attempt >= 2) return result;
+    if (
+      !/is rate limited/i.test(result.error ?? "") ||
+      attempt >= maxRateLimitRetries(body.model)
+    ) {
+      return result;
+    }
     await Bun.sleep(5_000 * 2 ** attempt);
   }
 }

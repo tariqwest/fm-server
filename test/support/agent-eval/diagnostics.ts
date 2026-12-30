@@ -24,6 +24,16 @@ import {
   resolveModelWindow,
 } from "../../../src/server/context/config.js";
 import type { InferenceService } from "../../../src/server/sdk/InferenceService.js";
+import {
+  type EvalSelection,
+  type RequestBudget,
+  budgetStopReason,
+  describePlan,
+  planRequests,
+  requestCap,
+  selectEvals,
+  sharedBudget,
+} from "./request-budget.js";
 
 // Bun's `mock.module` is process-wide and other unit tests replace
 // `fm-serve-anywhere` with a partial module, so resolve health lazily through a
@@ -146,11 +156,19 @@ export interface LiveTarget {
   contextWindow: number;
   outputReserve: number;
   available: boolean;
+  selection: EvalSelection;
+  budget: RequestBudget;
+}
+
+/** Why the run must stop before the next row: request cap first, then quota. */
+export async function liveStopReason(target: LiveTarget): Promise<string | undefined> {
+  return budgetStopReason(target.budget) ?? (await quotaStopReason(target.model));
 }
 
 /**
  * Resolve the model a live scorecard runs on (FM_SERVER_EVAL_MODEL) and whether
- * it can run now. Prints the reason when a requested run has to be skipped.
+ * it can run now. A requested run first prints how many model requests it plans
+ * to make, then the reason if it has to be skipped.
  */
 export async function resolveLiveTarget(label: string, defaultModel: FmModel): Promise<LiveTarget> {
   const requested = process.env.FM_SERVER_EVAL === "1";
@@ -159,13 +177,18 @@ export async function resolveLiveTarget(label: string, defaultModel: FmModel): P
     throw new Error(`FM_SERVER_EVAL_MODEL must be 'system' or 'pcc', got '${name}'`);
   }
   const contextWindow = resolveModelWindow(name, "fmServe");
+  const selection = selectEvals(name);
+  const cap = requestCap(name);
   const target: LiveTarget = {
     model: name,
     contextWindow,
     outputReserve: defaultOutputReserveForWindow(contextWindow),
     available: false,
+    selection,
+    budget: { cap, sent: 0 },
   };
   if (!requested) return target;
+  console.log(`\n${describePlan(name, selection, planRequests(name, selection), cap)}`);
 
   const status = (await fmServeAvailable?.())?.find((entry) => entry.model === name);
   const blocked =
@@ -177,7 +200,7 @@ export async function resolveLiveTarget(label: string, defaultModel: FmModel): P
     console.log(`Skipping live ${label} (${name}): ${reason}.\n${await describeModelQuota(name)}`);
     return target;
   }
-  return { ...target, available: true };
+  return { ...target, available: true, budget: sharedBudget(cap) };
 }
 
 /** Best-effort multi-line quota report for one model. Never throws. */
