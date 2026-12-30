@@ -14,10 +14,12 @@ import {
   type HopInferenceResult,
   HopLimitError,
   type HopUsage,
+  UnusableReplyError,
   addUsage,
   partitionToolCalls,
   resolveVirtualizeHops,
   sanitizeClientContent,
+  unusableReplyReason,
 } from "../context/hop-loop.js";
 import {
   MapReduceLimitError,
@@ -271,7 +273,11 @@ export async function runAutoRoute(options: AutoRouteOptions): Promise<AutoRoute
       infer: (prompt, instructions) => options.infer("system", prompt, instructions),
       onChunk: (chunk, total) => options.onProgress?.(`map=${chunk}/${total}`),
     });
-    const { external } = partitionToolCalls(ToolCallHandler.detectToolCall(reduced.content));
+    const calls = ToolCallHandler.detectToolCall(reduced.content);
+    const { external } = partitionToolCalls(calls);
+    // Nothing is left to try, so report the reply instead of an empty success.
+    const unusable = calls ? external.length === 0 : unusableReplyReason(reduced.content);
+    if (unusable) throw new UnusableReplyError("the model did not answer from the reduced context");
     return {
       model: "system",
       content: sanitizeClientContent(reduced.content),
@@ -295,6 +301,7 @@ const PCC_FALLBACK_KINDS = new Set<AfmError["kind"]>([
   "concurrentRequest",
   "assetsUnavailable",
   "contextOverflow",
+  "decodingFailure",
 ]);
 
 /** Runs `system`, retrying one malformed tool call before giving up. */
@@ -315,26 +322,13 @@ async function trySystem(options: AutoRouteOptions, retrieved: Retrieved): Promi
       const exhausted =
         err instanceof HopLimitError ||
         err instanceof HopBudgetError ||
-        AfmError.classify(err).kind === "contextOverflow";
+        ["contextOverflow", "decodingFailure"].includes(AfmError.classify(err).kind);
       if (!exhausted) throw err;
-      options.debug?.("auto route: system exhausted its hops or window");
+      options.debug?.("auto route: system exhausted its hops or window, or gave no usable reply");
       break;
     }
   }
   return invalid ? { kind: "invalidTools", result: invalid } : { kind: "exhausted" };
-}
-
-/** Reads ids from `ccr_inspect` arguments or `memory_search` hits. */
-function artifactIds(json: string): string[] {
-  try {
-    const parsed = JSON.parse(json) as unknown;
-    return [parsed].flat().flatMap((entry) => {
-      const id = (entry as { id?: unknown } | null)?.id;
-      return typeof id === "string" ? [id] : [];
-    });
-  } catch {
-    return [];
-  }
 }
 
 async function attempt(
@@ -354,17 +348,17 @@ async function attempt(
     prompt,
     maxInternalHops: options.maxInternalHops,
     enclosure: {
-      execute: (name, args) => {
-        const result = options.enclosure.execute(name, args);
-        for (const id of artifactIds(name === "memory_search" ? result : args)) retrieved.add(id);
+      retrieve: (name, args, limits) => {
+        const result = options.enclosure.retrieve(name, args, limits);
+        for (const id of result.ids) retrieved.add(id);
         return result;
       },
     },
     infer,
     inputBudget,
     countTokens,
-    // Results accumulate and are trimmed from the end, so later hops cannot
-    // recover the cut text. Another tier or map-reduce can read all of it.
+    // A partial page leaves it to the model to fetch the rest before answering.
+    // Another tier or map-reduce can read all of it.
     oversized: "throw",
     onHop: (hop) => options.onProgress?.(`hop=${hop}`),
   });

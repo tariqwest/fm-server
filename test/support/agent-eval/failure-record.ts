@@ -13,6 +13,8 @@ import { isContextOverflow } from "./chat-client.js";
 /** One model request, as the adapter saw it. */
 export interface ModelCall {
   promptTokens?: number;
+  /** Four characters per token, the estimate the offline replay relies on. */
+  estimatedTokens?: number;
   /** Unmodified model output; partial when a stream failed midway. */
   reply: string;
   error?: string;
@@ -23,6 +25,7 @@ export type FailureKind =
   | "overflow in a model call"
   | "overflow after a reply"
   | "cut-off tool call"
+  | "malformed tool call"
   | "no final answer"
   | "empty reply"
   | "wrong answer"
@@ -39,7 +42,9 @@ export function classifyFailure(calls: ModelCall[], error?: string): FailureKind
   }
   const reply = last?.reply.trim() ?? "";
   const toolCall = ToolCallHandler.detectToolCall(reply);
-  if (reply.includes('"tool_calls"') && !toolCall) return "cut-off tool call";
+  if (reply.includes('"tool_calls"') && !toolCall) {
+    return reply.endsWith("}") ? "malformed tool call" : "cut-off tool call";
+  }
   if (error || last?.error || !last) return "other error";
   if (toolCall) return "no final answer";
   return reply === "" ? "empty reply" : "wrong answer";
@@ -51,7 +56,7 @@ export function describeFailure(label: string, calls: ModelCall[], error?: strin
   for (const [index, call] of calls.entries()) {
     const outcome = call.error ? ` error=${JSON.stringify(call.error)}` : "";
     lines.push(
-      `  call ${index + 1}: prompt=${call.promptTokens ?? "?"} tokens${outcome} reply=${JSON.stringify(call.reply)}`,
+      `  call ${index + 1}: prompt=${call.promptTokens ?? "?"} tokens (chars/4: ${call.estimatedTokens ?? "?"})${outcome} reply=${JSON.stringify(call.reply)}`,
     );
   }
   return lines.join("\n");

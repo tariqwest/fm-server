@@ -24,8 +24,14 @@ const MAX_FIT_ATTEMPTS = 6;
 const DEFAULT_TOKENS_PER_CHAR = 0.25;
 /** No text is expected to pack more characters than this into one token. */
 const MAX_CHARS_PER_TOKEN = 10;
-/** Smallest space left for a hidden-hop follow-up and its truncation notice. */
-const MIN_HOP_TOKENS = 256;
+/**
+ * Room for a hidden hop once content was left out. A follow-up repeats the
+ * prompt and adds about 100 tokens of wording, plus a notice of similar size and
+ * some text for each artifact the model inspects at once.
+ */
+const HOP_ROOM = { tokens: 1024, share: 0.32 };
+/** Room for one short hop when the prompt already holds the whole conversation. */
+const COMPLETE_HOP_ROOM = { tokens: 512, share: 0.2 };
 
 export interface VirtualizedContext {
   messages: OpenAIMessage[];
@@ -96,18 +102,22 @@ export class VirtualizedRunner {
       return { prompt, instructions, chars: prompt.length + (instructions?.length ?? 0) };
     };
 
-    const hard =
-      budget.inputTokens - Math.min(MIN_HOP_TOKENS, Math.floor(budget.inputTokens * 0.1));
+    const leaving = (room: { tokens: number; share: number }) =>
+      budget.inputTokens - Math.min(room.tokens, Math.floor(budget.inputTokens * room.share));
+    const hard = leaving(HOP_ROOM);
     const soft = Math.min(hard, Math.floor(budget.inputTokens * this.config.watermarkRatio));
     const active = Math.floor((hard + soft) / 2);
 
     const full = assemble(UNLIMITED_ROOM);
     const fullText = render(full);
     let tokensPerChar = DEFAULT_TOKENS_PER_CHAR;
-    if (fullText.chars <= hard * MAX_CHARS_PER_TOKEN) {
+    let smallest: { candidate: Candidate; tokens: number } | undefined;
+    if (fullText.chars <= budget.inputTokens * MAX_CHARS_PER_TOKEN) {
       const tokens = await budget.countTokens(fullText.prompt, fullText.instructions);
       const retrievable = request.spilled || full.compaction.evicted.length > 0;
-      if (tokens <= (retrievable ? soft : hard)) return this.commit(full, sessionId);
+      const limit = retrievable ? soft : leaving(COMPLETE_HOP_ROOM);
+      if (tokens <= limit) return this.commit(full, sessionId);
+      smallest = { candidate: full, tokens };
       tokensPerChar = tokens / fullText.chars;
     }
 
@@ -115,7 +125,6 @@ export class VirtualizedRunner {
     // schemas, response format, and generation controls.
     const fixedChars =
       fullText.chars - renderedChars([...full.compaction.context, ...full.compaction.conversation]);
-    let smallest: { candidate: Candidate; tokens: number } | undefined;
     let previousChars = -1;
     for (let attempt = 0; attempt < MAX_FIT_ATTEMPTS; attempt += 1) {
       const chars = (tokens: number) => tokens / tokensPerChar - fixedChars;
@@ -139,7 +148,12 @@ export class VirtualizedRunner {
       }
     }
     if (smallest && smallest.tokens <= hard) return this.commit(smallest.candidate, sessionId);
-    return this.commit(assemble({ soft: 0, active: 0, hard: 0 }), sessionId);
+    // References cost tokens too, so evicting can be larger than sending it all.
+    const minimum = assemble({ soft: 0, active: 0, hard: 0 });
+    const text = render(minimum);
+    const tokens = await budget.countTokens(text.prompt, text.instructions);
+    const chosen = smallest && smallest.tokens <= tokens ? smallest.candidate : minimum;
+    return this.commit(chosen, sessionId);
   }
 
   close(): void {

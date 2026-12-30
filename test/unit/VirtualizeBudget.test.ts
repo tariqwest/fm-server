@@ -8,6 +8,7 @@ import {
   resolveContextConfig,
 } from "../../src/server/context/config.js";
 import { BoundaryEnclosure } from "../../src/server/context/enclosure.js";
+import { resolveVirtualizeHops } from "../../src/server/context/hop-loop.js";
 import { ContextStore } from "../../src/server/context/store.js";
 import {
   type VirtualizedContext,
@@ -307,4 +308,72 @@ describe("virtualize token budget", () => {
     expect(result.tokens).toBeGreaterThan(result.inputTokens);
     expect(result.prompt).toBe(String(latest.content));
   });
+
+  test("sends the request unchanged when only the hop room is missing", async () => {
+    const { runner } = makeRunner();
+    const messages = [user("Old note."), assistant("Noted."), user(prose("request", 10_900))];
+    const result = await prepare(runner, messages, { window: 4096 });
+    expect(result.tokens).toBeLessThanOrEqual(result.inputTokens);
+    expect(result.tokens).toBeGreaterThan(result.inputTokens - 300);
+    expect(result.context.compactedMessages).toBe(0);
+  });
+
+  // Hashes and code can tokenize more densely than 4 characters per token.
+  for (const charsPerToken of [4, 3]) {
+    for (const parallel of [1, 3]) {
+      test(`leaves a 4k hop useful room: ${parallel} call(s), ${charsPerToken} chars/token`, async () => {
+        const { runner, store } = makeRunner();
+        const paths = Array.from({ length: parallel }, (_, index) => `logs/${index}.txt`);
+        const messages = [
+          ...chat(4, 1_000),
+          user("Read the logs and report the failure."),
+          ...paths.flatMap((path, index) => [
+            toolCall({ id: `call_${index}`, args: `{"path":"${path}"}` }),
+            toolResult(`call_${index}`, prose(`log${index}`, 30_000)),
+          ]),
+        ];
+        const result = await prepare(runner, messages, { window: 4096, charsPerToken });
+        const ids = [...result.text.matchAll(/artifact ([a-f0-9]{64})/g)]
+          .map((match) => match[1] ?? "")
+          .filter((id, index, all) => all.indexOf(id) === index)
+          .filter((id) => store.get(id, SESSION)?.includes("logs/"))
+          .slice(-parallel);
+        expect(ids).toHaveLength(parallel);
+
+        const { prompt, instructions } = render(result.context);
+        const count = (text: string) =>
+          Math.ceil((text.length + instructions.length) / charsPerToken);
+        const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+        const inspect = JSON.stringify({
+          tool_calls: ids.map((id, index) => ({
+            id: `hop_${index}`,
+            type: "function",
+            function: { name: "ccr_inspect", arguments: JSON.stringify({ id }) },
+          })),
+        });
+        const followups: string[] = [];
+        await resolveVirtualizeHops({
+          initial: { content: inspect, finishReason: "stop", usage },
+          prompt,
+          maxInternalHops: 4,
+          enclosure: new BoundaryEnclosure(store, SESSION),
+          inputBudget: result.inputTokens,
+          countTokens: async (text) => count(text),
+          infer: async (text) => {
+            followups.push(text);
+            return { content: "done", finishReason: "stop", usage };
+          },
+        });
+        const followup = followups[0] ?? "";
+        expect(count(followup)).toBeLessThanOrEqual(result.inputTokens);
+        expect(followup.startsWith(`The user asked: ${prompt}`)).toBe(true);
+        const rows = followup
+          .split("\n")
+          .filter((line) => /^(ccr_inspect: )?\d+(\+\d+)?: /.test(line));
+        expect(rows.join("\n").length).toBeGreaterThan(parallel === 1 ? 1_000 : 600);
+        // One notice per artifact: the hop pages the original, not the excerpt.
+        expect(followup.match(/\[Result truncated:/g)).toHaveLength(parallel);
+      });
+    }
+  }
 });

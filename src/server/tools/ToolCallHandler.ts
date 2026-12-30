@@ -63,6 +63,31 @@ export const ToolCallHandler = {
   },
 
   /**
+   * Read calls to the named tools out of an envelope whose brackets do not
+   * balance. `system` sometimes drops one closing brace from an otherwise
+   * complete call. Returns null unless every named call has whole arguments.
+   */
+  recoverToolCalls(response: string, names: readonly string[]): ParsedToolCall[] | null {
+    if (!/\{\s*"tool_calls"\s*:/.test(response)) return null;
+    const named = response.match(/"name"\s*:/g)?.length ?? 0;
+    const calls: ParsedToolCall[] = [];
+    for (const [, name = "", literal = ""] of response.matchAll(
+      /"name"\s*:\s*"([^"\\]+)"\s*,\s*"arguments"\s*:\s*("(?:[^"\\]|\\.)*")/g,
+    )) {
+      if (!names.includes(name)) return null;
+      try {
+        const argumentsString: unknown = JSON.parse(literal);
+        if (typeof argumentsString !== "string") return null;
+        JSON.parse(argumentsString);
+        calls.push({ id: `call_${calls.length}`, name, argumentsString });
+      } catch {
+        return null;
+      }
+    }
+    return calls.length > 0 && calls.length === named ? calls : null;
+  },
+
+  /**
    * Ensure an arguments string is valid JSON per OpenAI spec.
    * - Empty -> "{}"
    * - Already an object/array -> returned as-is
