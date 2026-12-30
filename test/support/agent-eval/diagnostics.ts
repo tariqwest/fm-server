@@ -160,6 +160,12 @@ export interface LiveTarget {
   budget: RequestBudget;
 }
 
+/** Why the row that just errored was cut short, if the cap or quota did it. */
+export async function interruptionReason(target: LiveTarget): Promise<string | undefined> {
+  if (target.budget.refused) return budgetStopReason(target.budget);
+  return quotaStopReason(target.model);
+}
+
 /** Why the run must stop before the next row: request cap first, then quota. */
 export async function liveStopReason(target: LiveTarget): Promise<string | undefined> {
   return budgetStopReason(target.budget) ?? (await quotaStopReason(target.model));
@@ -185,7 +191,7 @@ export async function resolveLiveTarget(label: string, defaultModel: FmModel): P
     outputReserve: defaultOutputReserveForWindow(contextWindow),
     available: false,
     selection,
-    budget: { cap, sent: 0 },
+    budget: { cap, sent: 0, refused: false, calls: [] },
   };
   if (!requested) return target;
   console.log(`\n${describePlan(name, selection, planRequests(name, selection), cap)}`);
