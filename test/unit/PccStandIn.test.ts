@@ -214,7 +214,11 @@ describe("live stand-in", () => {
       content: null,
       tool_calls: [{ function: { name: "read_file", arguments: '{"path":"a.ts"}' } }],
     });
-    for (let index = 0; index < 3; index += 1) {
+    // As Gemma wrote it on 2026-12-30.
+    say(
+      String.raw`<|tool_call>call:{"tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"a.ts\"}"}}]}<tool_call|><|tool_response>`,
+    );
+    for (let index = 0; index < 4; index += 1) {
       const { text } = await post(server.socket, { ...ask("read it"), stream: false });
       const { content } = JSON.parse(text).choices[0].message;
       const [call] = ToolCallHandler.detectToolCall(content) ?? [];
@@ -231,10 +235,11 @@ describe("live stand-in", () => {
       [true, false, false],
       [true, false, false],
       [true, false, false],
+      [true, false, false],
       [false, true, false],
       [false, false, true],
     ]);
-    expect(summarize(server.requests, undefined).totals.rebuiltCalls).toBe(3);
+    expect(summarize(server.requests, undefined).totals.rebuiltCalls).toBe(4);
   });
 
   test("flags a reply without text and keeps what came instead", async () => {
