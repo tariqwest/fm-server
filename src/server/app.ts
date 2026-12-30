@@ -72,6 +72,7 @@ export function createApp(config: AppConfig): Hono {
   const contextConfig = resolveContextConfig(config);
   const contextStore = new ContextStore(contextConfig);
   const contextRunner = new VirtualizedRunner(contextStore, contextConfig);
+  const enclosure = new BoundaryEnclosure(contextStore);
   const cachedTokenizer = new CachedTokenizer();
   const quotaUsage = config.quotaUsage ?? createQuotaUsageService();
   contextCleanup.set(app, () => contextRunner.close());
