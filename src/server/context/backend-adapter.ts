@@ -1,6 +1,5 @@
 import { type FmModel, respond } from "fm-serve-anywhere";
 import type { OpenAIMessage } from "../openai/index.js";
-import { ToolCallHandler } from "../tools/ToolCallHandler.js";
 
 export function translateMessagesForFm(messages: OpenAIMessage[]): {
   instructions?: string;
@@ -58,5 +57,5 @@ export async function runVirtualizedFmServe(
     instructions: generationInstructions,
     signal,
   });
-  return ToolCallHandler.stripToolCallJSON(result.text);
+  return result.text;
 }

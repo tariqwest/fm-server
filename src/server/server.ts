@@ -26,7 +26,10 @@ export interface StartOptions {
   mcpServers?: McpServerSpec[];
   /** Opt in to the on-device SDK backend for requests using model `system`. */
   useSdkForSystem?: boolean;
-  /** Context-window override (defaults to SDK-reported size for SDK, 32768 for PCC). */
+  /**
+   * Global context-window override. When omitted, `system` uses the SDK window
+   * (4096, or 8192 when the SDK reports 8k) and `pcc` uses 32768.
+   */
   contextWindow?: number;
   /** Maximum recent turns retained during context compaction (default 4). */
   contextMaxRecentTurns?: number;

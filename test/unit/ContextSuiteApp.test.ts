@@ -25,6 +25,19 @@ mock.module("fm-serve-anywhere", () => ({
   }),
   respond: async (prompt: string, options?: { model?: string; instructions?: string }) => {
     calls.push({ prompt, model: options?.model, instructions: options?.instructions });
+    if (prompt === "Read the replay fixture.") {
+      return {
+        text: JSON.stringify({
+          tool_calls: [
+            {
+              id: "call_fixture",
+              type: "function",
+              function: { name: "read_file", arguments: '{"path":"fixture.txt"}' },
+            },
+          ],
+        }),
+      };
+    }
     return { text: "recorded answer" };
   },
   fmServeAvailable: async () => [],
@@ -75,6 +88,50 @@ afterEach(() => {
 });
 
 describe("virtualize forwards suite context to fm-serve", () => {
+  test("returns client tool calls and accepts their results on the next turn", async () => {
+    const app = makeApp();
+    const messages = [{ role: "user", content: "Read the replay fixture." }];
+    const request = {
+      model: "system",
+      x_context_strategy: "virtualize",
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "read_file",
+            parameters: {
+              type: "object",
+              properties: { path: { type: "string" } },
+              required: ["path"],
+            },
+          },
+        },
+      ],
+    };
+    const first = await chat(app, { ...request, messages });
+    expect(first.status).toBe(200);
+    const { message, finish_reason } = (await first.json()).choices[0];
+    expect(finish_reason).toBe("tool_calls");
+    expect(message.content).toBeNull();
+    const [call] = message.tool_calls;
+    expect(call.function.name).toBe("read_file");
+    expect(JSON.parse(call.function.arguments)).toEqual({ path: "fixture.txt" });
+
+    const second = await chat(app, {
+      ...request,
+      messages: [
+        ...messages,
+        message,
+        { role: "tool", tool_call_id: call.id, content: "fixture text" },
+      ],
+    });
+    expect(second.status).toBe(200);
+    expect((await second.json()).choices[0]).toMatchObject({
+      finish_reason: "stop",
+      message: { content: "recorded answer" },
+    });
+    expect(`${calls[1]?.instructions}\n${calls[1]?.prompt}`).toContain("fixture text");
+  });
   test("recent needle reaches instructions through proactive memory", async () => {
     const testCase = suiteCase("retrieval-tail");
     const app = makeApp();

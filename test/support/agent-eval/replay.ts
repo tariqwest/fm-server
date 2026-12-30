@@ -1,0 +1,313 @@
+// ============================================================================
+// replay.ts — Recorded transcripts for the deterministic, offline replay.
+//
+// Each case is a static transcript (history plus tool results plus one final
+// question) that a real agent loop would have produced. The replay measures
+// which facts survive the pipeline into the *prepared inference payload*, so
+// results do not depend on a model's behaviour.
+// ============================================================================
+
+import type { OpenAIMessage } from "../../../src/server/openai/index.js";
+import {
+  BUILD_LOG_TARGET,
+  DIFF_DECISIVE_DELETION,
+  DIFF_TARGET,
+  INCIDENT_PAGE_BASE,
+  OUTLIER_ID,
+  RARE_ERROR_ID,
+  RETRY_SPEC_503_FACT,
+  RETRY_SPEC_HEADER_FACT,
+  RETRY_SPEC_HEAD_FACT,
+  RETRY_SPEC_MARKER,
+  RETRY_SPEC_TAIL_FACT,
+  RETRY_SPEC_URL,
+  TRACE_JOIN_ID,
+  buildLog,
+  incidentPages,
+  noisyDiff,
+  pressureTurns,
+  retrySpec,
+} from "./fixtures.js";
+
+export interface OrderedFact {
+  earlier: string;
+  later: string;
+}
+
+export interface ReplayCase {
+  id: string;
+  title: string;
+  purpose: string;
+  messages: OpenAIMessage[];
+  /** Facts that must reach the prepared payload. */
+  requiredFacts: string[];
+  /** Facts the pipeline drops today; reported, never asserted as a pass. */
+  knownLostFacts: string[];
+  /** Facts whose relative order proves freshness, not just presence. */
+  orderedFacts?: OrderedFact[];
+  /** Calibration window for the raw transcript estimate. */
+  rawTokenRange: [number, number];
+  /** True when the untouched transcript should be rejected without inference. */
+  expectBaselineOverflow: boolean;
+  /** Upper bound on virtualize token overhead over the `none` baseline. */
+  maxOverheadRatio?: number;
+}
+
+/** Approximate counter used to calibrate transcripts (4 characters per token). */
+export function transcriptTokens(messages: OpenAIMessage[]): number {
+  let chars = 0;
+  for (const message of messages) {
+    if (typeof message.content === "string") chars += message.content.length;
+    else if (Array.isArray(message.content)) {
+      for (const part of message.content) if (part.type === "text") chars += part.text.length;
+    }
+    for (const call of message.tool_calls ?? []) {
+      chars += call.function.name.length + call.function.arguments.length;
+    }
+  }
+  return Math.ceil(chars / 4);
+}
+
+function system(content: string): OpenAIMessage {
+  return { role: "system", content };
+}
+
+function user(content: string): OpenAIMessage {
+  return { role: "user", content };
+}
+
+function assistant(content: string): OpenAIMessage {
+  return { role: "assistant", content };
+}
+
+function toolStep(
+  id: string,
+  name: string,
+  args: Record<string, unknown>,
+  output: string,
+): OpenAIMessage[] {
+  return [
+    {
+      role: "assistant",
+      content: null,
+      tool_calls: [
+        {
+          id,
+          type: "function",
+          function: { name, arguments: JSON.stringify(args) },
+        },
+      ],
+    },
+    { role: "tool", tool_call_id: id, content: output },
+  ];
+}
+
+const REPLAY_SYSTEM =
+  "You are a coding agent. Answer from the recorded tool output only. Be brief.";
+
+// MARK: - Buried build diagnostic
+
+function buildPatchCase(): ReplayCase {
+  const messages: OpenAIMessage[] = [
+    system(REPLAY_SYSTEM),
+    ...pressureTurns(101, 18),
+    user("The build is failing. Here is the build log."),
+    ...toolStep("call_build", "bash", { command: "bun run build" }, buildLog()),
+    user(
+      "Which file and which error code does the build report? Reply with the path and the code.",
+    ),
+  ];
+  return {
+    id: "noisy-build-patch",
+    title: "Buried build diagnostic",
+    purpose:
+      "A 58k-character bundler log sits in the recent window. Only the diagnostic line should reach the model.",
+    messages,
+    requiredFacts: [BUILD_LOG_TARGET, "TS2345", '{"command":"bun run build"}'],
+    knownLostFacts: [],
+    rawTokenRange: [27_000, 60_000],
+    expectBaselineOverflow: true,
+  };
+}
+
+// MARK: - Spec fetch that survives eviction
+
+function specRecentCase(): ReplayCase {
+  const messages: OpenAIMessage[] = [
+    system(REPLAY_SYSTEM),
+    ...pressureTurns(202, 22),
+    user(`Read ${RETRY_SPEC_URL} and summarise the retry rules.`),
+    ...toolStep("call_spec", "web_fetch", { url: RETRY_SPEC_URL }, retrySpec()),
+    user("Which 429 rule, which 503 rule, and which retry header does the spec require?"),
+  ];
+  return {
+    id: "spec-recent",
+    title: "Retry spec in the recent window",
+    purpose:
+      "The spec is still inside the retained window, so only payload preprocessing can lose the mid-document rules.",
+    messages,
+    requiredFacts: [RETRY_SPEC_MARKER, RETRY_SPEC_HEAD_FACT, RETRY_SPEC_TAIL_FACT],
+    knownLostFacts: [RETRY_SPEC_503_FACT, RETRY_SPEC_HEADER_FACT],
+    rawTokenRange: [27_000, 60_000],
+    expectBaselineOverflow: true,
+  };
+}
+
+// MARK: - Spec fetch that gets evicted
+
+function specEvictedCase(): ReplayCase {
+  const messages: OpenAIMessage[] = [
+    system(REPLAY_SYSTEM),
+    ...pressureTurns(303, 4),
+    user(`Read ${RETRY_SPEC_URL} and keep it for later.`),
+    ...toolStep("call_spec", "web_fetch", { url: RETRY_SPEC_URL }, retrySpec()),
+    ...pressureTurns(404, 18),
+    user("What does the fetched spec say about 503 retries and the retry header?"),
+  ];
+  return {
+    id: "spec-evicted",
+    title: "Retry spec after eviction",
+    purpose:
+      "The spec fetch is outside the retained window, so this measures memory recall: the preprocessed head block is recovered (429 rule), the mid/tail rules dropped by preprocessing are not.",
+    messages,
+    requiredFacts: ["Earlier context is stored as artifact", RETRY_SPEC_HEAD_FACT],
+    knownLostFacts: [RETRY_SPEC_503_FACT, RETRY_SPEC_HEADER_FACT, RETRY_SPEC_TAIL_FACT],
+    rawTokenRange: [27_000, 60_000],
+    expectBaselineOverflow: true,
+  };
+}
+
+// MARK: - Decisive diff hunk
+
+function diffCase(): ReplayCase {
+  const messages: OpenAIMessage[] = [
+    system(REPLAY_SYSTEM),
+    ...pressureTurns(505, 26),
+    user("Here is the patch. Apply the change for src/core/parser.ts."),
+    ...toolStep("call_diff", "bash", { command: "git diff" }, noisyDiff()),
+    user("Which file drops the undefined guard, and what is the exact deleted line?"),
+  ];
+  return {
+    id: "decisive-diff-hunk",
+    title: "Decisive hunk among near matches",
+    purpose:
+      "Twenty near-identical hunks; only one deletes the undefined guard. Measures whether the decisive deletion survives.",
+    messages,
+    requiredFacts: [DIFF_TARGET, DIFF_DECISIVE_DELETION],
+    knownLostFacts: [],
+    rawTokenRange: [27_000, 60_000],
+    expectBaselineOverflow: true,
+  };
+}
+
+// MARK: - Repeated read with one changed value
+
+function repeatedReadCase(): ReplayCase {
+  const messages: OpenAIMessage[] = [
+    system(REPLAY_SYSTEM),
+    ...pressureTurns(606, 28),
+    user("What is the approved budget for the Atlas retrofit?"),
+    ...toolStep(
+      "call_read_1",
+      "read_file",
+      { path: "config/atlas.json" },
+      '{"project":"atlas","budget":"$42,000"}',
+    ),
+    user("The file changed. Read it again before answering."),
+    ...toolStep(
+      "call_read_2",
+      "read_file",
+      { path: "config/atlas.json" },
+      '{"project":"atlas","budget":"$47,500"}',
+    ),
+    user("What is the approved Atlas budget now?"),
+  ];
+  return {
+    id: "repeated-reads-changed-value",
+    title: "Repeated read with one changed value",
+    purpose:
+      "The same file is read twice with different contents. The newest value must win, not just appear.",
+    messages,
+    requiredFacts: ["$47,500"],
+    knownLostFacts: [],
+    orderedFacts: [{ earlier: "$42,000", later: "$47,500" }],
+    rawTokenRange: [27_000, 60_000],
+    expectBaselineOverflow: true,
+  };
+}
+
+// MARK: - Short dense control
+
+function shortDenseCase(): ReplayCase {
+  const messages: OpenAIMessage[] = [
+    system(REPLAY_SYSTEM),
+    user("Constraint A: the freeze window opens on 2026-01-05."),
+    assistant("Recorded A."),
+    user("Constraint B: only the payments service is exempt."),
+    assistant("Recorded B."),
+    user("Constraint C: rollback must finish inside 30 minutes."),
+    assistant("Recorded C."),
+    user("List the three release constraints."),
+  ];
+  return {
+    id: "short-dense-control",
+    title: "Short dense control",
+    purpose:
+      "Nothing needs compressing. Measures the fixed overhead virtualization adds to a small payload.",
+    messages,
+    requiredFacts: ["2026-01-05", "payments service", "30 minutes"],
+    knownLostFacts: [],
+    rawTokenRange: [60, 400],
+    expectBaselineOverflow: false,
+    // The fixed cost is the injected tool-schema text, which does not shrink with
+    // the payload: a ~2.4k-character request measures ~2.0x. Guards regressions
+    // in per-request overhead rather than the compression ratio.
+    maxOverheadRatio: 2.1,
+  };
+}
+
+// MARK: - Paginated JSON triage
+
+function jsonTriageCase(): ReplayCase {
+  const pages = incidentPages();
+  const messages: OpenAIMessage[] = [system(REPLAY_SYSTEM), ...pressureTurns(707, 28)];
+  messages.push(user(`Fetch ${INCIDENT_PAGE_BASE}1 and continue through every page.`));
+  for (let page = 1; page <= 5; page += 1) {
+    const url = `${INCIDENT_PAGE_BASE}${page}`;
+    messages.push(...toolStep(`call_page_${page}`, "web_fetch", { url }, pages[url] ?? "{}"));
+  }
+  messages.push(
+    user(
+      "Which record has severity error, which record has the largest latencyMs, and how many records share a trace id across pages?",
+    ),
+  );
+  return {
+    id: "json-triage",
+    title: "Paginated JSON triage",
+    purpose:
+      "Five reduced API pages: the rare error survives, while the unflagged outlier and cross-page join depend on unreduced records.",
+    messages,
+    requiredFacts: [RARE_ERROR_ID],
+    knownLostFacts: [OUTLIER_ID, TRACE_JOIN_ID],
+    rawTokenRange: [20_000, 60_000],
+    expectBaselineOverflow: true,
+  };
+}
+
+export function buildReplayCases(): ReplayCase[] {
+  return [
+    buildPatchCase(),
+    specRecentCase(),
+    specEvictedCase(),
+    diffCase(),
+    repeatedReadCase(),
+    shortDenseCase(),
+    jsonTriageCase(),
+  ];
+}
+
+export function replayCaseById(id: string): ReplayCase {
+  const found = buildReplayCases().find((testCase) => testCase.id === id);
+  if (!found) throw new Error(`Unknown replay case '${id}'`);
+  return found;
+}
