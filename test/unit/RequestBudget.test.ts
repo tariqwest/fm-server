@@ -143,6 +143,8 @@ describe("virtualize failure records", () => {
     expect(classifyFailure([{ reply: cutOff }])).toBe("cut-off tool call");
     const toolCall = `${cutOff}x\\"}"}}]}`;
     expect(classifyFailure([{ reply: toolCall }])).toBe("no final answer");
+    const missingBrace = toolCall.replace("}}]}", "}]}");
+    expect(classifyFailure([{ reply: missingBrace }])).toBe("malformed tool call");
     expect(classifyFailure([{ reply: " " }])).toBe("empty reply");
     expect(classifyFailure([{ reply: "Meridian, 3" }])).toBe("wrong answer");
     expect(classifyFailure([{ reply: "", error: "socket closed" }], "socket closed")).toBe(

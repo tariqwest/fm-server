@@ -25,6 +25,7 @@ export type FailureKind =
   | "overflow in a model call"
   | "overflow after a reply"
   | "cut-off tool call"
+  | "malformed tool call"
   | "no final answer"
   | "empty reply"
   | "wrong answer"
@@ -41,7 +42,9 @@ export function classifyFailure(calls: ModelCall[], error?: string): FailureKind
   }
   const reply = last?.reply.trim() ?? "";
   const toolCall = ToolCallHandler.detectToolCall(reply);
-  if (reply.includes('"tool_calls"') && !toolCall) return "cut-off tool call";
+  if (reply.includes('"tool_calls"') && !toolCall) {
+    return reply.endsWith("}") ? "malformed tool call" : "cut-off tool call";
+  }
   if (error || last?.error || !last) return "other error";
   if (toolCall) return "no final answer";
   return reply === "" ? "empty reply" : "wrong answer";
