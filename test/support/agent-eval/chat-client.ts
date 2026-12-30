@@ -17,6 +17,8 @@ export interface ChatResult {
   /** Set for HTTP errors and for error events inside a 200 event stream. */
   error?: string;
   content: string | null;
+  /** Set when the model declined: a 200 that ends with `content_filter`. */
+  refusal?: string;
   toolCalls: ToolCall[];
   finishReason: string;
   promptTokens: number;
@@ -39,7 +41,8 @@ export function isContextOverflow(message: string | undefined): boolean {
  * write something and the server withheld it, such as an unparsed internal call.
  */
 export function emptyReplyNote(result: ChatResult): string | undefined {
-  if (result.error || result.toolCalls.length > 0 || result.content?.trim()) return undefined;
+  if (result.error || result.refusal !== undefined) return undefined;
+  if (result.toolCalls.length > 0 || result.content?.trim()) return undefined;
   return `empty reply, ${result.completionTokens} tokens generated`;
 }
 
@@ -50,8 +53,8 @@ interface WireToolCall extends ToolCall {
 interface WireBody {
   error?: { message?: string };
   choices?: Array<{
-    message?: { content?: string | null; tool_calls?: ToolCall[] };
-    delta?: { content?: string; tool_calls?: WireToolCall[] };
+    message?: { content?: string | null; refusal?: string | null; tool_calls?: ToolCall[] };
+    delta?: { content?: string; refusal?: string; tool_calls?: WireToolCall[] };
     finish_reason?: string | null;
   }>;
   usage?: { prompt_tokens?: number; completion_tokens?: number };
@@ -68,6 +71,7 @@ function parseJson(text: string): WireBody | null {
 function parseBuffered(status: number, wire: string): ChatResult {
   const body = parseJson(wire);
   const choice = body?.choices?.[0];
+  const refusal = choice?.message?.refusal;
   const error =
     status !== 200 || body?.error
       ? (body?.error?.message ?? `HTTP ${status}: expected a JSON response`)
@@ -78,6 +82,7 @@ function parseBuffered(status: number, wire: string): ChatResult {
     status,
     ...(error ? { error } : {}),
     content: choice?.message?.content ?? null,
+    ...(typeof refusal === "string" ? { refusal } : {}),
     toolCalls: choice?.message?.tool_calls ?? [],
     finishReason: choice?.finish_reason ?? "stop",
     promptTokens: body?.usage?.prompt_tokens ?? 0,
@@ -115,6 +120,9 @@ export function parseEventStream(status: number, wire: string): ChatResult {
     if (chunk.error) result.error = chunk.error.message ?? "stream reported an error";
     const choice = chunk.choices?.[0];
     if (choice?.delta?.content) result.content = (result.content ?? "") + choice.delta.content;
+    if (choice?.delta?.refusal !== undefined) {
+      result.refusal = (result.refusal ?? "") + choice.delta.refusal;
+    }
     for (const { index: _index, ...call } of choice?.delta?.tool_calls ?? []) {
       result.toolCalls.push(call);
     }
