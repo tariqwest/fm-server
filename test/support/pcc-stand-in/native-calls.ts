@@ -38,6 +38,11 @@ export function callsAsText(
   native: WireToolCall[] | null | undefined,
   raw: string | undefined,
 ): string | undefined {
+  // Sometimes the markers are around the very JSON fm-server asks for.
+  const asked = /<\|tool_call>(?:call:)?\s*(\{\s*"tool_calls"[\s\S]*?)<tool_call\|>/.exec(
+    raw ?? "",
+  );
+  if (asked?.[1]) return asked[1].trim();
   const calls = native?.length
     ? native.map(({ function: call }) => readCall(call?.name, call?.arguments))
     : [...(raw ?? "").matchAll(/<\|tool_call>call:([\w.-]+)([\s\S]*?)<tool_call\|>/g)].map(
