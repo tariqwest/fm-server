@@ -13,6 +13,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { closeAppContext, createApp } from "../../../src/server/app.js";
+import { ModelBackend } from "../../../src/server/backend/ModelBackend.js";
+import {
+  defaultOutputReserveForWindow,
+  resolveModelWindow,
+} from "../../../src/server/context/config.js";
 import type { OpenAIMessage } from "../../../src/server/openai/index.js";
 import type { InferenceService } from "../../../src/server/sdk/InferenceService.js";
 import { estimatedTokens, pressureTurns } from "./fixtures.js";
@@ -178,9 +183,12 @@ export async function runAgentScenario(
   options: RunAgentOptions,
 ): Promise<AgentRunMetrics> {
   const started = performance.now();
-  const model = options.model ?? "pcc";
-  const contextWindow = options.contextWindow ?? 32768;
-  const outputReserve = options.outputReserve ?? 6000;
+  const requestedModel = options.model ?? process.env.FM_SERVER_EVAL_MODEL ?? "pcc";
+  const model = ModelBackend.normalizeModelID(requestedModel) ?? "pcc";
+  const inference = stubInference();
+  const contextWindow =
+    options.contextWindow ?? resolveModelWindow(model, "fmServe", { inference });
+  const outputReserve = options.outputReserve ?? defaultOutputReserveForWindow(contextWindow);
   const maxRecentTurns = options.maxRecentTurns ?? 4;
   const maxSteps = options.maxSteps ?? scenario.maxSteps;
 
@@ -193,7 +201,7 @@ export async function runAgentScenario(
   });
 
   const app = createApp({
-    inference: stubInference(),
+    inference,
     contextCacheDir,
     contextWindow,
     contextOutputReserve: outputReserve,

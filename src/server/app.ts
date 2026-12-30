@@ -9,7 +9,7 @@ import { ModelBackend } from "./backend/ModelBackend.js";
 import { FinishReason, FinishReasonResolver } from "./chat/FinishReasonResolver.js";
 import { ToolResolution } from "./chat/ToolResolution.js";
 import { runVirtualizedFmServe, translateMessagesForFm } from "./context/backend-adapter.js";
-import { resolveContextConfig } from "./context/config.js";
+import { resolveContextConfig, resolveModelWindow } from "./context/config.js";
 import { ContextStore } from "./context/store.js";
 import { CachedTokenizer } from "./context/tokenizer.js";
 import { VirtualizedRunner } from "./context/virtualized-runner.js";
@@ -35,7 +35,11 @@ export interface AppConfig {
   inference: InferenceService;
   /** Opt in to the SDK backend for requests using model `system`. */
   useSdkForSystem?: boolean;
-  /** Context-window override. Defaults to SDK-reported size for SDK, 32768 for fm-serve. */
+  /**
+   * Global context-window override. When set, it wins for every model.
+   * Otherwise `system` uses the SDK window (4k, or 8k when the SDK reports it)
+   * and `pcc` uses 32768.
+   */
   contextWindow?: number;
   /** Maximum number of recent user/assistant turns to retain during compaction (default 4). */
   contextMaxRecentTurns?: number;
@@ -114,8 +118,13 @@ export function createApp(config: AppConfig): Hono {
       "response_format",
     ];
     const unsupported = ["logprobs", "n", "stop", "presence_penalty", "frequency_penalty"];
-    const systemContextWindow =
-      config.contextWindow ?? (config.useSdkForSystem ? config.inference.contextSize : 4096);
+    const windowConfig = {
+      contextWindow: config.contextWindow,
+      inference: config.inference,
+    };
+    const systemBackend = config.useSdkForSystem ? "onDevice" : "fmServe";
+    const systemContextWindow = resolveModelWindow("system", systemBackend, windowConfig);
+    const pccContextWindow = resolveModelWindow("pcc", "fmServe", windowConfig);
     return c.json({
       object: "list",
       data: [
@@ -137,7 +146,7 @@ export function createApp(config: AppConfig): Hono {
           object: "model",
           created: 1719792000,
           owned_by: "apple",
-          context_window: config.contextWindow ?? 32768,
+          context_window: pccContextWindow,
           supported_parameters: sharedParams,
           unsupported_parameters: unsupported,
           notes:
@@ -324,7 +333,10 @@ export function createApp(config: AppConfig): Hono {
         debug(`virtualized token counting failed: ${message}`);
         return c.json({ error: { message, type: "invalid_request_error" } }, 400);
       }
-      const contextWindow = config.contextWindow ?? 4096;
+      const contextWindow = resolveModelWindow(route.model, backend, {
+        contextWindow: config.contextWindow,
+        inference: config.inference,
+      });
       const outputReserve =
         request.x_context_output_reserve ??
         request.max_tokens ??
@@ -412,8 +424,10 @@ export function createApp(config: AppConfig): Hono {
     // Prepare and budget the full folded context before opening an inference session.
     let prepared: Awaited<ReturnType<typeof prepareBudgetedContext>>;
     try {
-      const contextWindow =
-        config.contextWindow ?? (backend === "onDevice" ? config.inference.contextSize : 32768);
+      const contextWindow = resolveModelWindow(route.model, backend, {
+        contextWindow: config.contextWindow,
+        inference: config.inference,
+      });
       const outputReserve =
         request.x_context_output_reserve ??
         request.max_tokens ??

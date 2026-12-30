@@ -36,26 +36,25 @@ describeE2E("E2E: fm-server serve", () => {
 
   beforeAll(async () => {
     const root = join(import.meta.dirname, "../..");
-    const mainJs = join(root, "dist/cli/main.js");
-    const entryTs = join(root, "src/entry.ts");
+    const launcher = join(root, "bin/fm-server-server.js");
+    const built = join(root, "dist/server/index.js");
     const { existsSync } = await import("node:fs");
-
-    let command: string;
-    let args: string[];
-    if (existsSync(mainJs)) {
-      command = "node";
-      args = [mainJs, "serve", "--port", String(SERVER_PORT), "--token", SERVER_TOKEN];
-    } else if (existsSync(entryTs)) {
-      // Uncompiled path via tsx — no tsc emit required
-      command = join(root, "node_modules/.bin/tsx");
-      args = [entryTs, "serve", "--port", String(SERVER_PORT), "--token", SERVER_TOKEN];
-    } else {
-      throw new Error("Neither dist/cli/main.js nor src/entry.ts found");
+    if (!existsSync(built)) {
+      throw new Error("dist/server/index.js not found; run pnpm run build before e2e tests");
+    }
+    if (!existsSync(launcher)) {
+      throw new Error("bin/fm-server-server.js not found");
     }
 
-    serverProcess = spawn(command, args, {
+    serverProcess = spawn("node", [launcher], {
       stdio: ["inherit", "pipe", "pipe"],
       cwd: root,
+      env: {
+        ...process.env,
+        FM_SERVER_HOST: "127.0.0.1",
+        FM_SERVER_PORT: String(SERVER_PORT),
+        FM_SERVER_TOKEN: SERVER_TOKEN,
+      },
     });
 
     let serverOutput = "";
@@ -107,6 +106,13 @@ describeE2E("E2E: fm-server serve", () => {
     expect(body).toHaveProperty("object", "list");
     expect(body.data.map((m: { id: string }) => m.id)).toContain("system");
     expect(body.data.map((m: { id: string }) => m.id)).toContain("pcc");
+    const windows = Object.fromEntries(
+      body.data.map((m: { id: string; context_window: number }) => [m.id, m.context_window]),
+    );
+    expect(windows.pcc).toBe(32768);
+    expect(windows.system).toBeGreaterThan(0);
+    expect(windows.system).toBeLessThanOrEqual(8192);
+    expect(windows.system).not.toBe(32768);
   });
 
   it("chat completions endpoint routes system to fm-serve by default", async () => {

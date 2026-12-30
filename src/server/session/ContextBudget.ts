@@ -30,7 +30,11 @@ export async function countFmServeTokens(prompt: string, instructions?: string):
   return result.count;
 }
 
-/** Prepare bounded context using the selected backend's native token counter. */
+/**
+ * Prepare bounded context using the selected backend's native token counter.
+ * Callers must pass the per-model window from `resolveModelWindow`; `system`
+ * is 4k/8k and `pcc` is 32k unless a global override is configured.
+ */
 export async function prepareBudgetedContext(
   options: ContextBudgetOptions,
 ): Promise<BudgetedContext> {
