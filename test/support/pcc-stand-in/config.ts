@@ -91,7 +91,8 @@ const TEMPLATE = {
       id: "homeserver-ext/cheaperinf/gemma-4-31b-it",
       inputPerMTok: 0.065,
       outputPerMTok: 0.11,
-      extraBody: { provider: { quantizations: TEMPLATE_QUANTIZATIONS } },
+      // The token list shows tool calls that the host drops; see `native-calls.ts`.
+      extraBody: { logprobs: true, provider: { quantizations: TEMPLATE_QUANTIZATIONS } },
     },
   },
 };

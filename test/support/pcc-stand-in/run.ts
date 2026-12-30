@@ -432,6 +432,7 @@ export function summarize(requests: RequestRecord[], stopReason: string | undefi
   const answered = requests.filter((item) => item.outcome === "answered");
   const broken = requests.filter((item) => UNUSABLE.has(item.outcome));
   const thinking = answered.filter((item) => item.thinking).length;
+  const rebuilt = answered.filter((item) => item.rebuiltCall).length;
   const empty = answered.filter((item) => item.empty).length;
   const cutOff = answered.filter((item) => item.cutOff).length;
   const unmeasured = answered.filter((item) => item.measured === false).length;
@@ -445,6 +446,7 @@ export function summarize(requests: RequestRecord[], stopReason: string | undefi
     unusable: broken.length,
     promptTokens: total((item) => item.promptTokens),
     completionTokens: total((item) => item.completionTokens),
+    rebuiltCalls: answered.filter((item) => item.rebuiltCall).length,
     largestPrompt: Math.max(0, ...requests.map((item) => item.promptTokens)),
     costUsd: unpriced ? undefined : total((item) => item.costUsd ?? 0),
     hosts,
@@ -470,6 +472,11 @@ export function summarize(requests: RequestRecord[], stopReason: string | undefi
   if (stopReason) lines.push(`STOPPED EARLY: ${stopReason}. Later rows are not results.`);
   if (thinking > 0) {
     lines.push(`WARNING: thinking was on in ${thinking} replies; turn it off to compare with PCC`);
+  }
+  if (rebuilt > 0) {
+    lines.push(
+      `NOTE: ${rebuilt} replies had a tool call in the model's own format, rewritten as the JSON fm-server asks for`,
+    );
   }
   if (empty > 0) {
     lines.push(
