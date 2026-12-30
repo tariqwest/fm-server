@@ -18,7 +18,12 @@ import {
   resolveModelWindow,
 } from "./context/config.js";
 import { BoundaryEnclosure } from "./context/enclosure.js";
-import { HopLimitError, addUsage, resolveVirtualizeHops } from "./context/hop-loop.js";
+import {
+  HopBudgetError,
+  HopLimitError,
+  addUsage,
+  resolveVirtualizeHops,
+} from "./context/hop-loop.js";
 import { latestUserText } from "./context/map-reduce.js";
 import { resolveContextSessionId } from "./context/session-id.js";
 import { ContextStore } from "./context/store.js";
@@ -314,6 +319,7 @@ export function createApp(config: AppConfig): Hono {
 
     const strategy = request.x_context_strategy ?? (autoRoute ? "virtualize" : "compact");
     let instructions: string | undefined;
+    let hopInputBudget: number | undefined;
     let promptText: string;
     let enclosure: BoundaryEnclosure | undefined;
     if (strategy === "virtualize") {
@@ -390,6 +396,7 @@ export function createApp(config: AppConfig): Hono {
         request.max_tokens ??
         config.contextOutputReserve ??
         512;
+      hopInputBudget = contextWindow - outputReserve;
       if (contextTokens + outputReserve > contextWindow) {
         return c.json(
           {
@@ -577,6 +584,9 @@ export function createApp(config: AppConfig): Hono {
                 prompt: promptText,
                 maxInternalHops: contextConfig.maxInternalHops,
                 enclosure,
+                inputBudget: hopInputBudget,
+                countTokens: (followupPrompt) =>
+                  cachedTokenizer.count(followupPrompt, instructions),
                 infer: async (followupPrompt) => {
                   const followup = await session.respond(
                     followupPrompt,
@@ -653,6 +663,15 @@ export function createApp(config: AppConfig): Hono {
                 await stream.writeSSE({
                   data: JSON.stringify({
                     error: { message: err.message, type: "server_error" },
+                  }),
+                });
+                await stream.writeSSE({ data: "[DONE]" });
+                return;
+              }
+              if (err instanceof HopBudgetError) {
+                await stream.writeSSE({
+                  data: JSON.stringify({
+                    error: { message: err.message, type: "invalid_request_error" },
                   }),
                 });
                 await stream.writeSSE({ data: "[DONE]" });
@@ -798,6 +817,8 @@ export function createApp(config: AppConfig): Hono {
             prompt: promptText,
             maxInternalHops: contextConfig.maxInternalHops,
             enclosure,
+            inputBudget: hopInputBudget,
+            countTokens: (followupPrompt) => cachedTokenizer.count(followupPrompt, instructions),
             infer: async (followupPrompt) => {
               const followup = await session.respond(
                 followupPrompt,
@@ -829,6 +850,17 @@ export function createApp(config: AppConfig): Hono {
                 },
               },
               500,
+            );
+          }
+          if (err instanceof HopBudgetError) {
+            return c.json(
+              {
+                error: {
+                  message: err.message,
+                  type: "invalid_request_error",
+                },
+              },
+              400,
             );
           }
           throw err;

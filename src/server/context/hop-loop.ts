@@ -40,6 +40,18 @@ export class HopLimitError extends Error {
   }
 }
 
+export class HopBudgetError extends Error {
+  readonly tokens: number;
+  readonly budget: number;
+
+  constructor(tokens: number, budget: number) {
+    super(`Hop follow-up exceeds the virtualized input budget (${tokens} tokens).`);
+    this.name = "HopBudgetError";
+    this.tokens = tokens;
+    this.budget = budget;
+  }
+}
+
 export function partitionToolCalls(calls: ParsedToolCall[] | null): {
   internal: ParsedToolCall[];
   external: ParsedToolCall[];
@@ -100,6 +112,71 @@ export function sanitizeClientContent(text: string): string {
     .replaceAll("memory_search", "internal_retrieval");
 }
 
+function truncationNotice(executed: ExecutedInternalCall[], kept: string): string {
+  const id =
+    executed
+      .map((entry) => {
+        try {
+          const parsed = JSON.parse(entry.args) as { id?: unknown };
+          return typeof parsed.id === "string" ? parsed.id : undefined;
+        } catch {
+          return undefined;
+        }
+      })
+      .find((value) => value != null) ?? undefined;
+  const lastNumber = Number(kept.match(/(?:^|\n)(\d+): [^\n]*$/)?.[1]);
+  const startHint = Number.isInteger(lastNumber)
+    ? ` start=${lastNumber + 1}`
+    : " using a later start line";
+  const idHint = id ? ` id=${id}` : "";
+  return `[Result truncated to fit the context window. Fetch the rest with ccr_inspect${idHint}${startHint}.]`;
+}
+
+export async function fitHopFollowupPrompt(options: {
+  userPrompt: string;
+  executed: ExecutedInternalCall[];
+  inputBudget?: number;
+  countTokens?: (prompt: string) => Promise<number>;
+}): Promise<string> {
+  const full = buildHopFollowupPrompt(options.userPrompt, options.executed);
+  if (options.inputBudget == null || !options.countTokens) return full;
+  const budget = options.inputBudget;
+  const fullTokens = await options.countTokens(full);
+  if (fullTokens <= budget) return full;
+
+  const raw = options.executed.map((entry) => `${entry.name}: ${entry.result}`).join("\n");
+  let low = 0;
+  let high = raw.length;
+  let best: string | null = null;
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const kept = raw.slice(0, mid).replace(/\n[^\n]*$/, "");
+    const notice = truncationNotice(options.executed, kept);
+    const candidate = buildHopFollowupPrompt(options.userPrompt, [
+      { name: "retrieval", args: "{}", result: `${kept}\n${notice}` },
+    ]);
+    const tokens = await options.countTokens(candidate);
+    if (tokens <= budget) {
+      best = candidate;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  if (best) return best;
+
+  const empty = buildHopFollowupPrompt(options.userPrompt, [
+    {
+      name: "retrieval",
+      args: "{}",
+      result: truncationNotice(options.executed, ""),
+    },
+  ]);
+  const emptyTokens = await options.countTokens(empty);
+  if (emptyTokens <= budget) return empty;
+  throw new HopBudgetError(emptyTokens, budget);
+}
+
 export async function resolveVirtualizeHops(options: {
   initial: HopInferenceResult;
   prompt: string;
@@ -107,6 +184,8 @@ export async function resolveVirtualizeHops(options: {
   enclosure: BoundaryEnclosure;
   infer: (prompt: string) => Promise<HopInferenceResult>;
   onHop?: (hop: number) => Promise<void> | void;
+  inputBudget?: number;
+  countTokens?: (prompt: string) => Promise<number>;
 }): Promise<{
   content: string;
   /** Last model reply before sanitizing; server-side checks only. */
@@ -156,7 +235,13 @@ export async function resolveVirtualizeHops(options: {
 
     hops += 1;
     await options.onHop?.(hops);
-    const followup = await options.infer(buildHopFollowupPrompt(options.prompt, executed));
+    const followupPrompt = await fitHopFollowupPrompt({
+      userPrompt: options.prompt,
+      executed,
+      inputBudget: options.inputBudget,
+      countTokens: options.countTokens,
+    });
+    const followup = await options.infer(followupPrompt);
     content = followup.content;
     finishReason = followup.finishReason;
     usage = addUsage(usage, followup.usage);
