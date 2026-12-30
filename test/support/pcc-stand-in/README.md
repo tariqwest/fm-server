@@ -50,7 +50,9 @@ Run these from your own Terminal, in the repository.
          "id": "homeserver-ext/cheaperinf/gemma-4-31b-it",
          "inputPerMTok": 0.065,
          "outputPerMTok": 0.11,
-         "extraBody": {}
+         "extraBody": {
+           "provider": { "quantizations": ["fp16", "bf16", "fp8"] }
+         }
        }
      }
    }
@@ -65,8 +67,8 @@ Run these from your own Terminal, in the repository.
    - `extraBody` holds extra request fields. Use it to turn thinking off, because PCC's
      replies through `fm serve` have none. The field depends on the provider. Gemma
      needs none on this route. The summary warns when a model was thinking anyway.
-   - `quantizations` keeps Qwen off 4-bit builds, going by what each host reports. A
-     request fails if no host matches. It has not been tried with Gemma.
+   - `quantizations` keeps both models off 4-bit builds, going by what each host
+     reports. A request fails if no host matches.
    - Both models name one route on purpose. The gateway's routing group for Gemma can
      reach a Google route that writes its thinking into the answer.
 

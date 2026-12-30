@@ -65,6 +65,9 @@ export function configPath(home: string): string {
 
 // MARK: - Provider config
 
+// Without this filter the reseller may use a 4-bit build. It never falls back.
+const TEMPLATE_QUANTIZATIONS = ["fp16", "bf16", "fp8"];
+
 /**
  * Tariq's local gateway, checked on 2026-12-30. It needs no key. Both models are
  * pinned to CheaperInference: the gateway's Gemma group includes a Google route that
@@ -79,17 +82,16 @@ const TEMPLATE = {
       id: "homeserver-ext/cheaperinf/qwen3.8-27b",
       inputPerMTok: 0.13,
       outputPerMTok: 0.78,
-      // Without the filter the reseller may use a 4-bit build. It never falls back.
       extraBody: {
         reasoning: { effort: "none" },
-        provider: { quantizations: ["fp16", "bf16", "fp8"] },
+        provider: { quantizations: TEMPLATE_QUANTIZATIONS },
       },
     },
     second: {
       id: "homeserver-ext/cheaperinf/gemma-4-31b-it",
       inputPerMTok: 0.065,
       outputPerMTok: 0.11,
-      extraBody: {},
+      extraBody: { provider: { quantizations: TEMPLATE_QUANTIZATIONS } },
     },
   },
 };
