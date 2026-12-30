@@ -4,10 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { translateMessagesForFm } from "../../src/server/context/backend-adapter.js";
 import { resolveContextConfig } from "../../src/server/context/config.js";
-import { reducePayload } from "../../src/server/context/preprocessors.js";
+import { excerptForQuery, reducePayload } from "../../src/server/context/preprocessors.js";
 import { ContextStore } from "../../src/server/context/store.js";
 import { ToolSchemaThinner } from "../../src/server/context/tool-thinner.js";
 import { VirtualizedRunner } from "../../src/server/context/virtualized-runner.js";
+import {
+  OUTLIER_ID,
+  RETRY_SPEC_503_FACT,
+  RETRY_SPEC_HEADER_FACT,
+  incidentPages,
+  retrySpec,
+} from "../support/agent-eval/fixtures.js";
 
 const dirs: string[] = [];
 function store() {
@@ -45,6 +52,61 @@ describe("context virtualization", () => {
     expect(output).toContain("red");
     expect(output).not.toContain("\u001b");
     expect(output).toContain("+changed");
+  });
+
+  test("log reducer keeps a window around the first diagnostic", () => {
+    const lines = Array.from({ length: 120 }, (_, index) => `ok line ${index}`);
+    lines[40] = "error: first diagnostic TS2345";
+    lines[41] = "  parseConfig received an optional segment";
+    lines[90] = "error: later failure";
+    const output = reducePayload(lines.join("\n"));
+    expect(output).toContain("error: first diagnostic TS2345");
+    expect(output).toContain("parseConfig received an optional segment");
+    expect(output).toContain("ok line 32");
+    expect(output).toContain("error: later failure");
+    expect(output).not.toContain("ok line 60");
+  });
+
+  test("JSON reducer keeps query matches and numeric outliers", () => {
+    const page = incidentPages()["https://api.internal/incidents?page=3"] ?? "{}";
+    const output = reducePayload(
+      page,
+      "Which record has severity error, which record has the largest latencyMs, and how many records share a trace id across pages?",
+    );
+    expect(output).toContain(OUTLIER_ID);
+    expect(output).toContain("12400");
+  });
+
+  test("spec reducer keeps mid-document query matches instead of dropping them", () => {
+    const output = reducePayload(
+      retrySpec(),
+      "Which 429 rule, which 503 rule, and which retry header does the spec require?",
+    );
+    expect(output).toContain("# Retry policy specification");
+    expect(output).toContain(RETRY_SPEC_503_FACT);
+    expect(output).toContain(RETRY_SPEC_HEADER_FACT);
+    expect(output.length).toBeLessThan(retrySpec().length);
+  });
+
+  test("head and tail elision still bounds oversized payloads", () => {
+    const payload = `${"alpha ".repeat(3_000)}MIDNEEDLE${" omega".repeat(3_000)}`;
+    const output = reducePayload(payload);
+    expect(payload.length).toBeGreaterThan(24_000);
+    expect(output.length).toBeLessThan(payload.length);
+    expect(output).toContain("characters elided");
+    expect(output.startsWith("alpha")).toBe(true);
+    expect(output.endsWith("omega")).toBe(true);
+  });
+
+  test("query excerpts surface mid-document facts from a spilled spec", () => {
+    const excerpt = excerptForQuery(
+      retrySpec(),
+      "What does the fetched spec say about 503 retries and the retry header?",
+    );
+    expect(excerpt).toContain("429 responses are retried up to 3 times with a 250 ms base delay.");
+    expect(excerpt).toContain(RETRY_SPEC_503_FACT);
+    expect(excerpt).toContain(RETRY_SPEC_HEADER_FACT);
+    expect(excerpt.length).toBeLessThanOrEqual(1200);
   });
 
   test("thins schemas but pins active tools", () => {
@@ -86,6 +148,71 @@ describe("context virtualization", () => {
     const translated = translateMessagesForFm(recalled.messages);
     expect(translated.instructions).toContain("proactive_memory");
     expect(translated.instructions).toContain("TS2345");
+    runner.close();
+  });
+
+  test("compacts older turns into per-turn artifacts", () => {
+    const { config, store: contextStore } = store();
+    const runner = new VirtualizedRunner(contextStore, { ...config, maxRecentTurns: 1 });
+    const result = runner.prepare([
+      { role: "user", content: "Shipment 8811 from vendor Meridian arrived on day 2." },
+      { role: "assistant", content: "noted first shipment" },
+      { role: "user", content: "Shipment 8847 from vendor Meridian arrived on day 8." },
+      { role: "assistant", content: "noted last shipment" },
+      { role: "user", content: "recent question" },
+      { role: "assistant", content: "recent answer" },
+      { role: "user", content: "current" },
+    ]);
+    const summary = result.messages.find(
+      (message) =>
+        typeof message.content === "string" &&
+        message.content.includes("Earlier context is stored as artifact"),
+    );
+    expect(summary?.content).toContain("Per-turn artifacts:");
+    const ids = [...String(summary?.content).matchAll(/artifact ([a-f0-9]{64})/g)].map(
+      (match) => match[1],
+    );
+    const bodies = ids.map((id) => contextStore.get(id ?? "") ?? "");
+    expect(bodies.some((body) => body.includes("Shipment 8811 from vendor Meridian"))).toBe(true);
+    expect(bodies.some((body) => body.includes("Shipment 8847 from vendor Meridian"))).toBe(true);
+    expect(
+      bodies.some((body) => body.includes("Shipment 8811") && body.includes("Shipment 8847")),
+    ).toBe(false);
+    runner.close();
+  });
+
+  test("spills original tool output so a reduced JSON outlier stays inspectable", () => {
+    const { config, store: contextStore } = store();
+    const runner = new VirtualizedRunner(contextStore, config);
+    const page = incidentPages()["https://api.internal/incidents?page=3"] ?? "{}";
+    runner.prepare([
+      { role: "user", content: "Fetch the incident page." },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          {
+            id: "call_page",
+            type: "function",
+            function: {
+              name: "web_fetch",
+              arguments: '{"url":"https://api.internal/incidents?page=3"}',
+            },
+          },
+        ],
+      },
+      { role: "tool", tool_call_id: "call_page", content: page },
+      {
+        role: "user",
+        content: "Which record has the largest latencyMs?",
+      },
+    ]);
+    const spilled = contextStore
+      .search(OUTLIER_ID, 5)
+      .some((hit) => hit.body.includes(OUTLIER_ID) && hit.body.includes(page.slice(0, 20)));
+    expect(
+      spilled || contextStore.search("latencyMs", 5).some((hit) => hit.body.includes(OUTLIER_ID)),
+    ).toBe(true);
     runner.close();
   });
 });

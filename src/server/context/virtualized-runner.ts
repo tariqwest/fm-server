@@ -2,7 +2,7 @@ import type { OpenAIMessage } from "../openai/index.js";
 import { messageText } from "../openai/index.js";
 import type { OpenAITool } from "../openai/index.js";
 import { ContextCompactor } from "./compactor.js";
-import { PayloadPreprocessor } from "./preprocessors.js";
+import { excerptForQuery, PayloadPreprocessor } from "./preprocessors.js";
 import { DEFAULT_CONTEXT_SESSION_ID } from "./session-id.js";
 import type { ContextStore } from "./store.js";
 import { ToolSchemaThinner } from "./tool-thinner.js";
@@ -25,7 +25,33 @@ export class VirtualizedRunner {
     tools: OpenAITool[] = [],
     sessionId = DEFAULT_CONTEXT_SESSION_ID,
   ): { messages: OpenAIMessage[]; tools: OpenAITool[]; compactedMessages: number } {
+    const spilled = new Map<OpenAIMessage, string>();
+    for (const message of messages) {
+      if (message.role !== "tool" || typeof message.content !== "string" || !message.content) {
+        continue;
+      }
+      const id = this.store.put(message.content, "tool-output", sessionId);
+      this.store.indexTurn(id, message.content, sessionId);
+      spilled.set(message, id);
+    }
     let processed = this.preprocessor.process(messages);
+    processed = processed.map((message, index) => {
+      const original = messages[index];
+      const artifactId = original ? spilled.get(original) : undefined;
+      if (
+        !artifactId ||
+        message.role !== "tool" ||
+        typeof message.content !== "string" ||
+        typeof original?.content !== "string" ||
+        message.content === original.content
+      ) {
+        return message;
+      }
+      return {
+        ...message,
+        content: `${message.content}\n[full output stored as artifact ${artifactId}]`,
+      };
+    });
     const latestUser = [...processed].reverse().find((message) => message.role === "user");
     const referenced = processed.flatMap((message) => {
       const content = typeof message.content === "string" ? message.content : "";
@@ -34,13 +60,6 @@ export class VirtualizedRunner {
         .filter((id): id is string => Boolean(id));
     });
     for (const message of processed) {
-      if (
-        message.role === "tool" &&
-        typeof message.content === "string" &&
-        message.content.length > 4000
-      ) {
-        this.store.put(message.content, "tool-output", sessionId);
-      }
       if (
         message !== latestUser &&
         message.role !== "system" &&
@@ -56,12 +75,12 @@ export class VirtualizedRunner {
       .map((id) => ({ id, body: this.store.get(id, sessionId) }))
       .filter((item): item is { id: string; body: string } => Boolean(item.body));
     const relevantMemories =
-      explicit.length > 0
-        ? explicit.slice(0, 3)
-        : memories.filter((item) => !referenced.includes(item.id)).slice(0, 3);
+      memories.length > 0
+        ? memories.map(({ id, body }) => ({ id, body }))
+        : explicit.filter((item) => !referenced.includes(item.id)).slice(0, 3);
     if (relevantMemories.length > 0 && latestUser) {
       const proactive = relevantMemories
-        .map(({ id, body }) => `[${id}] ${body.slice(0, 1200)}`)
+        .map(({ id, body }) => `[${id}] ${excerptForQuery(body, query, 1200)}`)
         .join("\n");
       const expansion: OpenAIMessage = {
         role: "system",

@@ -118,4 +118,44 @@ describe("CCR session isolation", () => {
     expect(sameText).toContain("ALPHA-SECRET-991");
     runner.close();
   });
+
+  test("per-turn compaction artifacts stay inside one session and remain inspectable by id", () => {
+    const { config, store } = makeStore();
+    const runner = new VirtualizedRunner(store, { ...config, maxRecentTurns: 1 });
+    const prepared = runner.prepare(
+      [
+        { role: "user", content: "Shipment 8811 from vendor Meridian arrived on day 2." },
+        { role: "assistant", content: "noted first shipment" },
+        { role: "user", content: "Shipment 8847 from vendor Meridian arrived on day 8." },
+        { role: "assistant", content: "noted last shipment" },
+        { role: "user", content: "recent question" },
+        { role: "assistant", content: "recent answer" },
+        { role: "user", content: "current" },
+      ],
+      [],
+      "alpha",
+    );
+    const summary = prepared.messages.find(
+      (message) =>
+        typeof message.content === "string" &&
+        message.content.includes("Earlier context is stored as artifact"),
+    );
+    const ids = [...String(summary?.content).matchAll(/artifact ([a-f0-9]{64})/g)].map(
+      (match) => match[1] ?? "",
+    );
+    expect(ids.length).toBeGreaterThan(1);
+    expect(store.listArtifactIds("alpha").length).toBeGreaterThan(0);
+    expect(store.listArtifactIds("beta")).toEqual([]);
+    const alpha = new BoundaryEnclosure(store, "alpha");
+    const beta = new BoundaryEnclosure(store, "beta");
+    const inspected = ids
+      .map((id) => alpha.execute("ccr_inspect", JSON.stringify({ id, start: 1, end: 20 })))
+      .join("\n");
+    expect(inspected).toContain("Shipment 8811 from vendor Meridian arrived on day 2.");
+    expect(inspected).toContain("Shipment 8847 from vendor Meridian arrived on day 8.");
+    for (const id of ids) {
+      expect(beta.execute("ccr_inspect", JSON.stringify({ id }))).toContain("is not available");
+    }
+    runner.close();
+  });
 });

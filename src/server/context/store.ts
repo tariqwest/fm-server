@@ -37,7 +37,7 @@ export class ContextStore {
         "INSERT OR REPLACE INTO blobs (session_id, id, bytes, created_at, kind) VALUES (?, ?, ?, ?, ?)",
       )
       .run(sessionId, id, Buffer.byteLength(body), Date.now(), kind);
-    if (kind === "turn") {
+    if (kind === "turn" || kind === "tool-output") {
       this.db.prepare("DELETE FROM turn_fts WHERE session_id = ? AND id = ?").run(sessionId, id);
       this.db
         .prepare("INSERT INTO turn_fts (session_id, id, body) VALUES (?, ?, ?)")

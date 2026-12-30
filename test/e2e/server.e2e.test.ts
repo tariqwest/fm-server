@@ -2,7 +2,7 @@
 // server.e2e.test.ts — End-to-end tests against live server instance
 // ============================================================================
 
-import { describe, it, expect, beforeAll, afterAll } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { isNativeAvailable } from "javascript-apple-fm-sdk";
