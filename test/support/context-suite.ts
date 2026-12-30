@@ -263,7 +263,7 @@ function aggregationCase(seed: number): ContextCase {
       {
         mode: "virtualize",
         reason:
-          "Compaction drops shipment turns into one artifact and proactive memory returns at most three sliced hits, so the model cannot recount rows.",
+          "Proactive memory returns at most three sliced hits, so the model must inspect the per-turn artifacts to recount all four rows.",
       },
     ],
   };

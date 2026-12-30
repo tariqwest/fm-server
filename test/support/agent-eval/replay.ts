@@ -111,12 +111,6 @@ const RETAINED_TURNS_GAP: ReplayGap = {
     "virtualize keeps a fixed number of recent turns and never sheds them to fit the window, so the first prompt is over budget",
 };
 
-const HOP_PROMPT_GAP: ReplayGap = {
-  kind: "hop-overflow",
-  reason:
-    "the first prompt fits, but hop follow-ups accumulate inspect results without a budget check and outgrow the window",
-};
-
 /** Approximate counter used to calibrate transcripts (4 characters per token). */
 export function transcriptTokens(messages: OpenAIMessage[]): number {
   let chars = 0;
@@ -313,7 +307,7 @@ function repeatedReadCase(): ReplayCase {
     orderedFacts: [{ earlier: "$42,000", later: "$47,500" }],
     rawTokenRange: [27_000, 60_000],
     expectBaselineOverflow: true,
-    knownGaps: { "system-4k": RETAINED_TURNS_GAP, "system-8k": HOP_PROMPT_GAP },
+    knownGaps: { "system-4k": RETAINED_TURNS_GAP },
   };
 }
 
@@ -372,7 +366,7 @@ function jsonTriageCase(): ReplayCase {
     knownLostFacts: [],
     rawTokenRange: [20_000, 60_000],
     expectBaselineOverflow: true,
-    knownGaps: { "system-4k": RETAINED_TURNS_GAP, "system-8k": HOP_PROMPT_GAP },
+    knownGaps: { "system-4k": RETAINED_TURNS_GAP },
   };
 }
 

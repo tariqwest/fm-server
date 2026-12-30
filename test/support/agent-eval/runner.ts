@@ -219,7 +219,7 @@ export async function runAgentScenario(
   let emptyReply: string | undefined;
 
   try {
-    const phases: Array<string | undefined> = [undefined, scenario.followUp];
+    const phases = scenario.followUp === undefined ? [undefined] : [undefined, scenario.followUp];
     for (const followUp of phases) {
       if (followUp !== undefined) {
         messages.push({ role: "assistant", content: answer });

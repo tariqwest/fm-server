@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import type { FmServeInferenceService } from "../../src/server/fm-serve/FmServeInferenceService.js";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
+import { FmServeInferenceService } from "../../src/server/fm-serve/FmServeInferenceService.js";
 import {
   PCC_REQUEST_CAP,
   type RequestBudget,
@@ -9,6 +9,8 @@ import {
   requestCap,
   selectEvals,
 } from "../support/agent-eval/request-budget.js";
+import { runAgentScenario } from "../support/agent-eval/runner.js";
+import { scenarioById } from "../support/agent-eval/scenarios.js";
 
 describe("live evaluation request plan", () => {
   test("the default pcc set fits its cap even in the worst case", () => {
@@ -92,5 +94,27 @@ describe("live evaluation request cap", () => {
 
     restore();
     expect(adapter.respond as unknown).toBe(respond);
+  });
+});
+
+describe("agent loop request use", () => {
+  const respond = spyOn(FmServeInferenceService, "respond");
+  afterAll(() => respond.mockRestore());
+
+  test("a model that answers at once costs one request per phase", async () => {
+    respond.mockResolvedValue({
+      content: "done",
+      finishReason: "stop",
+      usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+    });
+    const run = async (id: string) => {
+      respond.mockClear();
+      const options = { model: "pcc", strategy: "compact", compression: "lite" } as const;
+      const result = await runAgentScenario(scenarioById(id), options);
+      return { requests: respond.mock.calls.length, answers: result.answers.length };
+    };
+
+    expect(await run("decisive-diff-hunk")).toEqual({ requests: 1, answers: 1 });
+    expect(await run("webfetch-spec-reversal")).toEqual({ requests: 2, answers: 2 });
   });
 });
