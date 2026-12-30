@@ -1,10 +1,20 @@
 import type { OpenAITool } from "../openai/index.js";
+import { DEFAULT_CONTEXT_SESSION_ID } from "./session-id.js";
 import type { ContextStore } from "./store.js";
 
 export const INTERNAL_TOOLS = ["ccr_inspect", "memory_search"] as const;
 
+export type InternalToolName = (typeof INTERNAL_TOOLS)[number];
+
+export function isInternalToolName(name: string): name is InternalToolName {
+  return (INTERNAL_TOOLS as readonly string[]).includes(name);
+}
+
 export class BoundaryEnclosure {
-  constructor(private readonly store: ContextStore) {}
+  constructor(
+    private readonly store: ContextStore,
+    private readonly sessionId = DEFAULT_CONTEXT_SESSION_ID,
+  ) {}
 
   definitions(): OpenAITool[] {
     return [
@@ -51,13 +61,13 @@ export class BoundaryEnclosure {
       const query = typeof value.query === "string" ? value.query : "";
       return JSON.stringify(
         this.store
-          .search(query, 5)
+          .search(query, 5, this.sessionId)
           .map(({ id, body, score }) => ({ id, body: body.slice(0, 1800), score })),
       );
     }
     if (name !== "ccr_inspect" || typeof value.id !== "string")
       return "Unknown internal tool or missing id";
-    const body = this.store.get(value.id);
+    const body = this.store.get(value.id, this.sessionId);
     if (!body) return `Artifact '${value.id}' is not available`;
     const lines = body.split("\n");
     const start = Number.isInteger(value.start) ? Math.max(1, Number(value.start)) : 1;

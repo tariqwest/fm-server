@@ -37,10 +37,13 @@ describeE2E("E2E: fm-server serve", () => {
   beforeAll(async () => {
     const root = join(import.meta.dirname, "../..");
     const launcher = join(root, "bin/fm-server-server.js");
-    const serverJs = join(root, "dist/server/index.js");
+    const built = join(root, "dist/server/index.js");
     const { existsSync } = await import("node:fs");
-    if (!existsSync(launcher) || !existsSync(serverJs)) {
-      throw new Error("E2E requires bin/fm-server-server.js and a built dist/server/index.js");
+    if (!existsSync(built)) {
+      throw new Error("dist/server/index.js not found; run pnpm run build before e2e tests");
+    }
+    if (!existsSync(launcher)) {
+      throw new Error("bin/fm-server-server.js not found");
     }
 
     serverProcess = spawn("node", [launcher], {
@@ -48,8 +51,8 @@ describeE2E("E2E: fm-server serve", () => {
       cwd: root,
       env: {
         ...process.env,
-        FM_SERVER_PORT: String(SERVER_PORT),
         FM_SERVER_HOST: "127.0.0.1",
+        FM_SERVER_PORT: String(SERVER_PORT),
         FM_SERVER_TOKEN: SERVER_TOKEN,
       },
     });
@@ -103,6 +106,13 @@ describeE2E("E2E: fm-server serve", () => {
     expect(body).toHaveProperty("object", "list");
     expect(body.data.map((m: { id: string }) => m.id)).toContain("system");
     expect(body.data.map((m: { id: string }) => m.id)).toContain("pcc");
+    const windows = Object.fromEntries(
+      body.data.map((m: { id: string; context_window: number }) => [m.id, m.context_window]),
+    );
+    expect(windows.pcc).toBe(32768);
+    expect(windows.system).toBeGreaterThan(0);
+    expect(windows.system).toBeLessThanOrEqual(8192);
+    expect(windows.system).not.toBe(32768);
   });
 
   it("chat completions endpoint routes system to fm-serve by default", async () => {

@@ -16,6 +16,7 @@ export interface ContextEngineConfig {
 
 export interface BlobMetadata {
   id: string;
+  sessionId: string;
   bytes: number;
   createdAt: number;
   kind: string;

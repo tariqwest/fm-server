@@ -24,6 +24,25 @@ interface CapturedPayload {
 }
 
 const payloads: CapturedPayload[] = [];
+let replayHop = 0;
+
+function artifactIdFrom(text: string): string | undefined {
+  return (
+    text.match(/artifact ([a-f0-9]{64})/)?.[1] ?? text.match(/\[([a-f0-9]{64})\]/)?.[1] ?? undefined
+  );
+}
+
+function hopToolCalls(
+  calls: Array<{ name: "ccr_inspect" | "memory_search"; args: Record<string, unknown> }>,
+): string {
+  return JSON.stringify({
+    tool_calls: calls.map((call, index) => ({
+      id: `call_replay_hop_${index + 1}`,
+      type: "function",
+      function: { name: call.name, arguments: JSON.stringify(call.args) },
+    })),
+  });
+}
 
 mock.module("fm-serve-anywhere", () => ({
   countTokens: async (text: string, options?: { instructions?: string }) => ({
@@ -34,6 +53,36 @@ mock.module("fm-serve-anywhere", () => ({
       prompt,
       ...(options?.instructions ? { instructions: options.instructions } : {}),
     });
+    const payload = `${options?.instructions ?? ""}\n${prompt}`;
+    if (!prompt.includes("Internal retrieval results:")) replayHop = 0;
+    if (prompt.includes("Internal retrieval results:")) {
+      const ids = [...new Set(prompt.match(/[a-f0-9]{64}/g) ?? [])].slice(0, 5);
+      if (replayHop < 2 && ids.length > 0) {
+        replayHop += 1;
+        return {
+          text: hopToolCalls(
+            ids.map((id) => ({
+              name: "ccr_inspect" as const,
+              args: { id, start: 1, end: 200 },
+            })),
+          ),
+        };
+      }
+      return { text: "replayed answer" };
+    }
+    const artifactId = artifactIdFrom(payload);
+    const calls: Array<{ name: "ccr_inspect" | "memory_search"; args: Record<string, unknown> }> =
+      [];
+    if (payload.includes("ccr_inspect") && artifactId) {
+      calls.push({ name: "ccr_inspect", args: { id: artifactId, start: 1, end: 400 } });
+    }
+    if (payload.includes("memory_search")) {
+      calls.push({ name: "memory_search", args: { query: prompt } });
+    }
+    if (calls.length > 0) {
+      replayHop = 1;
+      return { text: hopToolCalls(calls) };
+    }
     return { text: "replayed answer" };
   },
   fmServeAvailable: async () => [],
@@ -60,7 +109,9 @@ const stubInference = {
 interface ReplayOutcome {
   status: number;
   promptTokens: number;
+  firstPromptTokens: number;
   payload: string | null;
+  hopPayload: string | null;
   inferenceCalls: number;
   error?: string;
 }
@@ -81,24 +132,32 @@ async function runReplay(
   try {
     const response = await app.request("/v1/chat/completions", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-session-id": "replay" },
       body: JSON.stringify({
         model: "system",
         messages: testCase.messages,
         tools: AGENT_TOOLS,
         x_context_strategy: strategy,
         x_context_output_reserve: OUTPUT_RESERVE,
+        x_session_id: "replay",
       }),
     });
     const body = (await response.json()) as {
       usage?: { prompt_tokens?: number };
       error?: { message?: string };
     };
-    const captured = payloads.slice(before).at(-1);
+    const captured = payloads.slice(before);
+    const first = captured[0];
+    const joined = captured
+      .map((entry) => `${entry.instructions ?? ""}\n${entry.prompt}`)
+      .join("\n\n");
+    const firstPayload = first ? `${first.instructions ?? ""}\n${first.prompt}` : null;
     return {
       status: response.status,
       promptTokens: body.usage?.prompt_tokens ?? 0,
-      payload: captured ? `${captured.instructions ?? ""}\n${captured.prompt}` : null,
+      firstPromptTokens: firstPayload ? Math.ceil(firstPayload.length / 4) : 0,
+      payload: firstPayload,
+      hopPayload: captured.length > 0 ? joined : null,
       inferenceCalls: payloads.length - before,
       ...(body.error?.message ? { error: body.error.message } : {}),
     };
@@ -148,32 +207,40 @@ test("replay cases keep their required facts inside the input budget", async () 
       );
       continue;
     }
-    if (first.promptTokens > INPUT_BUDGET) {
+    if (first.firstPromptTokens > INPUT_BUDGET) {
       failures.push(
-        `${testCase.id}: virtualize used ${first.promptTokens} tokens, over ${INPUT_BUDGET}`,
+        `${testCase.id}: virtualize used ${first.firstPromptTokens} tokens, over ${INPUT_BUDGET}`,
       );
     }
     const payload = first.payload ?? "";
-    const missing = testCase.requiredFacts.filter((fact) => !payload.includes(fact));
+    const hopPayload = first.hopPayload ?? payload;
+    const singleShotMissing = testCase.requiredFacts.filter((fact) => !payload.includes(fact));
+    const missing = testCase.requiredFacts.filter((fact) => !hopPayload.includes(fact));
     if (missing.length > 0) {
       failures.push(`${testCase.id}: missing required facts ${JSON.stringify(missing)}`);
     }
     if (!payload.includes("Additional function schemas (text fallback)")) {
       failures.push(`${testCase.id}: tool schemas were not injected`);
     }
+    if (
+      !payload.includes('"name": "ccr_inspect"') ||
+      !payload.includes('"name": "memory_search"')
+    ) {
+      failures.push(`${testCase.id}: internal retrieval schemas were not injected`);
+    }
     for (const tool of AGENT_TOOLS) {
       if (!payload.includes(`"name": "${tool.function.name}"`)) {
         failures.push(`${testCase.id}: tool ${tool.function.name} missing from the payload`);
       }
     }
-    if (first.payload !== second.payload) {
+    if (first.hopPayload !== second.hopPayload) {
       failures.push(`${testCase.id}: captured payload is not deterministic`);
     }
 
     const orderChecks: string[] = [];
     for (const pair of testCase.orderedFacts ?? []) {
-      const earlierIndex = payload.indexOf(pair.earlier);
-      const laterIndex = payload.indexOf(pair.later);
+      const earlierIndex = hopPayload.indexOf(pair.earlier);
+      const laterIndex = hopPayload.indexOf(pair.later);
       const ordered = laterIndex >= 0 && (earlierIndex < 0 || laterIndex > earlierIndex);
       orderChecks.push(`${pair.later}:${ordered ? "ok" : "out-of-order"}`);
       if (!ordered) {
@@ -181,15 +248,21 @@ test("replay cases keep their required facts inside the input budget", async () 
       }
     }
 
-    const confirmedLost = testCase.knownLostFacts.filter((fact) => !payload.includes(fact));
-    const resolvedKnown = testCase.knownLostFacts.filter((fact) => payload.includes(fact));
+    const confirmedLost = testCase.knownLostFacts.filter((fact) => !hopPayload.includes(fact));
+    const resolvedKnown = testCase.knownLostFacts.filter((fact) => hopPayload.includes(fact));
     const resolvedContext = resolvedKnown.map((fact) => {
-      const index = payload.indexOf(fact);
-      return payload.slice(Math.max(0, index - 80), index + fact.length + 40);
+      const index = hopPayload.indexOf(fact);
+      return hopPayload.slice(Math.max(0, index - 80), index + fact.length + 40);
     });
+    const hopMissReasons = confirmedLost.map((fact) => ({
+      fact,
+      reason: payload.includes(fact)
+        ? "present in the first prompt"
+        : "absent from the first prompt and from hop inspect/search results; likely dropped before CCR spill",
+    }));
 
     if (testCase.maxOverheadRatio != null && baseline.promptTokens > 0) {
-      const ratio = first.promptTokens / baseline.promptTokens;
+      const ratio = first.firstPromptTokens / baseline.promptTokens;
       if (ratio > testCase.maxOverheadRatio) {
         failures.push(
           `${testCase.id}: virtualize overhead ${ratio.toFixed(2)}x exceeds ${testCase.maxOverheadRatio}x`,
@@ -202,18 +275,21 @@ test("replay cases keep their required facts inside the input budget", async () 
       rawTokens,
       baseline: { status: baseline.status, promptTokens: baseline.promptTokens },
       virtual: {
-        promptTokens: first.promptTokens,
-        wholeRequestReductionPct: percentReduction(rawTokens, first.promptTokens),
+        promptTokens: first.firstPromptTokens,
+        wholeRequestReductionPct: percentReduction(rawTokens, first.firstPromptTokens),
       },
       toolCharsBefore: toolChars(testCase.messages),
       required: testCase.requiredFacts.length - missing.length,
       missing,
+      singleShotMissing,
+      inferenceCalls: first.inferenceCalls,
       confirmedLost,
       resolvedKnown,
       resolvedContext,
+      hopMissReasons,
       payloadChars: { baseline: baseline.payload?.length ?? 0, virtual: payload.length },
       orderChecks,
-      deterministic: first.payload === second.payload,
+      deterministic: first.hopPayload === second.hopPayload,
     });
   }
 

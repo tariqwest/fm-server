@@ -28,6 +28,7 @@ interface ReplayRow {
   missing: string[];
   confirmedLost: string[];
   resolvedKnown: string[];
+  hopMissReasons?: Array<{ fact: string; reason: string }>;
   orderChecks: string[];
   deterministic: boolean;
 }
@@ -75,6 +76,12 @@ function scorecard(report: ReplayReport): string {
     .map((row) => `  ${row.id}: ${row.resolvedKnown.join(", ")}`);
   const sections = [header, ...lines];
   if (losses.length > 0) sections.push("", "Measured losses (documented, not failures)", ...losses);
+  const hopMisses = report.rows.flatMap((row) =>
+    (row.hopMissReasons ?? []).map((miss) => `  ${row.id}: ${miss.fact} — ${miss.reason}`),
+  );
+  if (hopMisses.length > 0) {
+    sections.push("", "Hop misses (fact still unreachable after inspect/search)", ...hopMisses);
+  }
   if (resolved.length > 0) {
     sections.push("", "Known losses that now survive — update knownLostFacts", ...resolved);
   }

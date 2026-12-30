@@ -13,6 +13,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { closeAppContext, createApp } from "../../../src/server/app.js";
+import { ModelBackend } from "../../../src/server/backend/ModelBackend.js";
+import {
+  defaultOutputReserveForWindow,
+  resolveModelWindow,
+} from "../../../src/server/context/config.js";
 import type { OpenAIMessage } from "../../../src/server/openai/index.js";
 import type { InferenceService } from "../../../src/server/sdk/InferenceService.js";
 import { estimatedTokens, pressureTurns } from "./fixtures.js";
@@ -144,7 +149,10 @@ async function postChat(
   for (let attempt = 0; ; attempt += 1) {
     const response = await app.request("/v1/chat/completions", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        ...(typeof body.x_session_id === "string" ? { "x-session-id": body.x_session_id } : {}),
+      },
       body: payload,
     });
     const json = (await response.json().catch(() => ({
@@ -178,9 +186,12 @@ export async function runAgentScenario(
   options: RunAgentOptions,
 ): Promise<AgentRunMetrics> {
   const started = performance.now();
-  const model = options.model ?? "pcc";
-  const contextWindow = options.contextWindow ?? 32768;
-  const outputReserve = options.outputReserve ?? 6000;
+  const requestedModel = options.model ?? process.env.FM_SERVER_EVAL_MODEL ?? "pcc";
+  const model = ModelBackend.normalizeModelID(requestedModel) ?? "pcc";
+  const inference = stubInference();
+  const contextWindow =
+    options.contextWindow ?? resolveModelWindow(model, "fmServe", { inference });
+  const outputReserve = options.outputReserve ?? defaultOutputReserveForWindow(contextWindow);
   const maxRecentTurns = options.maxRecentTurns ?? 4;
   const maxSteps = options.maxSteps ?? scenario.maxSteps;
 
@@ -193,7 +204,7 @@ export async function runAgentScenario(
   });
 
   const app = createApp({
-    inference: stubInference(),
+    inference,
     contextCacheDir,
     contextWindow,
     contextOutputReserve: outputReserve,
@@ -239,6 +250,7 @@ export async function runAgentScenario(
           x_context_strategy: options.strategy,
           x_context_compression: options.compression,
           x_context_output_reserve: outputReserve,
+          x_session_id: `eval-${scenario.id}`,
         };
         const { status, json } = await postChat(app, body);
         if (status !== 200) {

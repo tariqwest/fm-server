@@ -2,7 +2,8 @@ import type { OpenAIMessage } from "../openai/index.js";
 import { messageText } from "../openai/index.js";
 import type { OpenAITool } from "../openai/index.js";
 import { ContextCompactor } from "./compactor.js";
-import { PayloadPreprocessor, excerptForQuery } from "./preprocessors.js";
+import { excerptForQuery, PayloadPreprocessor } from "./preprocessors.js";
+import { DEFAULT_CONTEXT_SESSION_ID } from "./session-id.js";
 import type { ContextStore } from "./store.js";
 import { ToolSchemaThinner } from "./tool-thinner.js";
 import type { ContextEngineConfig } from "./types.js";
@@ -22,14 +23,15 @@ export class VirtualizedRunner {
   prepare(
     messages: OpenAIMessage[],
     tools: OpenAITool[] = [],
+    sessionId = DEFAULT_CONTEXT_SESSION_ID,
   ): { messages: OpenAIMessage[]; tools: OpenAITool[]; compactedMessages: number } {
     const spilled = new Map<OpenAIMessage, string>();
     for (const message of messages) {
       if (message.role !== "tool" || typeof message.content !== "string" || !message.content) {
         continue;
       }
-      const id = this.store.put(message.content, "tool-output");
-      this.store.indexTurn(id, message.content);
+      const id = this.store.put(message.content, "tool-output", sessionId);
+      this.store.indexTurn(id, message.content, sessionId);
       spilled.set(message, id);
     }
     let processed = this.preprocessor.process(messages);
@@ -63,14 +65,14 @@ export class VirtualizedRunner {
         message.role !== "system" &&
         typeof message.content === "string"
       ) {
-        this.store.put(`${message.role}: ${message.content}`, "turn");
+        this.store.put(`${message.role}: ${message.content}`, "turn", sessionId);
       }
     }
     const query = messageText(latestUser ?? { role: "user", content: "" }) ?? "";
-    const memories = this.store.search(query, 3);
-    const artifactIds = this.store.listArtifactIds();
+    const memories = this.store.search(query, 3, sessionId);
+    const artifactIds = this.store.listArtifactIds(sessionId);
     const explicit = [...new Set([...referenced, ...artifactIds])]
-      .map((id) => ({ id, body: this.store.get(id) }))
+      .map((id) => ({ id, body: this.store.get(id, sessionId) }))
       .filter((item): item is { id: string; body: string } => Boolean(item.body));
     const relevantMemories =
       memories.length > 0
@@ -87,14 +89,20 @@ export class VirtualizedRunner {
       const insertion = processed.indexOf(latestUser);
       processed = [...processed.slice(0, insertion), expansion, ...processed.slice(insertion)];
     }
-    const compacted = this.compactor.compact(processed, this.config.maxRecentTurns);
+    const compacted = this.compactor.compact(processed, this.config.maxRecentTurns, sessionId);
+    const hinted: OpenAIMessage[] = [
+      {
+        role: "system",
+        content:
+          "Spilled artifacts can be retrieved with server-private tools. Call ccr_inspect with an artifact id, or memory_search with a query, when the prompt does not already contain the needed fact. These tools are not available to the client.",
+      },
+      ...compacted.messages,
+    ];
     const active = new Set(
-      compacted.messages.flatMap(
-        (message) => message.tool_calls?.map((call) => call.function.name) ?? [],
-      ),
+      hinted.flatMap((message) => message.tool_calls?.map((call) => call.function.name) ?? []),
     );
     return {
-      messages: compacted.messages,
+      messages: hinted,
       tools: this.thinner.thin(tools, active),
       compactedMessages: compacted.compactedMessages,
     };
