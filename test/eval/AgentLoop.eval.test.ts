@@ -19,7 +19,8 @@
 //   FM_SERVER_EVAL_CASE=<id>    only run one scenario
 //   FM_SERVER_EVAL_MODEL=pcc    model id (system | pcc), default pcc
 //   FM_SERVER_EVAL_SET=core     core | full, default core on pcc, full on system
-//   FM_SERVER_EVAL_MAX_REQUESTS=70  stop after this many model requests
+//   FM_SERVER_EVAL_MAX_REQUESTS=40  stop after this many model requests
+//   FM_SERVER_EVAL_RECORD=<file>  append every row, request, and raw reply as JSON Lines
 //   FM_SERVER_EVAL_STRICT=1     fail on graded misses, errors, or overflow
 // ============================================================================
 
@@ -30,7 +31,7 @@ import {
   liveStopReason,
   resolveLiveTarget,
 } from "../support/agent-eval/diagnostics.js";
-import { describeFailure } from "../support/agent-eval/failure-record.js";
+import { describeFailure, saveRow } from "../support/agent-eval/failure-record.js";
 import { type AgentMode, describePartialRun } from "../support/agent-eval/request-budget.js";
 import {
   type AgentRunMetrics,
@@ -159,6 +160,8 @@ evalDescribe("agent loop — live context matrix", () => {
           break;
         }
         finished.push(label);
+        const calls = live.budget.calls.slice(firstCall);
+        saveRow({ row: label, ...result, calls });
 
         const summary = summarizeGrade(result.grade);
         const checks = result.grade?.checks ?? [];
@@ -180,9 +183,9 @@ evalDescribe("agent loop — live context matrix", () => {
           mode.strategy === "virtualize" &&
           (result.error || result.termination !== "answer" || misses.length > 0)
         ) {
-          const calls = live.budget.calls.slice(firstCall);
-          virtualizeFailures.push(describeFailure(label, calls, result.error));
+          virtualizeFailures.push(describeFailure(label, calls, result.error, result.refusal));
         }
+        if (result.refusal !== undefined) failures.push(`${label}: refused: ${result.refusal}`);
         if (result.emptyReply) failures.push(`${label}: ${result.emptyReply}`);
         if (result.termination === "max_steps") {
           failures.push(`${label}: hit the ${scenario.maxSteps}-step budget without an answer`);

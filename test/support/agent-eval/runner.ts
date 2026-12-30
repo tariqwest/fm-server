@@ -43,7 +43,7 @@ export interface TurnMetrics {
   hops: number;
 }
 
-export type TerminationReason = "answer" | "empty" | "max_steps" | "error";
+export type TerminationReason = "answer" | "refused" | "empty" | "max_steps" | "error";
 
 export interface AgentRunMetrics {
   scenarioId: string;
@@ -56,6 +56,7 @@ export interface AgentRunMetrics {
   error?: string;
   /** Set when the last reply was a 200 with nothing in it. */
   emptyReply?: string;
+  refusal?: string;
   steps: number;
   toolCalls: number;
   invalidToolCalls: number;
@@ -217,6 +218,7 @@ export async function runAgentScenario(
   let error: string | undefined;
   let answer = "";
   let emptyReply: string | undefined;
+  let refusal: string | undefined;
 
   try {
     const phases = scenario.followUp === undefined ? [undefined] : [undefined, scenario.followUp];
@@ -270,8 +272,9 @@ export async function runAgentScenario(
         if (calls.length === 0) {
           answer = result.content ?? "";
           answers.push(answer);
+          refusal = result.refusal;
           emptyReply = emptyReplyNote(result);
-          termination = emptyReply ? "empty" : "answer";
+          termination = refusal !== undefined ? "refused" : emptyReply ? "empty" : "answer";
           break;
         }
 
@@ -316,6 +319,7 @@ export async function runAgentScenario(
       answers,
       ...(error ? { error } : {}),
       ...(emptyReply ? { emptyReply } : {}),
+      ...(refusal !== undefined ? { refusal } : {}),
       steps,
       toolCalls,
       invalidToolCalls,

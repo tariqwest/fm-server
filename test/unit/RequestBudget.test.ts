@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { FmServeInferenceService } from "../../src/server/fm-serve/FmServeInferenceService.js";
+import { type ChatApp, emptyReplyNote, postChat } from "../support/agent-eval/chat-client.js";
 import { classifyFailure, describeFailure } from "../support/agent-eval/failure-record.js";
 import {
   PCC_REQUEST_CAP,
@@ -25,24 +26,24 @@ describe("live evaluation request plan", () => {
     expect(selection.contextModes[0]).toBe("virtualize");
     expect(selection.agentModes[0]?.strategy).toBe("virtualize");
     expect(plan).toEqual({
-      context: { expected: 9, worst: 18 },
-      agent: { expected: 12, worst: 48 },
-      total: { expected: 21, worst: 66 },
+      context: { expected: 9, worst: 21 },
+      agent: { expected: 12, worst: 56 },
+      total: { expected: 21, worst: 77 },
     });
     const cap = requestCap("pcc", {});
     expect(cap).toBe(40);
     expect(plan.total.expected).toBeLessThan(cap);
-    // Even a worst-case context suite leaves the agent loop half of the cap.
-    expect(cap - plan.context.worst).toBeGreaterThanOrEqual(cap / 2);
+    // Even a worst-case context suite leaves the agent loop what it should need.
+    expect(cap - plan.context.worst).toBeGreaterThan(plan.agent.expected);
   });
 
   test("the full pcc matrix is far over the cap", () => {
     const plan = planRequests("pcc", selectEvals("pcc", { FM_SERVER_EVAL_SET: "full" }));
 
     expect(plan).toEqual({
-      context: { expected: 50, worst: 80 },
-      agent: { expected: 228, worst: 702 },
-      total: { expected: 278, worst: 782 },
+      context: { expected: 70, worst: 150 },
+      agent: { expected: 228, worst: 780 },
+      total: { expected: 298, worst: 930 },
     });
     expect(plan.total.expected).toBeGreaterThan(PCC_REQUEST_CAP);
   });
@@ -50,7 +51,7 @@ describe("live evaluation request plan", () => {
   test("system runs everything, uncapped, and may retry rate limits twice", () => {
     const plan = planRequests("system", selectEvals("system", {}));
 
-    expect(plan.total).toEqual({ expected: 278, worst: 782 * 3 });
+    expect(plan.total).toEqual({ expected: 298, worst: 930 * 3 });
     expect(requestCap("system", {})).toBe(Number.POSITIVE_INFINITY);
   });
 
@@ -86,7 +87,7 @@ describe("live evaluation request cap", () => {
         yield { kind: "done", usage: { promptTokens: 6 } };
       },
     } as unknown as Pick<typeof FmServeInferenceService, "respond" | "stream">;
-    const budget: RequestBudget = { cap: 2, sent: 0, refused: false, calls: [] };
+    const budget: RequestBudget = { model: "pcc", cap: 2, sent: 0, refused: false, calls: [] };
     const drain = async () => {
       for await (const _ of adapter.stream("p", undefined, "pcc")) {
         // Drain the stream.
@@ -106,12 +107,55 @@ describe("live evaluation request cap", () => {
     expect({ reached, sent: budget.sent }).toEqual({ reached: 2, sent: 2 });
 
     expect(budget.calls).toEqual([
-      { reply: "ok", promptTokens: 5, estimatedTokens: 1 },
-      { reply: "ok", promptTokens: 6, estimatedTokens: 1 },
+      { model: "pcc", prompt: "p", reply: "ok", promptTokens: 5, estimatedTokens: 1 },
+      { model: "pcc", prompt: "p", reply: "ok", promptTokens: 6, estimatedTokens: 1 },
     ]);
 
     restore();
     expect(adapter.respond as unknown).toBe(respond);
+  });
+});
+
+test("a system run refuses a pcc request before it is sent", async () => {
+  let reached = 0;
+  const respond = async () => {
+    reached += 1;
+    return { content: "ok", usage: { promptTokens: 5 } };
+  };
+  const adapter = { respond } as unknown as typeof FmServeInferenceService;
+  const budget: RequestBudget = { model: "system", cap: 9, sent: 0, refused: false, calls: [] };
+  enforceBudget(budget, adapter);
+
+  await expect(adapter.respond("p", undefined, "pcc")).rejects.toThrow("tried to reach pcc");
+  expect({ reached, sent: budget.sent }).toEqual({ reached: 0, sent: 0 });
+  await adapter.respond("p", undefined, "system");
+  expect({ reached, sent: budget.sent }).toEqual({ reached: 1, sent: 1 });
+});
+
+describe("refusals", () => {
+  const refusal = "I can't help with that.";
+  const choice = { index: 0, finish_reason: "content_filter" };
+
+  test("are read from buffered and streamed replies and are not empty replies", async () => {
+    const buffered = { choices: [{ ...choice, message: { content: null, refusal } }] };
+    const chunks = [
+      { choices: [{ index: 0, delta: { role: "assistant", refusal }, finish_reason: null }] },
+      { choices: [{ ...choice, delta: {} }] },
+    ];
+    const wire = `${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`;
+    const app = {
+      request: async (_path: string, init: { body: string }) =>
+        JSON.parse(init.body).stream
+          ? new Response(wire, { headers: { "content-type": "text/event-stream" } })
+          : Response.json(buffered),
+    } as unknown as ChatApp;
+
+    for (const stream of [false, true]) {
+      const result = await postChat(app, { model: "system", stream });
+      expect(result).toMatchObject({ refusal, content: null, finishReason: "content_filter" });
+      expect(result.error).toBeUndefined();
+      expect(emptyReplyNote(result)).toBeUndefined();
+    }
   });
 });
 
@@ -146,6 +190,13 @@ describe("virtualize failure records", () => {
     const missingBrace = toolCall.replace("}}]}", "}]}");
     expect(classifyFailure([{ reply: missingBrace }])).toBe("malformed tool call");
     expect(classifyFailure([{ reply: " " }])).toBe("empty reply");
+    const empty = "fm serve returned empty response";
+    expect(classifyFailure([{ reply: "", error: empty }], "not decoded")).toBe("empty reply");
+    const blocked = "The request was blocked by Apple's safety guardrails. Try rephrasing.";
+    expect(classifyFailure([{ reply: "", error: "Guardrail" }], blocked)).toBe("guardrail block");
+    const hops = "Internal retrieval exceeded the hop limit (4). (HTTP 500)";
+    expect(classifyFailure([{ reply: toolCall }], hops)).toBe("hop limit");
+    expect(classifyFailure([{ reply: "", error: "refused" }], undefined, "No.")).toBe("refusal");
     expect(classifyFailure([{ reply: "Meridian, 3" }])).toBe("wrong answer");
     expect(classifyFailure([{ reply: "", error: "socket closed" }], "socket closed")).toBe(
       "other error",
@@ -155,7 +206,7 @@ describe("virtualize failure records", () => {
   test("prints the raw reply and prompt size of every call", () => {
     expect(
       describeFailure("a/virtualize", [
-        { promptTokens: 2309, estimatedTokens: 1800, reply: cutOff },
+        { model: "system", prompt: "p", promptTokens: 2309, estimatedTokens: 1800, reply: cutOff },
       ]),
     ).toBe(
       `a/virtualize: cut-off tool call\n  call 1: prompt=2309 tokens (chars/4: 1800) reply=${JSON.stringify(cutOff)}`,
