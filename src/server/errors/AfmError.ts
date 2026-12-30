@@ -244,6 +244,12 @@ const KNOWN_KINDS = [
 
 function classifyMessage(raw: string): AfmError {
   const desc = raw.toLowerCase();
+  // A closed socket says "ECONNREFUSED", which is not a model refusal.
+  if (desc.includes("econnrefused")) return { kind: "unknown", message: raw };
+  // fm-serve-anywhere's text for a reply without content.
+  if (/returned empty (?:response|stream)/.test(desc)) {
+    return { kind: "decodingFailure", message: raw };
+  }
   if (containsAny(desc, ["refused", "refusal", "declined"])) {
     return { kind: "refusal", explanation: raw };
   }
@@ -261,8 +267,17 @@ function classifyMessage(raw: string): AfmError {
   if (containsAny(desc, ["rate limit", "ratelimited", "rate_limit", "http 429"])) {
     return { kind: "rateLimited" };
   }
-  if (desc.includes("context window")) {
+  // fm serve sends an overflow as a plain HTTP 500 that says "The session's
+  // transcript exceeded the model's context size." Apple's TokenGeneration
+  // framework also has "Provided N tokens, but the maximum allowed is M."
+  if (
+    containsAny(desc, ["context window", "context size"]) ||
+    /tokens, but the maximum allowed is/.test(desc)
+  ) {
     return { kind: "contextOverflow" };
+  }
+  if (desc.includes("required resources are unavailable")) {
+    return { kind: "assetsUnavailable" };
   }
   if (desc.includes("concurrent")) {
     return { kind: "concurrentRequest" };

@@ -9,8 +9,8 @@
 
 import type { ParsedToolCall } from "../tools/ToolCallHandler.js";
 import { ToolCallHandler } from "../tools/ToolCallHandler.js";
-import type { BoundaryEnclosure } from "./enclosure.js";
-import { isInternalToolName } from "./enclosure.js";
+import type { BoundaryEnclosure, Retrieval } from "./enclosure.js";
+import { INTERNAL_TOOLS, isInternalToolName } from "./enclosure.js";
 
 export interface HopUsage {
   promptTokens: number;
@@ -24,10 +24,11 @@ export interface HopInferenceResult {
   usage: HopUsage;
 }
 
-export interface ExecutedInternalCall {
+type Retriever = Pick<BoundaryEnclosure, "retrieve">;
+
+interface ExecutedInternalCall {
   name: string;
-  args: string;
-  result: string;
+  result: Retrieval;
 }
 
 export class HopLimitError extends Error {
@@ -52,6 +53,34 @@ export class HopBudgetError extends Error {
   }
 }
 
+/** The model produced no answer and no call that could be run. */
+export class UnusableReplyError extends Error {
+  /** Lets `AfmError.classify` report it like any other undecodable output. */
+  readonly kind = "decodingFailure";
+
+  constructor(reason: string) {
+    super(reason);
+    this.name = "UnusableReplyError";
+  }
+}
+
+const INTERNAL_CALL_SYNTAX = new RegExp(
+  `(?:${INTERNAL_TOOLS.join("|")})(?:"\\s*,\\s*"arguments"|"?\\s*\\(\\s*(?:[{"]|\\w+\\s*[=:])|\\s*\\{)`,
+);
+
+/** Explains why a reply that parsed as no call is not an answer either. */
+export function unusableReplyReason(content: string): string | null {
+  if (/\{\s*"tool_calls"\s*:/.test(content)) {
+    // A broken call that names only client tools is left to the caller.
+    const names = [...content.matchAll(/"name"\s*:\s*"([^"]+)"/g)].map((match) => match[1] ?? "");
+    if (names.length === 0 || names.some(isInternalToolName)) {
+      return "the function call was incomplete or malformed";
+    }
+  }
+  if (INTERNAL_CALL_SYNTAX.test(content)) return "the function call was incomplete or malformed";
+  return sanitizeClientContent(content).trim() ? null : "the reply was empty";
+}
+
 export function partitionToolCalls(calls: ParsedToolCall[] | null): {
   internal: ParsedToolCall[];
   external: ParsedToolCall[];
@@ -65,27 +94,12 @@ export function partitionToolCalls(calls: ParsedToolCall[] | null): {
   return { internal, external };
 }
 
-export function executeInternalCalls(
-  enclosure: Pick<BoundaryEnclosure, "execute">,
-  calls: ParsedToolCall[],
-): ExecutedInternalCall[] {
-  return calls.map((call) => ({
-    name: call.name,
-    args: call.argumentsString,
-    result: enclosure.execute(call.name, call.argumentsString),
-  }));
-}
-
-export function buildHopFollowupPrompt(
-  userPrompt: string,
-  executed: ExecutedInternalCall[],
-): string {
-  const formatted = executed.map((entry) => `${entry.name}: ${entry.result}`).join("\n");
+function buildHopFollowupPrompt(userPrompt: string, results: string[]): string {
   return [
     `The user asked: ${userPrompt}`,
     "",
     "Internal retrieval results:",
-    formatted,
+    ...results,
     "",
     "Answer the user's question using these results. If spilled context is still required, call ccr_inspect or memory_search again. Do not mention internal retrieval tools in the final answer.",
   ].join("\n");
@@ -112,83 +126,86 @@ export function sanitizeClientContent(text: string): string {
     .replaceAll("memory_search", "internal_retrieval");
 }
 
-function truncationNotice(executed: ExecutedInternalCall[], kept: string): string {
-  const id =
-    executed
-      .map((entry) => {
-        try {
-          const parsed = JSON.parse(entry.args) as { id?: unknown };
-          return typeof parsed.id === "string" ? parsed.id : undefined;
-        } catch {
-          return undefined;
-        }
-      })
-      .find((value) => value != null) ?? undefined;
-  const lastNumber = Number(kept.match(/(?:^|\n)(\d+): [^\n]*$/)?.[1]);
-  const startHint = Number.isInteger(lastNumber)
-    ? ` start=${lastNumber + 1}`
-    : " using a later start line";
-  const idHint = id ? ` id=${id}` : "";
-  return `[Result truncated to fit the context window. Fetch the rest with ccr_inspect${idHint}${startHint}.]`;
-}
+/** Below this, a retrieval result is too short to be worth a hop. */
+const MIN_RESULT_CHARS = 200;
+/** Each token count starts an `fm` process, so the search stops at this precision. */
+const RESULT_CHARS_STEP = 200;
 
-export async function fitHopFollowupPrompt(options: {
+const renderNewest = ({ name, result }: ExecutedInternalCall) =>
+  `${name}: ${result.text}${result.notice ? `\n${result.notice}` : ""}`;
+// An older notice would point at a page that was already fetched.
+const renderOlder = ({ name, result }: ExecutedInternalCall) =>
+  `${name}: ${result.text}${result.notice ? `\n[Partial: ${result.source}]` : ""}`;
+const renderStub = ({ name, result }: ExecutedInternalCall) =>
+  `${name}: [Removed to make room: ${result.source}. Call again to re-read it.]`;
+
+/**
+ * Fit retrieval results into the input budget, newest first: older results
+ * become stubs, oldest first, and only then is the newest one shortened. A
+ * shortened result is rendered again, so its notice continues at the real cut.
+ */
+async function fitHopFollowupPrompt(options: {
   userPrompt: string;
-  executed: ExecutedInternalCall[];
+  older: ExecutedInternalCall[];
+  newest: ExecutedInternalCall[];
+  shorten: (maxChars: number) => ExecutedInternalCall[];
   inputBudget?: number;
   countTokens?: (prompt: string) => Promise<number>;
   oversized?: "trim" | "throw";
 }): Promise<string> {
-  const full = buildHopFollowupPrompt(options.userPrompt, options.executed);
-  if (options.inputBudget == null || !options.countTokens) return full;
+  const { userPrompt, older, newest, shorten, countTokens } = options;
+  const full = buildHopFollowupPrompt(userPrompt, [
+    ...older.map(renderOlder),
+    ...newest.map(renderNewest),
+  ]);
+  if (options.inputBudget == null || !countTokens) return full;
   const budget = options.inputBudget;
-  const fullTokens = await options.countTokens(full);
+  const fullTokens = await countTokens(full);
   if (fullTokens <= budget) return full;
   if (options.oversized === "throw") throw new HopBudgetError(fullTokens, budget);
 
-  const raw = options.executed.map((entry) => `${entry.name}: ${entry.result}`).join("\n");
-  let low = 0;
-  let high = raw.length;
-  let best: string | null = null;
-  while (low <= high) {
-    const mid = Math.floor((low + high) / 2);
-    const kept = raw.slice(0, mid).replace(/\n[^\n]*$/, "");
-    const notice = truncationNotice(options.executed, kept);
-    const candidate = buildHopFollowupPrompt(options.userPrompt, [
-      { name: "retrieval", args: "{}", result: `${kept}\n${notice}` },
+  for (let stubs = 1; stubs <= older.length; stubs += 1) {
+    const candidate = buildHopFollowupPrompt(userPrompt, [
+      ...older.slice(0, stubs).map(renderStub),
+      ...older.slice(stubs).map(renderOlder),
+      ...newest.map(renderNewest),
     ]);
-    const tokens = await options.countTokens(candidate);
-    if (tokens <= budget) {
+    if ((await countTokens(candidate)) <= budget) return candidate;
+  }
+
+  const shortened = (maxChars: number) =>
+    buildHopFollowupPrompt(userPrompt, [
+      ...older.map(renderStub),
+      ...shorten(maxChars).map(renderNewest),
+    ]);
+  let best = shortened(MIN_RESULT_CHARS);
+  const minimumTokens = await countTokens(best);
+  if (minimumTokens > budget) throw new HopBudgetError(minimumTokens, budget);
+  let low = MIN_RESULT_CHARS;
+  let high = Math.max(...newest.map(({ result }) => result.text.length));
+  while (high - low > RESULT_CHARS_STEP) {
+    const middle = Math.floor((low + high) / 2);
+    const candidate = shortened(middle);
+    if ((await countTokens(candidate)) <= budget) {
       best = candidate;
-      low = mid + 1;
+      low = middle;
     } else {
-      high = mid - 1;
+      high = middle;
     }
   }
-  if (best) return best;
-
-  const empty = buildHopFollowupPrompt(options.userPrompt, [
-    {
-      name: "retrieval",
-      args: "{}",
-      result: truncationNotice(options.executed, ""),
-    },
-  ]);
-  const emptyTokens = await options.countTokens(empty);
-  if (emptyTokens <= budget) return empty;
-  throw new HopBudgetError(emptyTokens, budget);
+  return best;
 }
 
 export async function resolveVirtualizeHops(options: {
   initial: HopInferenceResult;
   prompt: string;
   maxInternalHops: number;
-  enclosure: Pick<BoundaryEnclosure, "execute">;
+  enclosure: Retriever;
   infer: (prompt: string) => Promise<HopInferenceResult>;
   onHop?: (hop: number) => Promise<void> | void;
   inputBudget?: number;
   countTokens?: (prompt: string) => Promise<number>;
-  /** `throw` lets a caller with another route avoid answering from trimmed results. */
+  /** `throw` lets a caller with another route avoid answering from partial results. */
   oversized?: "trim" | "throw";
 }): Promise<{
   content: string;
@@ -204,9 +221,30 @@ export async function resolveVirtualizeHops(options: {
   let usage = options.initial.usage;
   let hops = 0;
   const executed: ExecutedInternalCall[] = [];
+  let prompt = options.prompt;
+  let retried = false;
 
   while (true) {
-    const calls = ToolCallHandler.detectToolCall(content);
+    const calls =
+      ToolCallHandler.detectToolCall(content) ??
+      ToolCallHandler.recoverToolCalls(content, INTERNAL_TOOLS);
+    const unusable = calls ? null : unusableReplyReason(content);
+    if (unusable) {
+      const correction = `${prompt}\n\nYour previous reply was not usable: ${unusable}. Reply again. To call a function, send only the complete tool_calls JSON with every bracket closed. Otherwise answer in plain text.`;
+      const fits =
+        options.inputBudget == null ||
+        !options.countTokens ||
+        (await options.countTokens(correction)) <= options.inputBudget;
+      if (retried || !fits) {
+        throw new UnusableReplyError(`${unusable}${retried ? ", also after one retry" : ""}`);
+      }
+      retried = true;
+      const retry = await options.infer(correction);
+      content = retry.content;
+      finishReason = retry.finishReason;
+      usage = addUsage(usage, retry.usage);
+      continue;
+    }
     const { internal, external } = partitionToolCalls(calls);
 
     if (internal.length === 0) {
@@ -220,8 +258,6 @@ export async function resolveVirtualizeHops(options: {
       };
     }
 
-    executed.push(...executeInternalCalls(options.enclosure, internal));
-
     if (external.length > 0) {
       return {
         content: sanitizeClientContent(content),
@@ -233,20 +269,33 @@ export async function resolveVirtualizeHops(options: {
       };
     }
 
+    const callsLeft = Math.max(0, options.maxInternalHops - hops - 1);
+    const retrieve = (maxChars?: number) =>
+      internal.map(({ name, argumentsString: args }) => ({
+        name,
+        result: options.enclosure.retrieve(name, args, { maxChars, callsLeft }),
+      }));
+    // Runs before the cap check so a caller watching the enclosure also learns
+    // which artifacts the refused call asked for.
+    const newest = retrieve();
+
     if (hops >= options.maxInternalHops) {
       throw new HopLimitError(options.maxInternalHops);
     }
 
     hops += 1;
     await options.onHop?.(hops);
-    const followupPrompt = await fitHopFollowupPrompt({
+    prompt = await fitHopFollowupPrompt({
       userPrompt: options.prompt,
-      executed,
+      older: executed,
+      newest,
+      shorten: retrieve,
       inputBudget: options.inputBudget,
       countTokens: options.countTokens,
       oversized: options.oversized,
     });
-    const followup = await options.infer(followupPrompt);
+    executed.push(...newest);
+    const followup = await options.infer(prompt);
     content = followup.content;
     finishReason = followup.finishReason;
     usage = addUsage(usage, followup.usage);
