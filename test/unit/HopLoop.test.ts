@@ -109,6 +109,87 @@ describe("hidden hop loop", () => {
     }
   });
 
+  test("trims oversized hop results so follow-ups fit a 4k window", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fm-hop-budget-4k-"));
+    const store = new ContextStore(resolveContextConfig({ contextCacheDir: dir }));
+    const body = Array.from(
+      { length: 400 },
+      (_, index) => `log line ${index + 1} ${"payload ".repeat(12)}`,
+    ).join("\n");
+    const id = store.put(body, "turn");
+    const enclosure = new BoundaryEnclosure(store);
+    const inputBudget = 4096 - 1100;
+    const countTokens = async (prompt: string) => Math.ceil(prompt.length / 4);
+    try {
+      const hopped = await resolveVirtualizeHops({
+        initial: {
+          content: toolCall("ccr_inspect", { id, start: 1, end: 400 }),
+          finishReason: "stop",
+          usage: { promptTokens: 10, completionTokens: 4, totalTokens: 14 },
+        },
+        prompt: "Summarize the spilled log.",
+        maxInternalHops: 4,
+        enclosure,
+        inputBudget,
+        countTokens,
+        infer: async (prompt) => {
+          expect(await countTokens(prompt)).toBeLessThanOrEqual(inputBudget);
+          expect(prompt).toMatch(/truncat/i);
+          expect(prompt).toMatch(/ccr_inspect/);
+          expect(prompt).toMatch(/start/i);
+          return {
+            content: "trimmed hop answer",
+            finishReason: "stop",
+            usage: { promptTokens: 20, completionTokens: 4, totalTokens: 24 },
+          };
+        },
+      });
+      expect(hopped.content).toBe("trimmed hop answer");
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("re-checks hop follow-ups against a 32k window minus reserve", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fm-hop-budget-32k-"));
+    const store = new ContextStore(resolveContextConfig({ contextCacheDir: dir }));
+    const body = Array.from(
+      { length: 800 },
+      (_, index) => `row ${index + 1} ${"value ".repeat(20)}`,
+    ).join("\n");
+    const id = store.put(body, "turn");
+    const enclosure = new BoundaryEnclosure(store);
+    const inputBudget = 32768 - 6000;
+    const countTokens = async (prompt: string) => Math.ceil(prompt.length / 4);
+    const prompt = `Summarize the spilled table. ${"context ".repeat(12_000)}`;
+    try {
+      await resolveVirtualizeHops({
+        initial: {
+          content: toolCall("ccr_inspect", { id, start: 1, end: 800 }),
+          finishReason: "stop",
+          usage: { promptTokens: 10, completionTokens: 4, totalTokens: 14 },
+        },
+        prompt,
+        maxInternalHops: 4,
+        enclosure,
+        inputBudget,
+        countTokens,
+        infer: async (followup) => {
+          expect(await countTokens(followup)).toBeLessThanOrEqual(inputBudget);
+          return {
+            content: "32k hop answer",
+            finishReason: "stop",
+            usage: { promptTokens: 20, completionTokens: 4, totalTokens: 24 },
+          };
+        },
+      });
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("stops at the hop cap instead of looping", async () => {
     const dir = mkdtempSync(join(tmpdir(), "fm-hop-cap-"));
     const store = new ContextStore(resolveContextConfig({ contextCacheDir: dir }));
