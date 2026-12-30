@@ -5,7 +5,12 @@
 // InferenceService so that Session and app.ts can treat both backends uniformly.
 // ============================================================================
 
-import { type FmModel, countTokens as fmCountTokens, respond as fmRespond } from "fm-serve-anywhere";
+import * as fmServeAnywhere from "fm-serve-anywhere";
+import type {
+  FmModel,
+  countTokens as fmCountTokens,
+  respond as fmRespond,
+} from "fm-serve-anywhere";
 import { FinishReason, FinishReasonResolver } from "../chat/FinishReasonResolver.js";
 import type { InferenceRespondResult, InferenceStreamEvent } from "../sdk/InferenceService.js";
 
@@ -20,9 +25,16 @@ export interface FmServeInferenceClient {
   countTokens: typeof fmCountTokens;
 }
 
-export function createFmServeInferenceService(
-  client: FmServeInferenceClient = { respond: fmRespond, countTokens: fmCountTokens },
-) {
+const liveClient: FmServeInferenceClient = {
+  // Look up the current module export on every call so Bun `mock.module`
+  // replacements stay visible after this singleton is first imported.
+  respond: ((...args: Parameters<typeof fmRespond>) =>
+    fmServeAnywhere.respond(...args)) as typeof fmRespond,
+  countTokens: ((...args: Parameters<typeof fmCountTokens>) =>
+    fmServeAnywhere.countTokens(...args)) as typeof fmCountTokens,
+};
+
+export function createFmServeInferenceService(client: FmServeInferenceClient = liveClient) {
   async function countTokens(text: string, instructions?: string): Promise<number> {
     const result = await client.countTokens(text, instructions ? { instructions } : undefined);
     return result.count;
@@ -34,11 +46,16 @@ export function createFmServeInferenceService(
       instructions: string | undefined,
       model: FmModel,
       options?: FmServeRespondOptions,
+      signal?: AbortSignal,
     ): Promise<InferenceRespondResult> {
+      if (signal?.aborted) {
+        throw new Error("Request aborted");
+      }
       const result = await client.respond(prompt, {
         model,
         instructions,
         stream: false,
+        ...(signal ? { signal } : {}),
       });
 
       const [promptTokens, completionTokens] = await Promise.all([
@@ -75,6 +92,7 @@ export function createFmServeInferenceService(
         model,
         instructions,
         stream: true,
+        ...(signal ? { signal } : {}),
       });
 
       let fullContent = "";
