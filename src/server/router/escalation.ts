@@ -186,6 +186,8 @@ export interface AutoRouteOptions {
   sessionId: string;
   countTokens: (text: string, instructions?: string) => Promise<number>;
   infer: (model: ModelID, prompt: string, instructions?: string) => Promise<HopInferenceResult>;
+  /** Like `infer` on `system`, without the client's output cap. */
+  inferNotes: (prompt: string, instructions?: string) => Promise<HopInferenceResult>;
   signal?: AbortSignal;
   onProgress?: (event: string) => Promise<void> | void;
   debug?: (message: string) => void;
@@ -271,6 +273,7 @@ export async function runAutoRoute(options: AutoRouteOptions): Promise<AutoRoute
       ...options.tiers.system,
       countTokens: options.countTokens,
       infer: (prompt, instructions) => options.infer("system", prompt, instructions),
+      inferNotes: options.inferNotes,
       onChunk: (chunk, total) => options.onProgress?.(`map=${chunk}/${total}`),
     });
     const calls = ToolCallHandler.detectToolCall(reduced.content);
@@ -313,7 +316,8 @@ async function trySystem(options: AutoRouteOptions, retrieved: Retrieved): Promi
       const { rawContent, ...reply } = await attempt(options, "system", prompt, retrieved);
       const result = invalid ? { ...reply, usage: addUsage(invalid.usage, reply.usage) } : reply;
       const reason = invalidToolCallReason(rawContent, reply.clientCalls, options.tools);
-      if (!reason) return { kind: "answered", result };
+      // The client's cap cut this reply off, and any other model gets the same cap.
+      if (!reason || reply.finishReason === "length") return { kind: "answered", result };
       options.debug?.(`auto route: system tool call rejected: ${reason}`);
       invalid = result;
       prompt = `${options.prompt}\n\nYour previous reply was not a valid tool call: ${reason}. Reply again, using the exact tool calling format if you call a function.`;

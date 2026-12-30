@@ -122,7 +122,7 @@ export class VirtualizedRunner {
     }
 
     // Everything outside the turns, memory, and references: system text, tool
-    // schemas, response format, and generation controls.
+    // schemas, and the response format.
     const fixedChars =
       fullText.chars - renderedChars([...full.compaction.context, ...full.compaction.conversation]);
     let previousChars = -1;

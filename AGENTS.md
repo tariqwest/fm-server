@@ -53,7 +53,8 @@ HTTP request
 ### Streaming
 
 - **On-device:** `javascript-apple-fm-sdk` `streamResponse()` yields cumulative snapshots. `InferenceService.stream()` converts to deltas via `snapshot.slice(prev.length)` before emitting SSE chunks.
-- **fm-serve:** `fm-serve-anywhere`'s `respond()` with `stream: true` yields incremental text chunks directly.
+- **fm-serve:** `fm-serve-anywhere`'s `respond()` with `stream: true` yields incremental text chunks directly, and `includeUsage: true` adds a last chunk with token usage. `countTokens` is the fallback when no usage is reported.
+- **Overflow:** `Session.stream()` applies `StreamErrorResolver`, so a context overflow after partial text ends with `finish_reason: "length"`. Before any text it stays an error.
 
 ## Directory map
 

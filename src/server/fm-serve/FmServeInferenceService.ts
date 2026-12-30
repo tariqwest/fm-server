@@ -8,15 +8,22 @@
 import * as fmServeAnywhere from "fm-serve-anywhere";
 import type {
   FmModel,
+  GenerationOptions,
+  TokenUsage,
   countTokens as fmCountTokens,
   respond as fmRespond,
 } from "fm-serve-anywhere";
 import { FinishReason, FinishReasonResolver } from "../chat/FinishReasonResolver.js";
-import type { InferenceRespondResult, InferenceStreamEvent } from "../sdk/InferenceService.js";
+import type {
+  InferenceRespondResult,
+  InferenceStreamEvent,
+  InferenceUsage,
+} from "../sdk/InferenceService.js";
 
 export interface FmServeRespondOptions {
   temperature?: number;
   maxTokens?: number;
+  topP?: number;
   seed?: number;
 }
 
@@ -34,13 +41,53 @@ const liveClient: FmServeInferenceClient = {
     fmServeAnywhere.countTokens(...args)) as typeof fmCountTokens,
 };
 
+function generationOptions(options: FmServeRespondOptions | undefined): GenerationOptions {
+  return {
+    maxCompletionTokens: options?.maxTokens,
+    temperature: options?.temperature,
+    topP: options?.topP,
+    seed: options?.seed,
+  };
+}
+
 export function createFmServeInferenceService(client: FmServeInferenceClient = liveClient) {
   async function countTokens(text: string, instructions?: string): Promise<number> {
     const result = await client.countTokens(text, instructions ? { instructions } : undefined);
     return result.count;
   }
 
+  /** Token counts for text that `fm serve` reported no usage for. */
+  async function countUsage(
+    prompt: string,
+    instructions: string | undefined,
+    text: string,
+  ): Promise<InferenceUsage> {
+    const [promptTokens, completionTokens] = await Promise.all([
+      countTokens(prompt, instructions),
+      countTokens(text),
+    ]);
+    return { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens };
+  }
+
+  /** `fm serve` reports `stop` even when it cut the reply at the cap, so check the count too. */
+  function resolveFinishReason(
+    reported: string | undefined,
+    usage: TokenUsage,
+    maxTokens: number | undefined,
+  ): string {
+    if (reported === "length") return FinishReason.openAIValue("length");
+    return FinishReason.openAIValue(
+      FinishReasonResolver.resolve({
+        hasToolCalls: false,
+        completionTokens: usage.completionTokens,
+        maxTokens,
+      }),
+    );
+  }
+
   return {
+    countUsage,
+
     async respond(
       prompt: string,
       instructions: string | undefined,
@@ -55,29 +102,15 @@ export function createFmServeInferenceService(client: FmServeInferenceClient = l
         model,
         instructions,
         stream: false,
+        ...generationOptions(options),
         ...(signal ? { signal } : {}),
       });
 
-      const [promptTokens, completionTokens] = await Promise.all([
-        countTokens(prompt, instructions),
-        countTokens(result.text),
-      ]);
-      const finishReason = FinishReason.openAIValue(
-        FinishReasonResolver.resolve({
-          hasToolCalls: false,
-          completionTokens,
-          maxTokens: options?.maxTokens,
-        }),
-      );
-
+      const usage = result.usage ?? (await countUsage(prompt, instructions, result.text));
       return {
         content: result.text,
-        finishReason,
-        usage: {
-          promptTokens,
-          completionTokens,
-          totalTokens: promptTokens + completionTokens,
-        },
+        finishReason: resolveFinishReason(result.finishReason, usage, options?.maxTokens),
+        usage,
       };
     },
 
@@ -92,39 +125,31 @@ export function createFmServeInferenceService(client: FmServeInferenceClient = l
         model,
         instructions,
         stream: true,
+        includeUsage: true,
+        ...generationOptions(options),
         ...(signal ? { signal } : {}),
       });
 
       let fullContent = "";
+      let reportedUsage: TokenUsage | undefined;
+      let reportedFinish: string | undefined;
 
       for await (const chunk of chunks) {
         if (signal?.aborted) {
           throw new Error("Request aborted");
         }
+        reportedUsage = chunk.usage ?? reportedUsage;
+        reportedFinish = chunk.finishReason ?? reportedFinish;
+        if (!chunk.text) continue;
         fullContent += chunk.text;
         yield { kind: "delta", text: chunk.text };
       }
 
-      const [promptTokens, completionTokens] = await Promise.all([
-        countTokens(prompt, instructions),
-        countTokens(fullContent),
-      ]);
-      const finishReason = FinishReason.openAIValue(
-        FinishReasonResolver.resolve({
-          hasToolCalls: false,
-          completionTokens,
-          maxTokens: options?.maxTokens,
-        }),
-      );
-
+      const usage = reportedUsage ?? (await countUsage(prompt, instructions, fullContent));
       yield {
         kind: "done",
-        finishReason,
-        usage: {
-          promptTokens,
-          completionTokens,
-          totalTokens: promptTokens + completionTokens,
-        },
+        finishReason: resolveFinishReason(reportedFinish, usage, options?.maxTokens),
+        usage,
       };
     },
   };

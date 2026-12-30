@@ -18,6 +18,7 @@ import { isNativeAvailable } from "javascript-apple-fm-sdk";
 import { parseEventStream } from "../support/agent-eval/chat-client.js";
 import {
   FAKE_TOKEN_COUNT,
+  FAKE_USAGE,
   type FakeFmServe,
   fakeReply,
   startFakeFmServe,
@@ -116,6 +117,7 @@ describeE2E("E2E: fm-server serve", () => {
   beforeEach(() => {
     backend.calls.length = 0;
     backend.failWith(undefined);
+    backend.overflowAfter(undefined);
   });
 
   it("health endpoint returns ok", async () => {
@@ -182,6 +184,71 @@ describeE2E("E2E: fm-server serve", () => {
       expect(res.status).toBeGreaterThanOrEqual(500);
       expect((await res.json()).error.message).toContain("model backend is down");
       expect(backend.calls).toHaveLength(1);
+    });
+  }
+
+  const READ_FILE = {
+    type: "function",
+    function: { name: "read_file", parameters: { type: "object", properties: {} } },
+  };
+  for (const [name, fields] of [
+    ["a plain request", {}],
+    ["a request with tools", { tools: [READ_FILE] }],
+    ["virtualize", { x_context_strategy: "virtualize" }],
+    ["virtualize with tools", { x_context_strategy: "virtualize", tools: [READ_FILE] }],
+  ] as const) {
+    it(`ends ${name} with length when the reply fills the context window`, async () => {
+      backend.overflowAfter("a partial answer");
+      const res = await postHello(server.url, {
+        model: "system",
+        stream: true,
+        stream_options: { include_usage: true },
+        ...fields,
+      });
+      const wire = await res.text();
+
+      expect(parseEventStream(res.status, wire)).toMatchObject({
+        content: "a partial answer",
+        finishReason: "length",
+      });
+      expect(wire).not.toContain('"error"');
+      // An overflow carries no usage, so the counts come from `fm count-tokens`.
+      expect(wire).toContain(
+        `"usage":{"prompt_tokens":${FAKE_TOKEN_COUNT},"completion_tokens":${FAKE_TOKEN_COUNT}`,
+      );
+      expect(backend.calls).toHaveLength(1);
+    });
+  }
+
+  it("still reports an overflow before any text as an error", async () => {
+    backend.overflowAfter("");
+    const wire = await (await postHello(server.url, { model: "system", stream: true })).text();
+
+    expect(wire).toContain("context_length_exceeded");
+    expect(wire).not.toContain('"finish_reason":"length"');
+  });
+
+  for (const strategy of ["compact", "virtualize"]) {
+    it(`sends generation options and returns the reported usage with ${strategy}`, async () => {
+      const res = await postHello(server.url, {
+        model: "system",
+        stream: true,
+        stream_options: { include_usage: true },
+        x_context_strategy: strategy,
+        max_tokens: 64,
+        temperature: 0.2,
+        top_p: 0.9,
+        seed: 7,
+      });
+
+      expect(await res.text()).toContain(`"usage":${JSON.stringify(FAKE_USAGE)}`);
+      expect(backend.calls[0]).toMatchObject({
+        max_completion_tokens: 64,
+        temperature: 0.2,
+        top_p: 0.9,
+        seed: 7,
+      });
+      expect(JSON.stringify(backend.calls[0]?.messages)).not.toContain("Generation controls");
     });
   }
 

@@ -213,6 +213,14 @@ describe("map-reduce", () => {
 
   function run(sources: string[], question = "Which code?", onPrompt?: (prompt: string) => void) {
     const prompts: string[] = [];
+    const reply = async (prompt: string, instructions?: string) => {
+      prompts.push(prompt);
+      onPrompt?.(prompt);
+      expect(await countTokens(prompt, instructions)).toBeLessThanOrEqual(4096);
+      const facts = prompt.match(/WH-\d+/g)?.join(" ");
+      const content = prompt.endsWith("Facts:") ? (facts ?? "NONE") : `answer ${facts}`;
+      return { content, finishReason: "stop", usage };
+    };
     const result = runMapReduce({
       sources,
       question,
@@ -221,14 +229,8 @@ describe("map-reduce", () => {
       contextWindow: 4096,
       outputReserve: 1100,
       countTokens,
-      infer: async (prompt, instructions) => {
-        prompts.push(prompt);
-        onPrompt?.(prompt);
-        expect(await countTokens(prompt, instructions)).toBeLessThanOrEqual(4096);
-        const facts = prompt.match(/WH-\d+/g)?.join(" ");
-        const content = prompt.endsWith("Facts:") ? (facts ?? "NONE") : `answer ${facts}`;
-        return { content, finishReason: "stop", usage };
-      },
+      infer: reply,
+      inferNotes: reply,
     });
     return { result, prompts };
   }

@@ -81,6 +81,48 @@ export function unusableReplyReason(content: string): string | null {
   return sanitizeClientContent(content).trim() ? null : "the reply was empty";
 }
 
+/** Room for one hidden retrieval call, whose JSON carries a 64-character artifact id. */
+const HIDDEN_CALL_TOKENS = 256;
+
+/**
+ * Run one hop under the client's output cap. The cap is for text the client
+ * sees, so a hidden call that it cut off is asked for again with enough room.
+ */
+export async function inferWithinCap<T extends HopInferenceResult>(
+  run: (maxTokens: number | undefined) => Promise<T>,
+  maxTokens: number | undefined,
+): Promise<T> {
+  const reply = await run(maxTokens);
+  const cutCall =
+    maxTokens != null &&
+    maxTokens < HIDDEN_CALL_TOKENS &&
+    reply.finishReason === "length" &&
+    !hiddenCalls(reply.content) &&
+    reply.content.trim() !== "" &&
+    unusableReplyReason(reply.content) !== null;
+  if (!cutCall) return reply;
+  const retry = await run(HIDDEN_CALL_TOKENS);
+  // Anything but a hidden call would reach the client, so it may not exceed the cap.
+  const kept = hiddenCalls(retry.content) ? retry : reply;
+  return { ...kept, usage: addUsage(reply.usage, retry.usage) };
+}
+
+/** A hidden call that is incomplete, so it can be neither run nor shown to the client. */
+export function isCutHiddenCall(content: string): boolean {
+  return (
+    containsInternalToolLeak(content) &&
+    !hiddenCalls(content) &&
+    unusableReplyReason(content) !== null
+  );
+}
+
+function hiddenCalls(content: string): boolean {
+  const calls =
+    ToolCallHandler.detectToolCall(content) ??
+    ToolCallHandler.recoverToolCalls(content, INTERNAL_TOOLS);
+  return calls?.every((call) => isInternalToolName(call.name)) ?? false;
+}
+
 export function partitionToolCalls(calls: ParsedToolCall[] | null): {
   internal: ParsedToolCall[];
   external: ParsedToolCall[];
@@ -228,7 +270,9 @@ export async function resolveVirtualizeHops(options: {
     const calls =
       ToolCallHandler.detectToolCall(content) ??
       ToolCallHandler.recoverToolCalls(content, INTERNAL_TOOLS);
-    const unusable = calls ? null : unusableReplyReason(content);
+    // A reply cut off at a limit is the client's to handle, unless it was a hidden call.
+    const cutOff = finishReason === "length" && content.trim() !== "" && !isCutHiddenCall(content);
+    const unusable = calls || cutOff ? null : unusableReplyReason(content);
     if (unusable) {
       const correction = `${prompt}\n\nYour previous reply was not usable: ${unusable}. Reply again. To call a function, send only the complete tool_calls JSON with every bracket closed. Otherwise answer in plain text.`;
       const fits =

@@ -6,6 +6,8 @@ import { resolveContextConfig } from "../../src/server/context/config.js";
 import { BoundaryEnclosure } from "../../src/server/context/enclosure.js";
 import {
   HopLimitError,
+  inferWithinCap,
+  isCutHiddenCall,
   partitionToolCalls,
   resolveVirtualizeHops,
 } from "../../src/server/context/hop-loop.js";
@@ -32,6 +34,59 @@ describe("hidden hop loop", () => {
     ]);
     expect(internal.map((call) => call.name)).toEqual(["ccr_inspect", "memory_search"]);
     expect(external.map((call) => call.name)).toEqual(["read_file"]);
+  });
+
+  describe("under a client output cap", () => {
+    const usage = { promptTokens: 1, completionTokens: 1, totalTokens: 2 };
+    const inspect = toolCall("ccr_inspect", { id: "a".repeat(64) });
+    const cut = inspect.slice(0, 90);
+    const run = async (first: string, second: string) => {
+      const caps: Array<number | undefined> = [];
+      const reply = await inferWithinCap(async (maxTokens) => {
+        caps.push(maxTokens);
+        return caps.length === 1
+          ? { content: first, finishReason: "length", usage }
+          : { content: second, finishReason: "stop", usage };
+      }, 20);
+      return { reply, caps };
+    };
+
+    test("asks again with more room when the cap cut a hidden call", async () => {
+      const { reply, caps } = await run(cut, inspect);
+      expect(isCutHiddenCall(cut)).toBe(true);
+      expect(caps).toEqual([20, 256]);
+      expect(reply).toMatchObject({ content: inspect, usage: { totalTokens: 4 } });
+    });
+
+    test("never returns longer visible text than the cap allows", async () => {
+      const { reply } = await run(cut, "A long answer that ignores the cap.");
+      expect(reply).toMatchObject({ content: cut, finishReason: "length" });
+    });
+
+    test("leaves cut text and client calls alone", async () => {
+      for (const text of ["The warehouse", toolCall("read_file", { path: "a" }).slice(0, -20)]) {
+        const { reply, caps } = await run(text, "unused");
+        expect(caps).toEqual([20]);
+        expect(reply.content).toBe(text);
+      }
+    });
+
+    test("returns a cut client call as a length finish without a retry", async () => {
+      const hopped = await resolveVirtualizeHops({
+        initial: { content: '{"tool_calls": [{"id": "call_', finishReason: "length", usage },
+        prompt: "Read it.",
+        maxInternalHops: 1,
+        enclosure: {
+          retrieve: () => {
+            throw new Error("nothing to retrieve");
+          },
+        },
+        infer: async () => {
+          throw new Error("must not retry");
+        },
+      });
+      expect(hopped).toMatchObject({ finishReason: "length", clientCalls: null });
+    });
   });
 
   test("executes inspect hops and returns the follow-up answer", async () => {

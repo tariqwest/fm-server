@@ -43,9 +43,78 @@ describe("fm-serve model routing", () => {
       },
       {
         prompt: "two",
-        options: { model: "pcc", instructions: "instructions", stream: true },
+        options: {
+          model: "pcc",
+          instructions: "instructions",
+          stream: true,
+          includeUsage: true,
+        },
       },
     ]);
+  });
+
+  it("sends generation options natively and prefers the reported usage", async () => {
+    const usage = { promptTokens: 40, completionTokens: 8, totalTokens: 48 };
+    const sent: Array<Record<string, unknown>> = [];
+    let counted = 0;
+    const service = createFmServeInferenceService({
+      respond: ((_prompt: string, options: Record<string, unknown>) => {
+        sent.push(options);
+        if (!options.stream) return Promise.resolve({ text: "hi", usage, finishReason: "stop" });
+        return (async function* () {
+          yield { text: "hi" };
+          yield { text: "", usage, finishReason: "stop" };
+        })();
+      }) as unknown as FmServeInferenceClient["respond"],
+      countTokens: (async () => {
+        counted += 1;
+        return { count: 1 };
+      }) as unknown as FmServeInferenceClient["countTokens"],
+    });
+    const options = { maxTokens: 8, temperature: 0.2, topP: 0.9, seed: 7 };
+    const native = { maxCompletionTokens: 8, temperature: 0.2, topP: 0.9, seed: 7 };
+
+    // `fm serve` says `stop` at the cap, so `length` comes from the count.
+    expect(await service.respond("one", undefined, "system", options)).toEqual({
+      content: "hi",
+      finishReason: "length",
+      usage,
+    });
+    const events = [];
+    for await (const event of service.stream("two", undefined, "system", options)) {
+      events.push(event);
+    }
+    expect(events).toEqual([
+      { kind: "delta", text: "hi" },
+      { kind: "done", finishReason: "length", usage },
+    ]);
+    expect(sent[0]).toMatchObject(native);
+    expect(sent[1]).toMatchObject(native);
+    expect(counted).toBe(0);
+  });
+
+  it("ends an on-device stream with length when it overflows after some text", async () => {
+    const usage = { promptTokens: 3, completionTokens: 1, totalTokens: 4 };
+    const open = (text: string) =>
+      Session.open(
+        {
+          openSession: () => ({ release() {} }),
+          async *stream() {
+            if (text) yield { kind: "delta", text };
+            throw { kind: "contextOverflow" };
+          },
+          countUsage: async () => usage,
+        } as unknown as InferenceService,
+        "onDevice",
+      );
+
+    expect(await open("partial").collect("hello")).toEqual({
+      content: "partial",
+      finishReason: "length",
+      usage,
+      overflow: { kind: "contextOverflow" },
+    });
+    await expect(open("").collect("hello")).rejects.toEqual({ kind: "contextOverflow" });
   });
 
   it("forwards the resolved model ID from Session to the fm-serve adapter", async () => {

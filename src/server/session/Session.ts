@@ -6,21 +6,31 @@
 
 import type { LanguageModelSession } from "javascript-apple-fm-sdk";
 import type { ModelBackend, ModelID } from "../backend/ModelBackend.js";
+import { FinishReason } from "../chat/FinishReasonResolver.js";
+import { StreamErrorResolver } from "../chat/StreamErrorResolver.js";
 import { AfmError } from "../errors/AfmError.js";
 import { FmServeInferenceService } from "../fm-serve/FmServeInferenceService.js";
 import type {
   InferenceRespondResult,
   InferenceService,
   InferenceStreamEvent,
+  InferenceUsage,
 } from "../sdk/InferenceService.js";
 
 export interface SessionOptions {
   temperature?: number;
   maxTokens?: number;
+  /** Applied by fm-serve only; the on-device SDK route ignores it. */
+  topP?: number;
   seed?: number;
 }
 
 export type SessionRespondResult = InferenceRespondResult;
+
+export interface CollectedReply extends InferenceRespondResult {
+  /** Set when the reply was cut off because it filled the context window. */
+  overflow?: AfmError;
+}
 
 export class Session {
   private constructor(
@@ -75,16 +85,59 @@ export class Session {
     return result;
   }
 
+  /**
+   * Stream a reply. When it fills the context window after some text, the
+   * stream ends with `finishReason: "length"` instead of throwing.
+   */
   async *stream(
     prompt: string,
     options?: SessionOptions,
     signal?: AbortSignal,
   ): AsyncGenerator<InferenceStreamEvent, void, void> {
-    if (this.backend === "fmServe") {
-      yield* FmServeInferenceService.stream(prompt, this.instructions, this.model, options, signal);
-      return;
+    const events =
+      this.backend === "fmServe"
+        ? FmServeInferenceService.stream(prompt, this.instructions, this.model, options, signal)
+        : this.inference!.stream(this.sdkSession!, prompt, options, signal);
+    let emitted = "";
+    try {
+      for await (const event of events) {
+        if (event.kind === "delta") emitted += event.text;
+        yield event;
+      }
+    } catch (err) {
+      const overflow = AfmError.classify(err);
+      if (StreamErrorResolver.resolve(emitted, overflow).kind === "fatal") throw err;
+      yield {
+        kind: "done",
+        finishReason: FinishReason.openAIValue("length"),
+        usage: await this.countUsage(prompt, emitted),
+        overflow,
+      };
     }
-    yield* this.inference!.stream(this.sdkSession!, prompt, options, signal);
+  }
+
+  /** Read a whole streamed reply, which keeps the partial text a buffered call loses. */
+  async collect(
+    prompt: string,
+    options?: SessionOptions,
+    signal?: AbortSignal,
+  ): Promise<CollectedReply> {
+    let content = "";
+    for await (const event of this.stream(prompt, options, signal)) {
+      if (event.kind === "delta") content += event.text;
+      else {
+        const { finishReason, usage, overflow } = event;
+        return { content, finishReason, usage, ...(overflow ? { overflow } : {}) };
+      }
+    }
+    throw new Error("The reply stream ended without a result.");
+  }
+
+  private async countUsage(prompt: string, text: string): Promise<InferenceUsage> {
+    if (this.backend === "fmServe") {
+      return FmServeInferenceService.countUsage(prompt, this.instructions, text);
+    }
+    return this.inference!.countUsage(prompt, text);
   }
 
   async close(): Promise<void> {

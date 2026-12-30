@@ -109,7 +109,9 @@ curl http://127.0.0.1:11434/v1/chat/completions \
   }'
 ```
 
-Set `"stream": true` for server-sent event responses. Supported request options include `temperature`, `max_tokens`, `seed`, `stream_options`, `tools`, `tool_choice`, and `response_format` (`json_object` or `json_schema`). Unsupported options and model IDs are rejected with `400`.
+Set `"stream": true` for server-sent event responses. Supported request options include `temperature`, `max_tokens`, `top_p` (`fm-serve` only), `seed`, `stream_options`, `tools`, `tool_choice`, and `response_format` (`json_object` or `json_schema`). Unsupported options and model IDs are rejected with `400`.
+
+When a streamed reply fills the context window partway through, it ends with `finish_reason: "length"` and keeps the partial text. If the window overflows before any text, or the request is not streamed, the response is a `context_length_exceeded` error. Automatic routing (`auto`) tries another route on overflow instead. On `fm-serve`, `max_tokens` is a hard limit. It does not apply to hidden steps such as map-reduce notes, and a hidden retrieval call that it would cut off gets more room.
 
 Quota usage is available as an OpenAI-style list:
 

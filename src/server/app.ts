@@ -8,10 +8,7 @@ import { streamSSE } from "hono/streaming";
 import { AUTO_MODEL_ID, ModelBackend, type ModelID } from "./backend/ModelBackend.js";
 import { FinishReason, FinishReasonResolver } from "./chat/FinishReasonResolver.js";
 import { ToolResolution } from "./chat/ToolResolution.js";
-import {
-  translateMessagesForFm,
-  withGenerationControlInstructions,
-} from "./context/backend-adapter.js";
+import { translateMessagesForFm } from "./context/backend-adapter.js";
 import {
   AUTO_ROUTE_RECENT_TURNS,
   defaultOutputReserveForWindow,
@@ -23,6 +20,8 @@ import {
   HopBudgetError,
   addUsage,
   containsInternalToolLeak,
+  inferWithinCap,
+  isCutHiddenCall,
   resolveVirtualizeHops,
 } from "./context/hop-loop.js";
 import { latestUserText } from "./context/map-reduce.js";
@@ -50,7 +49,7 @@ import {
 import type { InferenceService } from "./sdk/InferenceService.js";
 import { prepareBudgetedContext } from "./session/ContextBudget.js";
 import { type PromptCompressionMode, compressMessages } from "./session/PromptCompressor.js";
-import { Session } from "./session/Session.js";
+import { type CollectedReply, Session } from "./session/Session.js";
 import { JSONFenceStripper } from "./tools/JSONFenceStripper.js";
 import { type ParsedToolCall, ToolCallHandler } from "./tools/ToolCallHandler.js";
 import { ChatRequestValidator } from "./validators/ChatRequestValidator.js";
@@ -144,7 +143,7 @@ export function createApp(config: AppConfig): Hono {
 
   // MARK: - /v1/models
   app.get("/v1/models", (c) => {
-    const sharedParams = [
+    const sdkParams = [
       "temperature",
       "max_tokens",
       "seed",
@@ -153,6 +152,7 @@ export function createApp(config: AppConfig): Hono {
       "tool_choice",
       "response_format",
     ];
+    const fmServeParams = [...sdkParams, "top_p"];
     const unsupported = ["logprobs", "n", "stop", "presence_penalty", "frequency_penalty"];
     const windowConfig = {
       contextWindow: config.contextWindow,
@@ -170,7 +170,7 @@ export function createApp(config: AppConfig): Hono {
           created: 1719792000,
           owned_by: "apple",
           context_window: systemContextWindow,
-          supported_parameters: sharedParams,
+          supported_parameters: config.useSdkForSystem ? sdkParams : fmServeParams,
           unsupported_parameters: unsupported,
           notes:
             "Apple Foundation Models system model. Routed to fm-serve-anywhere model 'system' " +
@@ -183,7 +183,7 @@ export function createApp(config: AppConfig): Hono {
           created: 1719792000,
           owned_by: "apple",
           context_window: pccContextWindow,
-          supported_parameters: sharedParams,
+          supported_parameters: fmServeParams,
           unsupported_parameters: unsupported,
           notes:
             "The `pcc` model on the fm-serve backend, invoked via fm-serve-anywhere and Apple's fm CLI. " +
@@ -195,7 +195,7 @@ export function createApp(config: AppConfig): Hono {
           created: 1719792000,
           owned_by: "apple",
           context_window: pccContextWindow,
-          supported_parameters: sharedParams,
+          supported_parameters: fmServeParams,
           unsupported_parameters: unsupported,
           notes:
             "Pseudo-model: `system` with escalation to `pcc`. Requests use the virtualize context strategy, " +
@@ -547,19 +547,29 @@ export function createApp(config: AppConfig): Hono {
     const generation = {
       temperature: request.temperature,
       maxTokens: request.max_tokens,
+      topP: request.top_p,
       seed: request.seed,
     };
 
     /**
      * Resolve hidden hops, and MCP calls when the server injected those tools.
-     * Always uses the buffered call: virtualize never streams partial text, and
-     * fm-serve-anywhere drops an error that arrives inside a stream, which would
-     * make a cut-off reply look complete.
+     * Virtualize never streams partial text to the client. A streaming request
+     * still reads its replies as streams, so that one cut off by the context
+     * window keeps its text and ends with `length`, as it does without virtualize.
      */
     const resolveVirtualTurn = async (onHop?: (hop: number) => Promise<void>) => {
       const retriever = enclosure;
       if (!retriever) throw new Error("Virtualize session enclosure was not initialized.");
-      const infer = (prompt: string) => session.respond(prompt, generation, c.req.raw.signal);
+      const signal = c.req.raw.signal;
+      const infer = (prompt: string) =>
+        inferWithinCap<CollectedReply>(async (maxTokens) => {
+          const options = { ...generation, maxTokens };
+          if (!request.stream) return session.respond(prompt, options, signal);
+          const reply = await session.collect(prompt, options, signal);
+          // Asking again needs a longer prompt, which would overflow as well.
+          if (reply.overflow && isCutHiddenCall(reply.content)) throw reply.overflow;
+          return reply;
+        }, generation.maxTokens);
       const resolvePrompt = async (prompt: string) =>
         resolveVirtualizeHops({
           initial: await infer(prompt),
@@ -670,6 +680,7 @@ export function createApp(config: AppConfig): Hono {
                 completionTokens = event.usage.completionTokens;
                 promptTokens = event.usage.promptTokens;
                 finishReason = event.finishReason;
+                if (event.overflow) debug("stream cut off by the context window");
               }
             }
           }
@@ -911,6 +922,7 @@ export function createApp(config: AppConfig): Hono {
     const generation = {
       temperature: request.temperature,
       maxTokens: request.max_tokens,
+      topP: request.top_p,
       seed: request.seed,
     };
     const translated = translateMessagesForFm(virtual.messages);
@@ -920,6 +932,20 @@ export function createApp(config: AppConfig): Hono {
       .filter(Boolean)
       .join("\n\n");
     let lastModel = turn.startModel;
+    const infer = async (
+      model: ModelID,
+      prompt: string,
+      instructions: string | undefined,
+      maxTokens: number | undefined,
+    ) => {
+      lastModel = model;
+      const session = Session.open(config.inference, "fmServe", instructions, model);
+      try {
+        return await session.respond(prompt, { ...generation, maxTokens }, signal);
+      } finally {
+        await session.close();
+      }
+    };
     const base: Omit<AutoRouteOptions, "onProgress"> = {
       startModel: turn.startModel,
       messages: virtual.messages,
@@ -939,15 +965,12 @@ export function createApp(config: AppConfig): Hono {
       store: contextStore,
       sessionId: turn.sessionId,
       countTokens: (text, instructions) => cachedTokenizer.count(text, instructions),
-      infer: async (model, prompt, instructions) => {
-        lastModel = model;
-        const session = Session.open(config.inference, "fmServe", instructions, model);
-        try {
-          return await session.respond(prompt, generation, signal);
-        } finally {
-          await session.close();
-        }
-      },
+      infer: (model, prompt, instructions) =>
+        inferWithinCap(
+          (maxTokens) => infer(model, prompt, instructions, maxTokens),
+          generation.maxTokens,
+        ),
+      inferNotes: (prompt, instructions) => infer("system", prompt, instructions, undefined),
       signal,
       debug,
     };
@@ -1111,17 +1134,16 @@ function refusalChunks(refusal: string) {
   ];
 }
 
-/** Add tool schemas, the response format, and generation controls once, after all context. */
+/** Add tool schemas and the response format once, after all context. */
 function virtualizedInstructions(
   request: ChatCompletionRequest,
   context: string | undefined,
   tools: OpenAITool[],
 ): string | undefined {
-  return withGenerationControlInstructions(
+  return (
     [context, toolInstructions(tools), responseFormatInstructions(request)]
       .filter(Boolean)
-      .join("\n\n") || undefined,
-    { temperature: request.temperature, maxTokens: request.max_tokens, seed: request.seed },
+      .join("\n\n") || undefined
   );
 }
 
