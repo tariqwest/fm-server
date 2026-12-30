@@ -8,6 +8,13 @@
 
 import type { StandInConfig, StandInModel } from "./config.js";
 import { type ChatMessage, type SpendGuard, costOf } from "./limits.js";
+import {
+  type WireToken,
+  type WireToolCall,
+  callsAsText,
+  rawText,
+  thoughtText,
+} from "./native-calls.js";
 import { type Upstream, readUpstream } from "./upstream.js";
 
 const RETRYABLE = new Set([408, 429, 500, 502, 503, 504]);
@@ -24,6 +31,8 @@ export interface ProviderReply {
   measured: boolean;
   /** The model produced hidden reasoning although it should be off. */
   thinking: boolean;
+  /** The host dropped a tool call from the text, and it was put back as JSON. */
+  rebuiltCall: boolean;
   /** What came back in place of an answer, kept when there is no text or some thinking. */
   oddReply?: string;
   /** The reply hit the output limit. */
@@ -141,7 +150,13 @@ interface WireReply {
   error?: unknown;
   choices?: Array<{
     finish_reason?: string | null;
-    message?: { content?: string | null; reasoning?: unknown; reasoning_content?: unknown };
+    message?: {
+      content?: string | null;
+      reasoning?: unknown;
+      reasoning_content?: unknown;
+      tool_calls?: WireToolCall[] | null;
+    };
+    logprobs?: { content?: WireToken[] | null } | null;
   }>;
   usage?: {
     prompt_tokens?: number;
@@ -161,6 +176,8 @@ function readReply(
   const choice = body?.choices?.[0];
   if (!body || body.error || !choice?.message) throw new Error("no choices");
   const content = choice.message.content ?? "";
+  const written = rawText(choice.logprobs?.content);
+  const calls = callsAsText(choice.message.tool_calls, written);
   // Some hosts put thinking in the answer and report no reasoning tokens for it.
   const thought = /^\s*<(think|thought|thinking)>\s*(?!<\/\1>)\S/.test(content);
   const { usage } = body;
@@ -174,16 +191,25 @@ function readReply(
     thought ||
       choice.message.reasoning ||
       choice.message.reasoning_content ||
-      usage?.completion_tokens_details?.reasoning_tokens,
+      // Hosts also count the two tokens of an empty thought, so look inside if possible.
+      (written === undefined
+        ? usage?.completion_tokens_details?.reasoning_tokens
+        : thoughtText(written)),
   );
   const odd = thinking || content.trim() === "";
   return {
-    text: content,
+    text: calls ? `${content}\n${calls}`.trim() : content,
+    rebuiltCall: calls !== undefined,
     ...tokens,
     costUsd: typeof usage?.cost === "number" ? usage.cost : costOf(model, tokens),
     measured,
     thinking,
-    oddReply: odd ? JSON.stringify({ choice, usage }).slice(0, 4_000) : undefined,
+    oddReply: odd
+      ? JSON.stringify({ choice: { ...choice, logprobs: undefined }, usage, written }).slice(
+          0,
+          4_000,
+        )
+      : undefined,
     cutOff: choice.finish_reason === "length",
     upstream: readUpstream(body, headers, model.id),
   };

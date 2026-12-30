@@ -75,6 +75,8 @@ export interface RequestRecord {
   /** Set when the reply had no text; `fm serve` clients report that as an error. */
   empty?: boolean;
   oddReply?: string;
+  /** A tool call the host dropped from the text was put back. */
+  rebuiltCall?: boolean;
   /** Set for replies from a provider; the other sources are in `servedBy`. */
   upstream?: Upstream;
   servedBy?: string;

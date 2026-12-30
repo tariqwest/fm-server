@@ -11,6 +11,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AfmError } from "../../src/server/errors/AfmError.js";
+import { ToolCallHandler } from "../../src/server/tools/ToolCallHandler.js";
 import { startFakeFmServe } from "../support/fake-fm-serve.js";
 import { initConfig, parseConfig } from "../support/pcc-stand-in/config.js";
 import { FAKE_REPLY, startFakeProvider } from "../support/pcc-stand-in/fake-provider.js";
@@ -197,15 +198,54 @@ describe("live stand-in", () => {
     expect(server.requests.map((item) => item.thinking)).toEqual([true, true, false]);
   });
 
+  test("puts back a tool call that the host dropped from the text", async () => {
+    const { fake, server } = live();
+    const say = (raw: string, message: Record<string, unknown> = { content: null }) =>
+      fake.failNext(() =>
+        Response.json({
+          choices: [{ message, logprobs: { content: [{ token: raw }] } }],
+          usage: { completion_tokens_details: { reasoning_tokens: 2 } },
+        }),
+      );
+    const empty = "<|channel>thought\n<channel|>";
+    say(`${empty}<|tool_call>call:read_file({"path": "a.ts"})<tool_call|><|tool_response>`);
+    say('<|tool_call>call:read_file{path:<|"|>a.ts<|"|>}<tool_call|>');
+    say("", {
+      content: null,
+      tool_calls: [{ function: { name: "read_file", arguments: '{"path":"a.ts"}' } }],
+    });
+    for (let index = 0; index < 3; index += 1) {
+      const { text } = await post(server.socket, { ...ask("read it"), stream: false });
+      const { content } = JSON.parse(text).choices[0].message;
+      const [call] = ToolCallHandler.detectToolCall(content) ?? [];
+      expect([call?.name, JSON.parse(call?.argumentsString ?? "null")]).toEqual([
+        "read_file",
+        { path: "a.ts" },
+      ]);
+    }
+    say('<|tool_call>call:read_file({"path": )<tool_call|>');
+    say("<|channel>thought\nLet me see<channel|>42", { content: "42" });
+    await post(server.socket, ask("broken"));
+    await post(server.socket, ask("thinks"));
+    expect(server.requests.map((item) => [item.rebuiltCall, item.empty, item.thinking])).toEqual([
+      [true, false, false],
+      [true, false, false],
+      [true, false, false],
+      [false, true, false],
+      [false, false, true],
+    ]);
+    expect(summarize(server.requests, undefined).totals.rebuiltCalls).toBe(3);
+  });
+
   test("flags a reply without text and keeps what came instead", async () => {
     const { fake, server } = live();
-    const message = { content: null, tool_calls: [{ function: { name: "read_file" } }] };
-    fake.failNext(() => Response.json({ choices: [{ message, finish_reason: "tool_calls" }] }));
+    const message = { content: null, refusal: "odd field" };
+    fake.failNext(() => Response.json({ choices: [{ message, finish_reason: "stop" }] }));
     await post(server.socket, ask("read it"));
     await post(server.socket, ask("hello"));
     const [empty, normal] = server.requests;
     expect(empty).toMatchObject({ outcome: "answered", empty: true });
-    expect(empty?.oddReply).toContain("read_file");
+    expect(empty?.oddReply).toContain("odd field");
     expect(normal).toMatchObject({ empty: false, oddReply: undefined });
     expect(summarize(server.requests, undefined).lines.join("\n")).toContain(
       "1 replies had no text",
