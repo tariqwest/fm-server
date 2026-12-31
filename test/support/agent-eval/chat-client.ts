@@ -7,7 +7,7 @@
 // ============================================================================
 
 import type { createApp } from "../../../src/server/app.js";
-import { maxRateLimitRetries } from "./request-budget.js";
+import { maxRateLimitRetries, pccBackoffMs } from "./request-budget.js";
 import type { ToolCall } from "./tools.js";
 
 export type ChatApp = ReturnType<typeof createApp>;
@@ -164,6 +164,7 @@ export async function postChat(
     ) {
       return result;
     }
-    await Bun.sleep(5_000 * 2 ** attempt);
+    // The project-wide escalating schedule (10/30/60/90 s), same as the adapter.
+    await Bun.sleep(pccBackoffMs(attempt + 1));
   }
 }

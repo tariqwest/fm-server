@@ -212,3 +212,25 @@ prompt, such as a new system prompt, needs a new recording. They are for testing
 fm-server only: do not commit or publish them, and never train or tune a model on them.
 
 Scorecards and a `summary.json` for each run are in `.stand-in/results/`.
+
+## Pacing, backoff, and the stretching heuristic (2026-12-31)
+
+Real-PCC sends from any runner (eval scorecards, overflow reruns, calibration)
+are paced to at most one every 10 seconds through the shared
+`.stand-in/pcc-pace.txt` marker, and a transient 429 is retried with an
+escalating backoff of 10s, 30s, 60s, 90s (four retries). Quota exhaustion is
+never backoff-retried.
+
+The approved budget stays 100 requests in any rolling 24 hours, but the real
+allowance may reach ~140. Past 100 the balancer keeps sending — each send
+marked stretch — up to a hard ceiling of 140, checking `fm serve`'s quota
+report before each stretch send and stopping when Apple reports the quota
+used up. An observed refusal blocks every run on this machine until the
+window rolls.
+
+Every real send is appended to `.stand-in/pcc-usage.jsonl`: source, rolling
+window count, stretch flag, prompt/completion tokens, outcome, and Apple's
+quota report around the send. `summarizeUsage()` turns that into the
+heuristic inputs — proven reach (highest window count that still got a
+reply) and observed ceiling (lowest count Apple refused at) — so the
+approved budget can be revised from evidence instead of guesswork.

@@ -8,6 +8,7 @@ import { classifyFailure, describeFailure } from "../support/agent-eval/failure-
 import {
   PCC_EVAL_DAILY_CAP,
   PCC_MAX_RATE_LIMIT_RETRIES,
+  PCC_STRETCH_HARD_CEILING,
   type RequestBudget,
   budgetStopReason,
   dailyRefusalReason,
@@ -18,6 +19,8 @@ import {
   evalLedger,
   isRateLimitError,
   pccBackoffMs,
+  readPccPace,
+  writePccPace,
   pccPacingEnabled,
   planRequests,
   requestCap,
@@ -27,6 +30,12 @@ import {
 import { runAgentScenario } from "../support/agent-eval/runner.js";
 import { scenarioById } from "../support/agent-eval/scenarios.js";
 import { type FakeFmServe, startFakeFmServe } from "../support/fake-fm-serve.js";
+import {
+  describeUsage,
+  readPccUsage,
+  recordPccUsage,
+  summarizeUsage,
+} from "../support/pcc-stand-in/pcc-usage.js";
 import { APPROVED_PCC_PROMPTS, PccLedger } from "../support/pcc-stand-in/recordings.js";
 
 describe("live evaluation request plan", () => {
@@ -44,8 +53,11 @@ describe("live evaluation request plan", () => {
       total: { expected: 21, worst: 385 },
     });
     const cap = requestCap("pcc", {});
-    expect(cap).toBe(PCC_EVAL_DAILY_CAP);
-    expect(cap).toBe(100);
+    // Real PCC: the balancer's ceiling is the stretch ceiling; the approved
+    // 100/24h budget stays the ledger's own limit, stretched past deliberately.
+    expect(cap).toBe(PCC_STRETCH_HARD_CEILING);
+    expect(cap).toBe(140);
+    expect(requestCap("pcc", standInPlanEnv())).toBe(PCC_EVAL_DAILY_CAP);
     expect(plan.total.expected).toBeLessThan(cap);
     // With 429 retries counted, a worst-case context suite can exhaust the
     // daily cap; the refusal/warning machinery covers that. The expected plan
@@ -145,16 +157,16 @@ describe("rolling daily eval ledger", () => {
     const plan = planRequests("pcc", selectEvals("pcc", {}), {});
     expect(plan.total.expected).toBe(21);
 
-    const effective = effectiveCap("pcc", ledger, {});
+    const effective = effectiveCap("pcc", ledger, standInPlanEnv());
     expect(effective).toBe(15);
-    const reason = dailyRefusalReason(plan, effective, ledger);
+    const reason = dailyRefusalReason(plan, effective, ledger, standInPlanEnv());
     expect(reason).toContain("needs about 21 requests");
     expect(reason).toContain("only 15");
     expect(reason).toContain(ledger.fullDayAt().toISOString());
     // The refusal happens before anything is sent: nothing new is on file.
     expect(readFileSync(path, "utf8").trim().split("\n")).toHaveLength(85);
 
-    const printed = describePlan("pcc", selectEvals("pcc", {}), plan, 100, ledger);
+    const printed = describePlan("pcc", selectEvals("pcc", {}), plan, 100, ledger, standInPlanEnv());
     expect(printed).toContain("Per-run cap     100 requests");
     expect(printed).toContain("Left today      15 of 100 in any 24 hours");
     expect(printed).toContain("Effective limit 15 requests = min(per-run cap, left today)");
@@ -167,13 +179,13 @@ describe("rolling daily eval ledger", () => {
     const ledger = evalLedger(path);
     while (ledger.spend());
     const plan = planRequests("pcc", selectEvals("pcc", {}), {});
-    expect(effectiveCap("pcc", ledger, {})).toBe(0);
-    const reason = dailyRefusalReason(plan, 0, ledger);
+    expect(effectiveCap("pcc", ledger, standInPlanEnv())).toBe(0);
+    const reason = dailyRefusalReason(plan, 0, ledger, standInPlanEnv());
     expect(reason).toContain("used up");
     expect(reason).toContain(ledger.fullDayAt().toISOString());
-    expect(dailyRefusalReason({ ...plan, total: { expected: 0, worst: 0 } }, 0, ledger)).toContain(
-      "used up",
-    );
+    expect(
+      dailyRefusalReason({ ...plan, total: { expected: 0, worst: 0 } }, 0, ledger, standInPlanEnv()),
+    ).toContain("used up");
   });
 
   test("a plan that fits starts, and warns when only the worst case would not", () => {
@@ -182,8 +194,8 @@ describe("rolling daily eval ledger", () => {
     for (let index = 0; index < 40; index += 1) ledger.spend();
     const selection = selectEvals("pcc", {});
     const plan = planRequests("pcc", selection, {});
-    expect(dailyRefusalReason(plan, effectiveCap("pcc", ledger, {}), ledger)).toBeUndefined();
-    const printed = describePlan("pcc", selection, plan, 100, ledger);
+    expect(dailyRefusalReason(plan, effectiveCap("pcc", ledger, standInPlanEnv()), ledger, standInPlanEnv())).toBeUndefined();
+    const printed = describePlan("pcc", selection, plan, 100, ledger, standInPlanEnv());
     expect(printed).toContain("Left today      60 of 100");
     expect(printed).toContain("Effective limit 60 requests");
     expect(printed).toContain("The last rows may not run if the worst case is reached.");
@@ -195,12 +207,12 @@ describe("rolling daily eval ledger", () => {
     const ledger = evalLedger(path);
     for (let index = 0; index < 80; index += 1) ledger.spend();
     expect(ledger.remaining()).toBe(20);
-    expect(effectiveCap("pcc", ledger, { FM_SERVER_EVAL_MAX_REQUESTS: "250" })).toBe(20);
-    expect(effectiveCap("pcc", ledger, { FM_SERVER_EVAL_MAX_REQUESTS: "5" })).toBe(5);
-    expect(effectiveCap("pcc", ledger, {})).toBe(20);
+    expect(effectiveCap("pcc", ledger, { ...standInPlanEnv(), FM_SERVER_EVAL_MAX_REQUESTS: "250" })).toBe(20);
+    expect(effectiveCap("pcc", ledger, { ...standInPlanEnv(), FM_SERVER_EVAL_MAX_REQUESTS: "5" })).toBe(5);
+    expect(effectiveCap("pcc", ledger, standInPlanEnv())).toBe(20);
     const selection = selectEvals("pcc", { FM_SERVER_EVAL_CASE: "decisive-diff-hunk" });
     const plan = planRequests("pcc", selection, {});
-    expect(dailyRefusalReason(plan, effectiveCap("pcc", ledger, {}), ledger)).toBeUndefined();
+    expect(dailyRefusalReason(plan, effectiveCap("pcc", ledger, standInPlanEnv()), ledger, standInPlanEnv())).toBeUndefined();
   });
 });
 
@@ -493,8 +505,9 @@ describe("pcc pacing and rate-limit backoff", () => {
   test("paces real pcc sends to one every 10 seconds", async () => {
     const { adapter } = okAdapter(0);
     const c = clock();
+    const pacePath = join(mkdtempSync(join(tmpdir(), "fm-pace-")), "pcc-pace.txt");
     const budget: RequestBudget = { model: "pcc", cap: 10, sent: 0, refused: false, calls: [] };
-    const restore = enforceBudget(budget, adapter, { pacing: true, sleep: c.sleep, now: c.now });
+    const restore = enforceBudget(budget, adapter, { pacing: true, sleep: c.sleep, now: c.now, pacePath });
     await adapter.respond("a", undefined, "pcc");
     await adapter.respond("b", undefined, "pcc");
     await adapter.respond("c", undefined, "pcc");
@@ -503,11 +516,26 @@ describe("pcc pacing and rate-limit backoff", () => {
     restore();
   });
 
-  test("a 429 escalates 10s, 20s, 40s, 60s and every retry is ledgered", async () => {
+  test("the 10-second floor spans agents through the shared pace marker", async () => {
+    const { adapter } = okAdapter(0);
+    const c = clock();
+    const pacePath = join(mkdtempSync(join(tmpdir(), "fm-pace-")), "pcc-pace.txt");
+    // Another agent sent 4 seconds ago.
+    writePccPace(c.now() - 4_000, pacePath);
+    const budget: RequestBudget = { model: "pcc", cap: 10, sent: 0, refused: false, calls: [] };
+    const restore = enforceBudget(budget, adapter, { pacing: true, sleep: c.sleep, now: c.now, pacePath });
+    await adapter.respond("a", undefined, "pcc");
+    expect(c.sleeps).toEqual([6_000]);
+    expect(readPccPace(pacePath)).toBe(c.now());
+    restore();
+  });
+
+  test("a 429 escalates 10s, 30s, 60s, 90s and every retry is ledgered", async () => {
     const { adapter, reached } = okAdapter(4);
     const c = clock();
+    const pacePath = join(mkdtempSync(join(tmpdir(), "fm-pace-")), "pcc-pace.txt");
     const budget: RequestBudget = { model: "pcc", cap: 10, sent: 0, refused: false, calls: [] };
-    const restore = enforceBudget(budget, adapter, { pacing: true, sleep: c.sleep, now: c.now });
+    const restore = enforceBudget(budget, adapter, { pacing: true, sleep: c.sleep, now: c.now, pacePath });
     const result = await adapter.respond("a", undefined, "pcc");
     expect(result.content).toBe("ok");
     expect(reached()).toBe(5);
@@ -515,7 +543,7 @@ describe("pcc pacing and rate-limit backoff", () => {
     expect(budget.calls).toHaveLength(5);
     expect(budget.calls.slice(0, 4).every((call) => call.error !== undefined)).toBe(true);
     // First send is immediate; each retry waits max(10s floor, escalating backoff).
-    expect(c.sleeps).toEqual([10_000, 20_000, 40_000, 60_000]);
+    expect(c.sleeps).toEqual([10_000, 30_000, 60_000, 90_000]);
     expect(budget.rateLimitStreak).toBe(0);
     restore();
   });
@@ -523,20 +551,22 @@ describe("pcc pacing and rate-limit backoff", () => {
   test("gives up after four retries and keeps the failure recorded", async () => {
     const { adapter, reached } = okAdapter(99);
     const c = clock();
+    const pacePath = join(mkdtempSync(join(tmpdir(), "fm-pace-")), "pcc-pace.txt");
     const budget: RequestBudget = { model: "pcc", cap: 20, sent: 0, refused: false, calls: [] };
-    const restore = enforceBudget(budget, adapter, { pacing: true, sleep: c.sleep, now: c.now });
+    const restore = enforceBudget(budget, adapter, { pacing: true, sleep: c.sleep, now: c.now, pacePath });
     await expect(adapter.respond("a", undefined, "pcc")).rejects.toThrow("rate limited");
     expect(reached()).toBe(5);
     expect(budget.sent).toBe(5);
-    expect(c.sleeps).toEqual([10_000, 20_000, 40_000, 60_000]);
+    expect(c.sleeps).toEqual([10_000, 30_000, 60_000, 90_000]);
     restore();
   });
 
   test("quota exhaustion is never backoff-retried", async () => {
     const { adapter, reached } = okAdapter(99, () => new Error("The Private Cloud Compute usage quota has been reached."));
     const c = clock();
+    const pacePath = join(mkdtempSync(join(tmpdir(), "fm-pace-")), "pcc-pace.txt");
     const budget: RequestBudget = { model: "pcc", cap: 20, sent: 0, refused: false, calls: [] };
-    const restore = enforceBudget(budget, adapter, { pacing: true, sleep: c.sleep, now: c.now });
+    const restore = enforceBudget(budget, adapter, { pacing: true, sleep: c.sleep, now: c.now, pacePath });
     await expect(adapter.respond("a", undefined, "pcc")).rejects.toThrow("quota");
     expect(reached()).toBe(1);
     expect(budget.sent).toBe(1);
@@ -559,8 +589,9 @@ describe("pcc pacing and rate-limit backoff", () => {
         yield { kind: "done", usage: { promptTokens: 5 } };
       },
     } as unknown as Pick<typeof FmServeInferenceService, "respond" | "stream">;
+    const pacePath = join(mkdtempSync(join(tmpdir(), "fm-pace-")), "pcc-pace.txt");
     const budget: RequestBudget = { model: "pcc", cap: 20, sent: 0, refused: false, calls: [] };
-    const restore = enforceBudget(budget, adapter, { pacing: true, sleep: c.sleep, now: c.now });
+    const restore = enforceBudget(budget, adapter, { pacing: true, sleep: c.sleep, now: c.now, pacePath });
     const drain = async () => {
       const events = [];
       for await (const event of adapter.stream("a", undefined, "pcc")) events.push(event);
@@ -592,7 +623,154 @@ describe("pcc pacing and rate-limit backoff", () => {
     expect(real.total.worst).toBe(standIn.total.worst * (1 + PCC_MAX_RATE_LIMIT_RETRIES));
     expect(real.total.expected).toBe(standIn.total.expected);
     expect(pccBackoffMs(1)).toBe(10_000);
-    expect(pccBackoffMs(4)).toBe(60_000);
-    expect(pccBackoffMs(9)).toBe(60_000);
+    expect(pccBackoffMs(2)).toBe(30_000);
+    expect(pccBackoffMs(3)).toBe(60_000);
+    expect(pccBackoffMs(4)).toBe(90_000);
+    expect(pccBackoffMs(9)).toBe(90_000);
+  });
+});
+
+describe("stretch past the approved budget", () => {
+  const okAdapter = () => {
+    let reached = 0;
+    return {
+      adapter: {
+        respond: async () => {
+          reached += 1;
+          return { content: "ok", usage: { promptTokens: 5, completionTokens: 2 } };
+        },
+        async *stream() {
+          reached += 1;
+          yield { kind: "done", usage: { promptTokens: 5, completionTokens: 2 } };
+        },
+      } as unknown as Pick<typeof FmServeInferenceService, "respond" | "stream">,
+      reached: () => reached,
+    };
+  };
+  const setup = (spent: number) => {
+    const dir = mkdtempSync(join(tmpdir(), "fm-stretch-"));
+    const ledger = evalLedger(join(dir, "pcc-eval-ledger.txt"));
+    for (let index = 0; index < spent; index += 1) ledger.spend();
+    const usagePath = join(dir, "pcc-usage.jsonl");
+    const pacePath = join(dir, "pcc-pace.txt");
+    return { dir, ledger, usagePath, pacePath };
+  };
+
+  test("keeps sending past 100, marks stretch, and logs usage with the window count", async () => {
+    const { ledger, usagePath, pacePath } = setup(100);
+    const { adapter } = okAdapter();
+    const budget: RequestBudget = { model: "pcc", cap: 140, sent: 0, refused: false, calls: [], ledger, source: "test" };
+    const restore = enforceBudget(budget, adapter, {
+      pacing: true, stretch: true, sleep: async () => {}, pacePath, usagePath,
+      quotaProbe: async () => ({ limit_reached: false, resets_at: "2027-01-01T07:47:41Z" }),
+    });
+    await adapter.respond("a", undefined, "pcc");
+    await adapter.respond("b", undefined, "pcc");
+    expect(budget.sent).toBe(2);
+    expect(budget.refused).toBe(false);
+    const entries = readPccUsage(usagePath);
+    expect(entries).toHaveLength(2);
+    expect(entries[0]).toMatchObject({
+      source: "test", stretch: true, windowCount: 101, outcome: "reply",
+      promptTokens: 5, completionTokens: 2,
+      quota: { limit_reached: false },
+    });
+    expect(entries[1]?.windowCount).toBe(102);
+    restore();
+  });
+
+  test("Apple's quota report stops stretch before sending, and the refusal blocks later runs", async () => {
+    const { ledger, usagePath, pacePath } = setup(100);
+    const { adapter, reached } = okAdapter();
+    const budget: RequestBudget = { model: "pcc", cap: 140, sent: 0, refused: false, calls: [], ledger };
+    const restore = enforceBudget(budget, adapter, {
+      pacing: true, stretch: true, sleep: async () => {}, pacePath, usagePath,
+      quotaProbe: async () => ({ limit_reached: true }),
+    });
+    await expect(adapter.respond("a", undefined, "pcc")).rejects.toThrow("quota used up");
+    expect(reached()).toBe(0);
+    expect(budget.quotaObserved).toBe(true);
+    restore();
+
+    // A fresh run on the same machine sees the observed refusal and waits.
+    const second: RequestBudget = { model: "pcc", cap: 140, sent: 0, refused: false, calls: [], ledger };
+    recordPccUsage(
+      { source: "test", windowCount: 101, stretch: true, outcome: "refused", error: "quota" },
+      usagePath,
+    );
+    const restore2 = enforceBudget(second, adapter, {
+      pacing: true, stretch: true, sleep: async () => {}, pacePath, usagePath,
+      quotaProbe: async () => ({ limit_reached: false }),
+    });
+    await expect(adapter.respond("b", undefined, "pcc")).rejects.toThrow("already refused");
+    restore2();
+  });
+
+  test("a stretch send that Apple refuses is logged as the observed ceiling", async () => {
+    const { ledger, usagePath, pacePath } = setup(100);
+    let reached = 0;
+    const adapter = {
+      respond: async () => {
+        reached += 1;
+        throw new Error("The Private Cloud Compute usage quota has been reached.");
+      },
+      async *stream() { reached += 1; },
+    } as unknown as Pick<typeof FmServeInferenceService, "respond" | "stream">;
+    const budget: RequestBudget = { model: "pcc", cap: 140, sent: 0, refused: false, calls: [], ledger };
+    const restore = enforceBudget(budget, adapter, {
+      pacing: true, stretch: true, sleep: async () => {}, pacePath, usagePath,
+      quotaProbe: async () => ({ limit_reached: false }),
+    });
+    await expect(adapter.respond("a", undefined, "pcc")).rejects.toThrow("quota");
+    expect(reached).toBe(1);
+    const entries = readPccUsage(usagePath);
+    expect(entries[0]).toMatchObject({ stretch: true, windowCount: 101, outcome: "refused" });
+    expect(budget.quotaObserved).toBe(true);
+    restore();
+  });
+
+  test("the hard ceiling stops stretch at 140 in the window", async () => {
+    const { ledger, usagePath, pacePath } = setup(100);
+    for (let index = 0; index < 40; index += 1) ledger.recordStretch();
+    const { adapter, reached } = okAdapter();
+    const budget: RequestBudget = { model: "pcc", cap: 200, sent: 0, refused: false, calls: [], ledger };
+    const restore = enforceBudget(budget, adapter, {
+      pacing: true, stretch: true, sleep: async () => {}, pacePath, usagePath,
+      quotaProbe: async () => ({ limit_reached: false }),
+    });
+    await expect(adapter.respond("a", undefined, "pcc")).rejects.toThrow("stretch ceiling of 140");
+    expect(reached()).toBe(0);
+    restore();
+  });
+
+  test("stand-in runs never stretch: the approved budget still refuses", async () => {
+    const { ledger, usagePath, pacePath } = setup(100);
+    const { adapter, reached } = okAdapter();
+    const budget: RequestBudget = { model: "pcc", cap: 100, sent: 0, refused: false, calls: [], ledger };
+    const restore = enforceBudget(budget, adapter, { pacing: false, stretch: false, pacePath, usagePath });
+    await expect(adapter.respond("a", undefined, "pcc")).rejects.toThrow("used up");
+    expect(reached()).toBe(0);
+    expect(readPccUsage(usagePath)).toHaveLength(0);
+    restore();
+  });
+
+  test("the usage summary builds the heuristic: proven reach, ceiling, tokens", () => {
+    const now = Date.parse("2026-12-31T12:00:00Z");
+    const at = (hoursAgo: number) => new Date(now - hoursAgo * 3_600_000).toISOString();
+    const entries = [
+      { at: at(20), source: "eval", windowCount: 98, stretch: false, outcome: "reply" as const, promptTokens: 700, completionTokens: 100 },
+      { at: at(3), source: "eval", windowCount: 101, stretch: true, outcome: "reply" as const, promptTokens: 800, completionTokens: 120 },
+      { at: at(2), source: "calibration", windowCount: 118, stretch: true, outcome: "reply" as const, promptTokens: 900, completionTokens: 150 },
+      { at: at(1), source: "eval", windowCount: 119, stretch: true, outcome: "refused" as const, error: "quota" },
+      { at: at(30), source: "eval", windowCount: 40, stretch: false, outcome: "reply" as const, promptTokens: 500, completionTokens: 50 },
+    ];
+    const summary = summarizeUsage(entries, 24, () => now);
+    expect(summary.requests).toBe(4);
+    expect(summary.stretchRequests).toBe(3);
+    expect(summary.totalTokens).toBe(2770);
+    expect(summary.provenReached).toBe(118);
+    expect(summary.observedCeiling).toBe(119);
+    expect(summary.refusals).toBe(1);
+    expect(describeUsage(summary)).toContain("Observed ceiling: Apple refused at 119");
   });
 });
