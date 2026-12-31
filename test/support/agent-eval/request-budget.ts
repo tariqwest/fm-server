@@ -12,19 +12,27 @@
 // what is really sent. `system` stays uncapped and uncounted.
 //
 // Real `pcc` requests are paced to at most one every 10 seconds, and a 429
-// rate limit is retried with an escalating backoff (10s → 20s → 40s → 60s,
+// rate limit is retried with an escalating backoff (10s → 30s → 60s → 90s,
 // four retries) instead of failing the row. Stand-in runs keep their own
 // pace: pacing keys off the serve socket, not the model name.
 // ============================================================================
 
 import { execSync } from "node:child_process";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import * as fmServe from "fm-serve-anywhere";
 import type { FmModel } from "fm-serve-anywhere";
 import { resolveContextConfig } from "../../../src/server/context/config.js";
 import { FmServeInferenceService } from "../../../src/server/fm-serve/FmServeInferenceService.js";
 import { CONTEXT_SUITE, type ContextCase } from "../context-suite.js";
 import { standInHome } from "../pcc-stand-in/config.js";
+import {
+  type PccQuotaReport,
+  pccUsagePath,
+  readPccQuota,
+  readPccUsage,
+  recordPccUsage,
+} from "../pcc-stand-in/pcc-usage.js";
 import { PccLedger } from "../pcc-stand-in/recordings.js";
 import type { ModelCall } from "./failure-record.js";
 import {
@@ -41,6 +49,16 @@ import {
  * be as low as about 45 prompts a day, so the quota pre-flight still applies.
  */
 export const PCC_EVAL_DAILY_CAP = 100;
+
+/**
+ * Tariq's 2026-12-31 stretch policy: 100/24h stays the approved budget, but the
+ * real allowance may reach ~140. Past 100 the balancer keeps sending — paced,
+ * usage-logged, and marked stretch — until Apple itself reports the quota used
+ * up, or the hard exploration ceiling below. An observed refusal stops every
+ * run on this machine until the window rolls, and the refusal count feeds the
+ * heuristic for the real limit.
+ */
+export const PCC_STRETCH_HARD_CEILING = 140;
 
 /** Beside the calibration ledger in `.stand-in/`, in its own file so the budgets never mix. */
 export function evalLedgerPath(home: string = standInHome()): string {
@@ -67,19 +85,21 @@ export function maxRateLimitRetries(model: unknown): number {
 // MARK: - PCC pacing and rate-limit backoff
 
 /**
- * Tariq's 2026-12-31 rule: real `pcc` requests go out no faster than one every
- * 10 seconds, and a 429 rate limit is retried with an escalating backoff
- * instead of failing the row. Retries count against the ledger like any send.
+ * Tariq's 2026-12-31 rule, project-wide: real `pcc` requests go out no faster
+ * than one every 10 seconds, and a 429 rate limit is retried with an
+ * escalating backoff instead of failing the row. Retries count against the
+ * ledger like any send. The same schedule applies to every agent and runner
+ * that sends to real PCC (eval scorecards, overflow reruns, calibration).
  */
 export const PCC_MIN_INTERVAL_MS = 10_000;
-/** Backoff schedule after consecutive 429s: 10s, 20s, 40s, then capped at 60s. */
-export const PCC_BACKOFF_BASE_MS = 10_000;
-export const PCC_BACKOFF_CAP_MS = 60_000;
-export const PCC_MAX_RATE_LIMIT_RETRIES = 4;
+/** Backoff schedule after consecutive 429s: 10s, 30s, 60s, 90s. */
+export const PCC_BACKOFF_SCHEDULE_MS = [10_000, 30_000, 60_000, 90_000] as const;
+export const PCC_MAX_RATE_LIMIT_RETRIES = PCC_BACKOFF_SCHEDULE_MS.length;
 
 /** Escalating delay before retry `attempt` (1-based) after a run of 429s. */
 export function pccBackoffMs(attempt: number): number {
-  return Math.min(PCC_BACKOFF_BASE_MS * 2 ** (attempt - 1), PCC_BACKOFF_CAP_MS);
+  const index = Math.min(Math.max(attempt, 1), PCC_BACKOFF_SCHEDULE_MS.length) - 1;
+  return PCC_BACKOFF_SCHEDULE_MS[index] as number;
 }
 
 /**
@@ -112,6 +132,35 @@ export function pccPacingEnabled(env: NodeJS.ProcessEnv = process.env): boolean 
  */
 export function standInPlanEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return { ...env, FM_SERVE_ANYWHERE_SERVE_SOCK: "/stand-in" };
+}
+
+/**
+ * Cross-agent pace marker beside the ledgers: the last real-PCC send time,
+ * shared by every eval/runner process on this machine so the 10-second floor
+ * holds across agents, not just within one run. The 100/24h ledger file is
+ * already the shared running budget; this file only carries the pace.
+ */
+export function pccPacePath(home: string = standInHome()): string {
+  return join(home, "pcc-pace.txt");
+}
+
+export function readPccPace(path: string = pccPacePath()): number {
+  try {
+    const time = Date.parse(readFileSync(path, "utf8").trim());
+    return Number.isNaN(time) ? 0 : time;
+  } catch {
+    return 0;
+  }
+}
+
+export function writePccPace(at: number, path: string = pccPacePath()): void {
+  try {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    writeFileSync(path, new Date(at).toISOString(), { mode: 0o600 });
+  } catch {
+    // A missing marker only relaxes pacing to the in-process floor; never
+    // fail a run over the marker itself.
+  }
 }
 
 // MARK: - Run selection
@@ -269,9 +318,30 @@ export function requestCap(
   model: FmModel,
   env: Record<string, string | undefined> = process.env,
 ): number {
-  return (
-    requestCapOverride(env) ?? (model === "pcc" ? PCC_EVAL_DAILY_CAP : Number.POSITIVE_INFINITY)
-  );
+  // Past the approved 100 the balancer keeps exploring up to the stretch
+  // ceiling on real PCC; stand-in runs keep the approved-budget semantics.
+  const pccDefault =
+    model !== "pcc"
+      ? Number.POSITIVE_INFINITY
+      : pccPacingEnabled(env)
+        ? PCC_STRETCH_HARD_CEILING
+        : PCC_EVAL_DAILY_CAP;
+  return requestCapOverride(env) ?? pccDefault;
+}
+
+/**
+ * The balancer's remainder: the approved budget first, then the stretch room
+ * up to the hard ceiling — zero once Apple refused inside the window.
+ */
+export function stretchRemaining(
+  ledger: PccLedger,
+  usagePath: string = pccUsagePath(),
+  now: () => number = Date.now,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  if (!pccPacingEnabled(env)) return ledger.remaining();
+  if (observedRefusalInWindow(ledger, usagePath, now)) return 0;
+  return Math.max(0, PCC_STRETCH_HARD_CEILING - ledger.usedInWindow());
 }
 
 /** The run's effective limit: the per-run cap can never exceed the daily remainder. */
@@ -281,7 +351,7 @@ export function effectiveCap(
   env: Record<string, string | undefined> = process.env,
 ): number {
   const cap = requestCap(model, env);
-  return ledger ? Math.min(cap, ledger.remaining()) : cap;
+  return ledger ? Math.min(cap, stretchRemaining(ledger, pccUsagePath(), Date.now, env)) : cap;
 }
 
 export function describePlan(
@@ -290,6 +360,7 @@ export function describePlan(
   plan: RequestPlan,
   cap: number,
   ledger?: PccLedger,
+  env: NodeJS.ProcessEnv = process.env,
 ): string {
   const line = (name: string, count: RequestCount) =>
     `  ${name.padEnd(14)} ${String(count.expected).padStart(5)} expected ${String(count.worst).padStart(5)} worst case`;
@@ -300,12 +371,23 @@ export function describePlan(
     line("both", plan.total),
   ];
   if (ledger) {
-    const remaining = ledger.remaining();
+    const stretching = pccPacingEnabled(env);
+    const remaining = stretchRemaining(ledger, pccUsagePath(), Date.now, env);
+    const approved = ledger.remaining();
     const effective = Math.min(cap, remaining);
     lines.push(
       `  Per-run cap     ${cap} requests${requestCapOverride() ? " (FM_SERVER_EVAL_MAX_REQUESTS)" : ""}`,
-      `  Left today      ${remaining} of ${PCC_EVAL_DAILY_CAP} in any 24 hours, across all eval runs (ledger)`,
-      `  Effective limit ${effective} requests = min(per-run cap, left today)`,
+      stretching
+        ? `  Left today      ${approved} of ${PCC_EVAL_DAILY_CAP} approved in any 24 hours, across all eval runs (ledger)`
+        : `  Left today      ${approved} of ${PCC_EVAL_DAILY_CAP} in any 24 hours, across all eval runs (ledger)`,
+    );
+    if (stretching) {
+      lines.push(
+        `  Stretch room    ${Math.max(0, remaining - approved)} more up to ${PCC_STRETCH_HARD_CEILING}, paced and usage-logged; Apple's quota report stops it`,
+      );
+    }
+    lines.push(
+      `  Effective limit ${effective} requests = min(per-run cap, left today${stretching ? " + stretch room" : ""})`,
     );
     if (effective === 0) {
       lines.push(
@@ -339,14 +421,45 @@ export function dailyRefusalReason(
   plan: RequestPlan,
   effective: number,
   ledger: PccLedger,
+  env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
+  const stretching = pccPacingEnabled(env);
   if (effective === 0) {
-    return `the daily eval budget of ${PCC_EVAL_DAILY_CAP} requests in any 24 hours is used up; it is full again by ${ledger.fullDayAt().toISOString()}`;
+    if (!stretching) {
+      return `the daily eval budget of ${PCC_EVAL_DAILY_CAP} requests in any 24 hours is used up; it is full again by ${ledger.fullDayAt().toISOString()}`;
+    }
+    return observedRefusalInWindow(ledger)
+      ? `Apple already refused a stretch request in this 24h window; waiting for it to roll (full approved budget free by ${ledger.fullDayAt().toISOString()})`
+      : `the stretch ceiling of ${PCC_STRETCH_HARD_CEILING} requests in any 24 hours is reached; the window rolls by ${ledger.fullDayAt().toISOString()}`;
   }
   if (plan.total.expected > effective) {
-    return `the plan needs about ${plan.total.expected} requests but only ${effective} of the daily eval budget are left; the full ${PCC_EVAL_DAILY_CAP} are free again by ${ledger.fullDayAt().toISOString()}`;
+    return stretching
+      ? `the plan needs about ${plan.total.expected} requests but only ${effective} of the daily budget plus stretch room are left; the window rolls by ${ledger.fullDayAt().toISOString()}`
+      : `the plan needs about ${plan.total.expected} requests but only ${effective} of the daily eval budget are left; the full ${PCC_EVAL_DAILY_CAP} are free again by ${ledger.fullDayAt().toISOString()}`;
   }
   return undefined;
+}
+
+/**
+ * True when Apple already refused a stretch send inside the rolling window:
+ * every agent on this machine then waits for the window to roll instead of
+ * burning more refused requests against the heuristic.
+ */
+export function observedRefusalInWindow(
+  _ledger: PccLedger,
+  usagePath: string = pccUsagePath(),
+  now: () => number = Date.now,
+): boolean {
+  const cutoff = now() - 86_400_000;
+  return readPccUsage(usagePath).some(
+    (entry) => entry.outcome === "refused" && Date.parse(entry.at) >= cutoff,
+  );
+}
+
+/** Apple's own quota exhaustion, as opposed to transient throttling. */
+export function isQuotaExhaustedError(err: unknown): boolean {
+  const text = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return /quota|usage limit|limit reached|limit_reached/.test(text);
 }
 
 // MARK: - Enforcement
@@ -368,6 +481,10 @@ export interface RequestBudget {
   lastSentAt?: number;
   /** Consecutive 429s; resets on any success. */
   rateLimitStreak?: number;
+  /** Set when Apple itself refused a stretch send; stops every later run. */
+  quotaObserved?: boolean;
+  /** Which runner this is, for the usage log. */
+  source?: string;
 }
 
 type Adapter = Pick<typeof FmServeInferenceService, "respond" | "stream">;
@@ -408,6 +525,14 @@ export function enforceBudget(
     pacing?: boolean;
     sleep?: (ms: number) => Promise<void>;
     now?: () => number;
+    /** Cross-agent pace marker; defaults to .stand-in/pcc-pace.txt. */
+    pacePath?: string;
+    /** Usage-log path; defaults to .stand-in/pcc-usage.jsonl. */
+    usagePath?: string;
+    /** Quota probe before stretch sends; defaults to fm serve health. */
+    quotaProbe?: () => Promise<PccQuotaReport | undefined>;
+    /** Stretch past the approved budget; defaults to real-PCC runs only. */
+    stretch?: boolean;
   } = {},
 ): () => void {
   const { respond, stream } = adapter;
@@ -416,18 +541,26 @@ export function enforceBudget(
   const pacing = options.pacing ?? (adapter === FmServeInferenceService && pccPacingEnabled());
   const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms));
   const now = options.now ?? Date.now;
+  const pacePath = options.pacePath ?? pccPacePath();
+  const usagePath = options.usagePath ?? pccUsagePath();
+  const quotaProbe = options.quotaProbe ?? (() => readPccQuota());
+  const stretchEnabled = options.stretch ?? pccPacingEnabled();
+  const source = budget.source ?? "eval";
   /** Wait out the 10s floor and any escalating 429 backoff before a send. */
   const paceGate = async () => {
     if (!pacing || budget.model !== "pcc") return;
     const backoff = budget.rateLimitStreak
       ? pccBackoffMs(budget.rateLimitStreak)
       : 0;
-    const earliest = (budget.lastSentAt ?? 0) + Math.max(PCC_MIN_INTERVAL_MS, backoff);
+    // The floor spans agents: whichever sent last, this process or another.
+    const lastSent = Math.max(budget.lastSentAt ?? 0, readPccPace(pacePath));
+    const earliest = lastSent + Math.max(PCC_MIN_INTERVAL_MS, backoff);
     const wait = earliest - now();
     if (wait > 0) await sleep(wait);
   };
   const sent = () => {
     budget.lastSentAt = now();
+    writePccPace(budget.lastSentAt, pacePath);
   };
   const throttled = async (err: unknown) => {
     if (!pacing || budget.model !== "pcc" || !isRateLimitError(err)) throw err;
@@ -446,7 +579,32 @@ export function enforceBudget(
       throw new Error(`Evaluation request cap of ${budget.cap} reached; request not sent`);
     }
     // Failed and refused requests count too: PCC's own counting of them is unknown.
-    if (budget.ledger && model === "pcc" && !budget.ledger.spend()) {
+    let stretch = false;
+    if (budget.ledger && model === "pcc" && stretchEnabled) {
+      if (observedRefusalInWindow(budget.ledger, usagePath, now)) {
+        budget.refused = true;
+        budget.quotaObserved = true;
+        budget.ledgerRefusal =
+          "Apple already refused a stretch request in this 24h window; waiting for it to roll";
+        throw new Error(`${budget.ledgerRefusal}; request not sent`);
+      }
+      if (!budget.ledger.spend()) {
+        // Past the approved budget: keep exploring toward the real limit,
+        // bounded by the hard ceiling and Apple's own quota report.
+        if (budget.ledger.usedInWindow() >= PCC_STRETCH_HARD_CEILING) {
+          budget.refused = true;
+          budget.ledgerRefusal = `the stretch ceiling of ${PCC_STRETCH_HARD_CEILING} requests in any 24 hours is reached`;
+          throw new Error(`${budget.ledgerRefusal}; request not sent`);
+        }
+        if (budget.quotaObserved) {
+          budget.refused = true;
+          budget.ledgerRefusal = "Apple reported the quota used up; stretch stops here";
+          throw new Error(`${budget.ledgerRefusal}; request not sent`);
+        }
+        budget.ledger.recordStretch();
+        stretch = true;
+      }
+    } else if (budget.ledger && model === "pcc" && !budget.ledger.spend()) {
       budget.refused = true;
       budget.ledgerRefusal = `the daily eval ledger of ${PCC_EVAL_DAILY_CAP} requests in any 24 hours is used up`;
       throw new Error(
@@ -462,7 +620,8 @@ export function enforceBudget(
       estimatedTokens: Math.ceil((prompt.length + (system?.length ?? 0)) / 4),
     };
     budget.calls.push(call);
-    return call;
+    const windowCount = budget.ledger && model === "pcc" ? budget.ledger.usedInWindow() : 0;
+    return { call, stretch, windowCount };
   };
   const recordFailure = async (call: ModelCall, err: unknown, prompt: string, system?: string) => {
     call.error = err instanceof Error ? err.message : String(err);
@@ -472,20 +631,66 @@ export function enforceBudget(
       .catch(() => undefined);
     if (counted) call.promptTokens = counted.count;
   };
+  /** Stretch sends check Apple's own quota first and log what it reported. */
+  const beforeStretch = async (stretch: boolean): Promise<PccQuotaReport | undefined> => {
+    if (!stretch) return undefined;
+    const quota = await quotaProbe();
+    if (quota?.limit_reached) {
+      budget.quotaObserved = true;
+      budget.refused = true;
+      budget.ledgerRefusal = "Apple reported the quota used up; stretch stops here";
+      throw new Error(`${budget.ledgerRefusal}; request not sent`);
+    }
+    return quota;
+  };
+  const logUsage = (
+    entry: {
+      stretch: boolean;
+      windowCount: number;
+      outcome: "reply" | "failed" | "refused";
+      promptTokens?: number;
+      completionTokens?: number;
+      quota?: PccQuotaReport;
+      error?: string;
+    },
+  ) => {
+    if (budget.model !== "pcc" || !budget.ledger || !stretchEnabled) return;
+    recordPccUsage({ source, ...entry }, usagePath, now);
+  };
   adapter.respond = async (...args) => {
     await calm();
     for (;;) {
       await paceGate();
-      const call = spend(args[0], args[1], args[2]);
+      const { call, stretch, windowCount } = spend(args[0], args[1], args[2]);
+      const quota = await beforeStretch(stretch);
       sent();
       try {
         const result = await respond(...args);
         call.reply = result.content;
         call.promptTokens = result.usage.promptTokens;
         answered();
+        logUsage({
+          stretch,
+          windowCount,
+          outcome: "reply",
+          promptTokens: result.usage.promptTokens,
+          completionTokens: result.usage.completionTokens,
+          quota,
+        });
         return result;
       } catch (err) {
         await recordFailure(call, err, args[0], args[1]);
+        const exhausted = isQuotaExhaustedError(err);
+        if (exhausted && stretch) budget.quotaObserved = true;
+        logUsage({
+          stretch,
+          windowCount,
+          outcome: exhausted ? "refused" : "failed",
+          promptTokens: call.promptTokens,
+          quota,
+          error: call.error,
+        });
+        if (exhausted) throw err;
         await throttled(err);
       }
     }
@@ -494,23 +699,46 @@ export function enforceBudget(
     await calm();
     for (;;) {
       await paceGate();
-      const call = spend(args[0], args[1], args[2]);
+      const { call, stretch, windowCount } = spend(args[0], args[1], args[2]);
+      const quota = await beforeStretch(stretch);
       sent();
       // Deltas already yielded cannot be un-sent; only retry before any text.
       let emitted = false;
+      let completionTokens: number | undefined;
       try {
         for await (const event of stream(...args)) {
           if (event.kind === "delta") {
             call.reply += event.text;
             emitted = true;
-          } else call.promptTokens = event.usage.promptTokens;
+          } else {
+            call.promptTokens = event.usage.promptTokens;
+            completionTokens = event.usage.completionTokens;
+          }
           yield event;
         }
         answered();
+        logUsage({
+          stretch,
+          windowCount,
+          outcome: "reply",
+          promptTokens: call.promptTokens,
+          completionTokens,
+          quota,
+        });
         return;
       } catch (err) {
         await recordFailure(call, err, args[0], args[1]);
-        if (emitted) throw err;
+        const exhausted = isQuotaExhaustedError(err);
+        if (exhausted && stretch) budget.quotaObserved = true;
+        logUsage({
+          stretch,
+          windowCount,
+          outcome: exhausted ? "refused" : "failed",
+          promptTokens: call.promptTokens,
+          quota,
+          error: call.error,
+        });
+        if (emitted || exhausted) throw err;
         await throttled(err);
       }
     }
