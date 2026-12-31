@@ -8,6 +8,7 @@
 // and rate-limit retries, so the count is what is really sent.
 // ============================================================================
 
+import { execSync } from "node:child_process";
 import * as fmServe from "fm-serve-anywhere";
 import type { FmModel } from "fm-serve-anywhere";
 import { resolveContextConfig } from "../../../src/server/context/config.js";
@@ -35,14 +36,19 @@ export function maxRateLimitRetries(model: unknown): number {
 // MARK: - Run selection
 
 export type EvalSet = "core" | "full";
-export type ContextMode = "off" | "lite" | "filler" | "virtualize";
+/** `virtualize` streams; `virtualize-buffered` sends the same request without streaming. */
+export type ContextMode = "off" | "lite" | "filler" | "virtualize" | "virtualize-buffered";
 
 export interface AgentMode {
   strategy: EvalStrategy;
   compression: EvalCompression;
 }
 
-const CONTEXT_MODES: ContextMode[] = ["off", "lite", "filler", "virtualize"];
+const CONTEXT_MODES: ContextMode[] = ["off", "lite", "filler", "virtualize", "virtualize-buffered"];
+
+export function isVirtualize(mode: ContextMode): boolean {
+  return mode.startsWith("virtualize");
+}
 
 /** Baseline, then each progressive pipeline stage on the same scenarios. */
 const AGENT_MODES: AgentMode[] = [
@@ -57,7 +63,7 @@ const AGENT_MODES: AgentMode[] = [
  * The rows worth spending scarce quota on, most informative first, because the
  * cap can stop the run before the last one. Virtualize goes before its
  * comparison row, and the context suite before the agent loop: its worst case
- * leaves the agent loop more than half of the default cap.
+ * leaves the agent loop more requests than it is expected to need.
  */
 const CORE = {
   contextCases: ["aggregation-vendors", "multi-hop-red-key", "exact-quote-incident"],
@@ -113,7 +119,7 @@ export function selectEvals(
 export interface RequestCount {
   /** Efficient tool use, one hidden hop per virtualize turn, no retries. */
   expected: number;
-  /** Every step, hop, and retry used. */
+  /** Every step, hop, unusable-reply retry, and rate-limit retry used. */
   worst: number;
 }
 
@@ -128,7 +134,8 @@ export function planRequests(model: FmModel, selection: EvalSelection): RequestP
   const maxHops = resolveContextConfig().maxInternalHops;
   const count = (turns: { expected: number; worst: number }, virtualize: boolean) => ({
     expected: turns.expected * (virtualize ? 2 : 1),
-    worst: turns.worst * (virtualize ? 1 + maxHops : 1) * attempts,
+    // The server asks once more per turn when a virtualize reply is unusable.
+    worst: turns.worst * (virtualize ? 1 + maxHops + 1 : 1) * attempts,
   });
   const sum = (counts: RequestCount[]): RequestCount => ({
     expected: counts.reduce((total, item) => total + item.expected, 0),
@@ -137,7 +144,7 @@ export function planRequests(model: FmModel, selection: EvalSelection): RequestP
 
   const context = sum(
     selection.contextCases.flatMap(() =>
-      selection.contextModes.map((mode) => count({ expected: 1, worst: 1 }, mode === "virtualize")),
+      selection.contextModes.map((mode) => count({ expected: 1, worst: 1 }, isVirtualize(mode))),
     ),
   );
   const agent = sum(
@@ -190,6 +197,8 @@ export function describePlan(
 // MARK: - Enforcement
 
 export interface RequestBudget {
+  /** The only model this run may reach; `auto` or a bug must not spend PCC quota. */
+  model: FmModel;
   cap: number;
   sent: number;
   /** True once a request was refused, which cuts the current row short. */
@@ -200,6 +209,31 @@ export interface RequestBudget {
 
 type Adapter = Pick<typeof FmServeInferenceService, "respond" | "stream">;
 
+/** macOS memory-pressure level: 1 normal, 2 warning, 4 critical. */
+function memoryPressure(): number {
+  try {
+    return Number(execSync("sysctl -n kern.memorystatus_vm_pressure_level").toString());
+  } catch {
+    return 1;
+  }
+}
+
+export let calmPauses = 0;
+
+/**
+ * Wait out warning-level memory pressure before each live request, the same
+ * pattern the E1 runner used: 10-second polls, up to two hours, then fail
+ * loudly rather than pile requests onto a pressured machine.
+ */
+export async function calm(): Promise<void> {
+  let polls = 0;
+  while (memoryPressure() >= 2) {
+    calmPauses += 1;
+    if (polls++ > 720) throw new Error("memory pressure stayed at warning");
+    await Bun.sleep(10_000);
+  }
+}
+
 /**
  * Count and record every call on the adapter, and refuse the ones past the cap.
  * The refusal happens before anything is sent. Returns a function that restores the adapter.
@@ -209,15 +243,21 @@ export function enforceBudget(
   adapter: Adapter = FmServeInferenceService,
 ): () => void {
   const { respond, stream } = adapter;
-  const spend = (prompt: string, system = "") => {
+  const spend = (prompt: string, system: string | undefined, model: FmModel) => {
+    if (model !== budget.model) {
+      throw new Error(`Evaluation on ${budget.model} tried to reach ${model}; request not sent`);
+    }
     if (budget.sent >= budget.cap) {
       budget.refused = true;
       throw new Error(`Evaluation request cap of ${budget.cap} reached; request not sent`);
     }
     budget.sent += 1;
     const call: ModelCall = {
+      model,
+      prompt,
+      ...(system ? { instructions: system } : {}),
       reply: "",
-      estimatedTokens: Math.ceil((prompt.length + system.length) / 4),
+      estimatedTokens: Math.ceil((prompt.length + (system?.length ?? 0)) / 4),
     };
     budget.calls.push(call);
     return call;
@@ -231,7 +271,8 @@ export function enforceBudget(
     if (counted) call.promptTokens = counted.count;
   };
   adapter.respond = async (...args) => {
-    const call = spend(args[0], args[1]);
+    await calm();
+    const call = spend(args[0], args[1], args[2]);
     try {
       const result = await respond(...args);
       call.reply = result.content;
@@ -243,7 +284,8 @@ export function enforceBudget(
     }
   };
   adapter.stream = async function* (...args) {
-    const call = spend(args[0], args[1]);
+    await calm();
+    const call = spend(args[0], args[1], args[2]);
     try {
       for await (const event of stream(...args)) {
         if (event.kind === "delta") call.reply += event.text;
@@ -287,9 +329,9 @@ export function describePartialRun(
 let shared: RequestBudget | undefined;
 
 /** One budget per process, so both scorecards in a run share the cap. */
-export function sharedBudget(cap: number): RequestBudget {
+export function sharedBudget(model: FmModel, cap: number): RequestBudget {
   if (!shared) {
-    shared = { cap, sent: 0, refused: false, calls: [] };
+    shared = { model, cap, sent: 0, refused: false, calls: [] };
     enforceBudget(shared);
   }
   return shared;

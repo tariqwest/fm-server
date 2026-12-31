@@ -31,7 +31,12 @@ import { CachedTokenizer } from "./context/tokenizer.js";
 import { type VirtualizedContext, VirtualizedRunner } from "./context/virtualized-runner.js";
 import { AfmError } from "./errors/AfmError.js";
 import type { McpStdioClient } from "./mcp/McpClient.js";
-import { ChatCompletionRequest, type OpenAITool, messageText } from "./openai/index.js";
+import {
+  ChatCompletionRequest,
+  type OpenAIMessage,
+  type OpenAITool,
+  messageText,
+} from "./openai/index.js";
 import {
   type PccStatusProbe,
   type QuotaUsageService,
@@ -324,7 +329,11 @@ export function createApp(config: AppConfig): Hono {
 
     const strategy = request.x_context_strategy ?? (autoRoute ? "virtualize" : "compact");
     let instructions: string | undefined;
-    let hopInputBudget: number | undefined;
+    /** Window split of a virtualized request; the reserve is what a reply may use. */
+    let virtualTier: RouteTier | undefined;
+    /** Output tokens left after the input budget; passed as maxTokens when unset. */
+    let outputLimit: number | undefined;
+    let finalInstructions: string | undefined;
     let promptText: string;
     let enclosure: BoundaryEnclosure | undefined;
     if (strategy === "virtualize") {
@@ -370,33 +379,24 @@ export function createApp(config: AppConfig): Hono {
         request.max_tokens ??
         config.contextOutputReserve ??
         512;
+      outputLimit = outputReserve;
       const pccTier = routeTier("pcc", request);
-      // With nothing stored, a retrieval call can only fail, so the runner's
-      // hint about those tools goes too. Both are settled here so that the
-      // budget counts exactly the text that is sent.
-      const retrievalSetup = (context: VirtualizedContext) => {
-        if (retriever.hasContent()) {
-          return { messages: context.messages, retrievalTools: retriever.definitions() };
-        }
-        const messages = context.messages.filter(
-          (message) =>
-            message.role !== "system" ||
-            request.messages.some((sent) => sent.content === message.content) ||
-            !containsInternalToolLeak(messageText(message) ?? ""),
-        );
-        return { messages, retrievalTools: [] };
-      };
-      const render = (context: VirtualizedContext) => {
-        const { messages, retrievalTools } = retrievalSetup(context);
+      const renderWith = (
+        messages: OpenAIMessage[],
+        tools: OpenAITool[],
+      ): { prompt: string; instructions: string | undefined } => {
         const translated = translateMessagesForFm(messages);
         return {
           prompt: translated.prompt,
-          instructions: virtualizedInstructions(request, translated.instructions, [
-            ...context.tools,
-            ...retrievalTools,
-          ]),
+          instructions: virtualizedInstructions(request, translated.instructions, tools),
         };
       };
+      // `system` calls retrieval whenever it is offered, even for text it already
+      // has, so it is offered only when it can return something new.
+      const render = (context: VirtualizedContext) =>
+        context.selfContained
+          ? renderWith(context.plainMessages, context.tools)
+          : renderWith(context.messages, [...context.tools, ...retriever.definitions()]);
       let virtual: VirtualizedContext;
       try {
         virtual = await contextRunner.prepareWithinBudget(
@@ -419,20 +419,20 @@ export function createApp(config: AppConfig): Hono {
         debug(`virtualized context preparation failed: ${message}`);
         return c.json({ error: { message, type: "invalid_request_error" } }, 400);
       }
+      const translated = render(virtual);
+      finalInstructions = renderWith(virtual.plainMessages, virtual.tools).instructions;
       if (autoRoute) {
-        const { messages, retrievalTools } = retrievalSetup(virtual);
         return respondAuto(c, {
           request,
-          virtual: { ...virtual, messages },
+          virtual,
+          rendered: { ...translated, finalInstructions },
           enclosure,
-          retrievalTools,
           sessionId: session.sessionId,
           startModel: route.model,
           tools: effectiveTools ?? [],
           mcpClients: resolved.injected ? config.mcpClients : undefined,
         });
       }
-      const translated = render(virtual);
       let contextTokens: number;
       try {
         contextTokens = await countVirtualTokens(translated.prompt, translated.instructions);
@@ -441,7 +441,7 @@ export function createApp(config: AppConfig): Hono {
         debug(`virtualized token counting failed: ${message}`);
         return c.json({ error: { message, type: "invalid_request_error" } }, 400);
       }
-      hopInputBudget = contextWindow - outputReserve;
+      virtualTier = { contextWindow, outputReserve };
       if (contextTokens + outputReserve > contextWindow) {
         return c.json(
           {
@@ -495,6 +495,7 @@ export function createApp(config: AppConfig): Hono {
               ? (prompt, instructions) => config.inference.tokenCountForPrompt(prompt, instructions)
               : undefined,
         });
+        outputLimit = prepared.outputReserve;
         if (prepared.compactedMessages > 0) {
           debug(
             `context compacted: ${prepared.compactedMessages} history messages removed; ${prepared.promptTokens}/${contextWindow - prepared.outputReserve} prompt tokens estimated`,
@@ -546,7 +547,9 @@ export function createApp(config: AppConfig): Hono {
 
     const generation = {
       temperature: request.temperature,
-      maxTokens: request.max_tokens,
+      // The reserve is the reply's room in the window. fm-serve-anywhere 2.1
+      // forwards a set maxTokens as the model's output limit.
+      maxTokens: request.max_tokens ?? outputLimit,
       topP: request.top_p,
       seed: request.seed,
     };
@@ -559,7 +562,8 @@ export function createApp(config: AppConfig): Hono {
      */
     const resolveVirtualTurn = async (onHop?: (hop: number) => Promise<void>) => {
       const retriever = enclosure;
-      if (!retriever) throw new Error("Virtualize session enclosure was not initialized.");
+      if (!retriever || !virtualTier) throw new Error("Virtualize context was not initialized.");
+      const inputBudget = virtualTier.contextWindow - virtualTier.outputReserve;
       const signal = c.req.raw.signal;
       const infer = (prompt: string) =>
         inferWithinCap<CollectedReply>(async (maxTokens) => {
@@ -570,15 +574,25 @@ export function createApp(config: AppConfig): Hono {
           if (reply.overflow && isCutHiddenCall(reply.content)) throw reply.overflow;
           return reply;
         }, generation.maxTokens);
+      const inferFinal = (prompt: string) =>
+        Session.open(config.inference, backend, finalInstructions, route.model).respond(
+          prompt,
+          generation,
+          c.req.raw.signal,
+        );
       const resolvePrompt = async (prompt: string) =>
         resolveVirtualizeHops({
           initial: await infer(prompt),
           prompt,
           maxInternalHops: contextConfig.maxInternalHops,
           enclosure: retriever,
-          inputBudget: hopInputBudget,
+          inputBudget,
           countTokens: (next) => cachedTokenizer.count(next, instructions),
           infer,
+          final: {
+            infer: inferFinal,
+            countTokens: (next) => cachedTokenizer.count(next, finalInstructions),
+          },
           onHop,
         });
       const first = await resolvePrompt(promptText);
@@ -910,14 +924,14 @@ export function createApp(config: AppConfig): Hono {
       request: ChatCompletionRequest;
       virtual: VirtualizedContext;
       enclosure: BoundaryEnclosure;
-      retrievalTools: OpenAITool[];
+      rendered: { prompt: string; instructions?: string; finalInstructions?: string };
       sessionId: string;
       startModel: ModelID;
       tools: OpenAITool[];
       mcpClients: McpStdioClient[] | undefined;
     },
   ): Promise<Response> {
-    const { request, virtual } = turn;
+    const { request, virtual, rendered } = turn;
     const signal = c.req.raw.signal;
     const generation = {
       temperature: request.temperature,
@@ -925,7 +939,6 @@ export function createApp(config: AppConfig): Hono {
       topP: request.top_p,
       seed: request.seed,
     };
-    const translated = translateMessagesForFm(virtual.messages);
     const clientSystem = request.messages
       .filter((message) => message.role === "system")
       .map((message) => messageText(message))
@@ -950,11 +963,9 @@ export function createApp(config: AppConfig): Hono {
       startModel: turn.startModel,
       messages: virtual.messages,
       question: latestUserText(request.messages),
-      instructions: virtualizedInstructions(request, translated.instructions, [
-        ...virtual.tools,
-        ...turn.retrievalTools,
-      ]),
-      prompt: translated.prompt,
+      instructions: rendered.instructions,
+      finalInstructions: rendered.finalInstructions,
+      prompt: rendered.prompt,
       answerInstructions: virtualizedInstructions(request, clientSystem, virtual.tools),
       tools: turn.tools,
       multiFile: isMultiFileTurn(request.messages),
@@ -965,10 +976,11 @@ export function createApp(config: AppConfig): Hono {
       store: contextStore,
       sessionId: turn.sessionId,
       countTokens: (text, instructions) => cachedTokenizer.count(text, instructions),
-      infer: (model, prompt, instructions) =>
+      infer: (model, prompt, instructions, maxTokens) =>
         inferWithinCap(
-          (maxTokens) => infer(model, prompt, instructions, maxTokens),
-          generation.maxTokens,
+          (retryTokens) =>
+            infer(model, prompt, instructions, request.max_tokens ?? retryTokens ?? maxTokens),
+          request.max_tokens,
         ),
       inferNotes: (prompt, instructions) => infer("system", prompt, instructions, undefined),
       signal,
@@ -986,7 +998,7 @@ export function createApp(config: AppConfig): Hono {
         onProgress,
         startModel: first.model,
         messages: [...virtual.messages, { role: "tool", content: results }],
-        prompt: buildToolFollowupPrompt(translated.prompt, executed),
+        prompt: buildToolFollowupPrompt(rendered.prompt, executed),
       });
       return { ...followup, usage: addUsage(first.usage, followup.usage), clientCalls: null };
     };

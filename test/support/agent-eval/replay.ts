@@ -81,10 +81,10 @@ export const REPLAY_TARGETS: ReplayTarget[] = [
  */
 export type ReplayOutcomeKind = "fits" | "prompt-overflow" | "hop-overflow" | "error";
 
-export interface ReplayGap {
-  kind: "prompt-overflow" | "hop-overflow";
-  reason: string;
-}
+export type ReplayGap =
+  | { kind: "prompt-overflow" | "hop-overflow"; reason: string }
+  /** Every call fits, but exactly these required facts reach none of them. */
+  | { kind: "missing-facts"; facts: string[]; reason: string };
 
 export interface OrderedFact {
   earlier: string;
@@ -106,6 +106,8 @@ export interface ReplayCase {
   rawTokenRange: [number, number];
   /** True when the untouched transcript should be rejected without inference. */
   expectBaselineOverflow: boolean;
+  /** True when the prompt holds the whole conversation, so retrieval is not offered. */
+  selfContained?: boolean;
   /** Upper bound on virtualize token overhead over the `none` baseline. */
   maxOverheadRatio?: number;
   /**
@@ -246,6 +248,14 @@ function specEvictedCase(): ReplayCase {
       RETRY_SPEC_TAIL_FACT,
     ],
     knownLostFacts: [],
+    knownGaps: {
+      "system-4k": {
+        kind: "missing-facts",
+        facts: [RETRY_SPEC_HEAD_FACT],
+        reason:
+          "The excerpts keep the lines the question asks about; the 429 rule is not one of them and no longer fits next to them.",
+      },
+    },
     rawTokenRange: [27_000, 60_000],
     expectBaselineOverflow: true,
   };
@@ -333,10 +343,8 @@ function shortDenseCase(): ReplayCase {
     knownLostFacts: [],
     rawTokenRange: [60, 400],
     expectBaselineOverflow: false,
-    // The fixed cost is the injected client and internal tool-schema text, which
-    // does not shrink with the payload. Hidden hop schemas raise the short-request
-    // ratio above the earlier 2.1x client-schema-only baseline.
-    maxOverheadRatio: 4.2,
+    selfContained: true,
+    maxOverheadRatio: 1.05,
   };
 }
 
@@ -363,6 +371,14 @@ function jsonTriageCase(): ReplayCase {
     messages,
     requiredFacts: [RARE_ERROR_ID, OUTLIER_ID, TRACE_JOIN_ID],
     knownLostFacts: [],
+    knownGaps: {
+      "system-4k": {
+        kind: "missing-facts",
+        facts: [RARE_ERROR_ID, OUTLIER_ID],
+        reason:
+          "The answer needs all five pages, and about 1,000 tokens are left for retrieved text once the tool schemas are in the prompt.",
+      },
+    },
     rawTokenRange: [20_000, 60_000],
     expectBaselineOverflow: true,
   };

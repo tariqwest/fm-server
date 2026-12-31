@@ -336,15 +336,18 @@ export function excerptForQuery(body: string, query: string, limit = 1200): stri
   }
   let excerpt = joinKeptLines(lines, keep);
   if (excerpt.length <= limit) return excerpt;
-  const required = new Set<number>([
-    ...Array.from({ length: Math.min(12, lines.length) }, (_, index) => index),
-    ...Array.from({ length: Math.min(8, lines.length) }, (_, offset) => lines.length - 1 - offset),
-    ...distinctiveLineHits(lines, queryTokens(query)),
-  ]);
-  const ordered = [...keep].sort((left, right) => left - right);
-  for (const index of ordered) {
+  const hits = new Set(distinctiveLineHits(lines, queryTokens(query)));
+  const isEdge = (index: number) => index < 12 || index >= lines.length - 8;
+  const ordered = [...keep].filter((index) => !hits.has(index)).sort((a, b) => a - b);
+  // Lines around a hit go first, then the edges from the inside out. Cutting the
+  // text at the limit instead would drop the hits and keep the opening lines.
+  const fromEdge = (index: number) => Math.min(index, lines.length - 1 - index);
+  const droppable = [
+    ...ordered.filter((index) => !isEdge(index)),
+    ...ordered.filter(isEdge).sort((a, b) => fromEdge(b) - fromEdge(a)),
+  ];
+  for (const index of droppable) {
     if (excerpt.length <= limit) break;
-    if (required.has(index)) continue;
     keep.delete(index);
     excerpt = joinKeptLines(lines, keep);
   }

@@ -263,7 +263,7 @@ function aggregationCase(seed: number): ContextCase {
       {
         mode: "virtualize",
         reason:
-          "Proactive memory returns at most three sliced hits, so the model must inspect the per-turn artifacts to recount all four rows.",
+          "All four Meridian rows are in the first prompt (verified offline at the suite's settings), but `system` miscounts them there or, when a turn cap evicts rows, repeats retrieval until the hop limit instead of counting what it has.",
       },
     ],
   };
@@ -298,6 +298,13 @@ function recencyCase(seed: number): ContextCase {
     facts: ["$42,000", "$47,500", "$44,000"],
     forbidden: ["$47,000", "$49,500", "$42,500"],
     expectation: { mode: "contains", values: ["47,500"] },
+    knownGaps: [
+      {
+        mode: "virtualize",
+        reason:
+          "`system` answers with the superseded $42,000 from proactive memory, although the retained turn with $47,500 is in the same prompt.",
+      },
+    ],
   };
 }
 

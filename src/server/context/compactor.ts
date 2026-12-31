@@ -19,7 +19,12 @@ const MEMORY_ENTRY_CHARS = 70;
 const MEMORY_SHARE = 0.35;
 const CATALOG_BASE_CHARS = 420;
 const CATALOG_LINE_CHARS = 80;
-const MIN_CATALOG_LINES = 8;
+/** Each id costs about 50 tokens, and the full list is one retrieval away. */
+const MIN_CATALOG_LINES = 3;
+// Without this, `system` answered with a superseded figure from memory although
+// the corrected one was in the conversation.
+const MEMORY_HEADING =
+  "Notes from earlier in this conversation, oldest first. They are older than the messages below. Where they disagree, the messages below are right.";
 /** A single older turn above this share of the budget is skipped, not a cut-off. */
 const OVERSIZED_SHARE = 0.25;
 const MIN_SHORTENED_CHARS = 800;
@@ -55,11 +60,17 @@ export interface CompactionInput {
   maxMessages?: number;
   /** True when a tool output was reduced, so hops may need room to read it. */
   spilled: boolean;
+  /** True when the session stored content that is not one of `turns`. */
+  storedElsewhere: boolean;
 }
 
 export interface CompactionResult {
   /** Memory and reference messages; belongs after the client's system messages. */
   context: OpenAIMessage[];
+  /** The same notes without artifact ids, for a prompt that offers no retrieval. */
+  plainContext: OpenAIMessage[];
+  /** True when the prompt holds everything stored for the session in full. */
+  selfContained: boolean;
   conversation: OpenAIMessage[];
   /** Turns replaced by a reference. */
   evicted: Turn[];
@@ -76,30 +87,38 @@ export function compactTurns(input: CompactionInput): CompactionResult {
   const minLines = Math.min(MIN_CATALOG_LINES, stored.length);
   const reserve = stored.length > 0 ? CATALOG_BASE_CHARS + minLines * CATALOG_LINE_CHARS : 0;
 
-  // Turns that are still in the prompt need no excerpt once room is short.
-  const inPrompt = new Set(turns.flatMap((turn, index) => (kept.has(index) ? [turn.id] : [])));
-  const compacted = evicted.length > 0 || Number.isFinite(room.soft);
-  const hits = input.hits.filter(
-    (hit) => !CATALOG_BODY.test(hit.body) && !(compacted && inPrompt.has(hit.id)),
+  const keptInFull = turns.every(
+    (turn, index) => !kept.has(index) || (turn.complete && kept.get(index) === turn.messages),
   );
-  let left = room.soft - used - reserve;
-  const memory: string[] = [];
-  for (const hit of hits) {
-    if (memory.length >= MEMORY_HITS) break;
-    const limit = Math.min(MEMORY_EXCERPT_CHARS, left - MEMORY_ENTRY_CHARS);
-    if (limit < Math.min(MIN_MEMORY_EXCERPT_CHARS, hit.body.length)) break;
-    const entry = `[${hit.id}] ${excerptForQuery(hit.body, query, limit)}`;
-    memory.push(entry);
-    left -= entry.length + 1;
+  const storedChars = stored.reduce((sum, turn) => sum + turn.body.length + MEMORY_ENTRY_CHARS, 0);
+  const selfContained =
+    !input.storedElsewhere &&
+    keptInFull &&
+    storedChars <=
+      Math.min(MEMORY_HITS * MEMORY_EXCERPT_CHARS, room.soft - used - MEMORY_HEADING.length);
+
+  let left = room.soft - used - reserve - MEMORY_HEADING.length;
+  let notes: MemoryHit[] = [];
+  if (selfContained) {
+    notes = stored.map(({ id, body }) => ({ id, body }));
+  } else {
+    const position = new Map(turns.map((turn, index) => [turn.id, index]));
+    for (const hit of input.hits) {
+      if (notes.length >= MEMORY_HITS) break;
+      const index = position.get(hit.id);
+      if (CATALOG_BODY.test(hit.body) || (index !== undefined && kept.has(index))) continue;
+      const limit = Math.min(MEMORY_EXCERPT_CHARS, left - MEMORY_ENTRY_CHARS);
+      if (limit < Math.min(MIN_MEMORY_EXCERPT_CHARS, hit.body.length)) break;
+      const body = excerptForQuery(hit.body, query, limit);
+      notes.push({ id: hit.id, body });
+      left -= body.length + MEMORY_ENTRY_CHARS;
+    }
+    // Hits arrive by relevance. Content from outside this history comes first.
+    const age = (note: MemoryHit) => position.get(note.id) ?? -1;
+    notes.sort((a, b) => age(a) - age(b));
   }
 
   const context: OpenAIMessage[] = [];
-  if (memory.length > 0) {
-    context.push({
-      role: "system",
-      content: `<proactive_memory>\n${memory.join("\n")}\n</proactive_memory>`,
-    });
-  }
   let catalog: string | undefined;
   if (stored.length > 0) {
     const lines = stored.map((turn, index) => `${index + 1}. artifact ${turn.id}`);
@@ -115,7 +134,24 @@ export function compactTurns(input: CompactionInput): CompactionResult {
       content: `Earlier context is stored as artifact ${artifactIdFor(catalog)}. ${heading}\n${shown.join("\n")}\nRelevant excerpts are added to the current prompt when a later request matches this context.`,
     });
   }
-  return { context, conversation, evicted, catalog };
+  // The notes come last so that they directly precede the conversation.
+  if (notes.length > 0) {
+    const entries = notes.map((note) => `[${note.id}] ${note.body}`).join("\n");
+    context.push({
+      role: "system",
+      content: `<proactive_memory>\n${MEMORY_HEADING}\n${entries}\n</proactive_memory>`,
+    });
+  }
+  const plainContext: OpenAIMessage[] =
+    notes.length > 0
+      ? [
+          {
+            role: "system",
+            content: `${MEMORY_HEADING}\n${notes.map((note) => note.body).join("\n")}`,
+          },
+        ]
+      : [];
+  return { context, plainContext, selfContained, conversation, evicted, catalog };
 }
 
 /**

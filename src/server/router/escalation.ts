@@ -173,6 +173,8 @@ export interface AutoRouteOptions {
   question: string;
   instructions: string | undefined;
   prompt: string;
+  /** `instructions` without the retrieval tools, for answering after repeated hops. */
+  finalInstructions: string | undefined;
   /** Instructions without history or internal tools, for the map-reduce answer. */
   answerInstructions: string | undefined;
   /** Client-visible tools with their original schemas. */
@@ -185,7 +187,13 @@ export interface AutoRouteOptions {
   store: Pick<ContextStore, "get">;
   sessionId: string;
   countTokens: (text: string, instructions?: string) => Promise<number>;
-  infer: (model: ModelID, prompt: string, instructions?: string) => Promise<HopInferenceResult>;
+  /** `maxTokens` is the tier's output reserve, used when the request set no limit. */
+  infer: (
+    model: ModelID,
+    prompt: string,
+    instructions?: string,
+    maxTokens?: number,
+  ) => Promise<HopInferenceResult>;
   /** Like `infer` on `system`, without the client's output cap. */
   inferNotes: (prompt: string, instructions?: string) => Promise<HopInferenceResult>;
   signal?: AbortSignal;
@@ -272,7 +280,8 @@ export async function runAutoRoute(options: AutoRouteOptions): Promise<AutoRoute
       instructions: options.answerInstructions,
       ...options.tiers.system,
       countTokens: options.countTokens,
-      infer: (prompt, instructions) => options.infer("system", prompt, instructions),
+      infer: (prompt, instructions) =>
+        options.infer("system", prompt, instructions, options.tiers.system.outputReserve),
       inferNotes: options.inferNotes,
       onChunk: (chunk, total) => options.onProgress?.(`map=${chunk}/${total}`),
     });
@@ -341,9 +350,11 @@ async function attempt(
   prompt: string,
   retrieved: Retrieved,
 ): Promise<AutoRouteResult & { rawContent: string }> {
-  const inputBudget = options.tiers[model].contextWindow - options.tiers[model].outputReserve;
+  const tier = options.tiers[model];
+  const inputBudget = tier.contextWindow - tier.outputReserve;
   const countTokens = (next: string) => options.countTokens(next, options.instructions);
-  const infer = (next: string) => options.infer(model, next, options.instructions);
+  const infer = (next: string) =>
+    options.infer(model, next, options.instructions, tier.outputReserve);
   if ((await countTokens(prompt)) > inputBudget) {
     throw { kind: "contextOverflow" } satisfies AfmError;
   }
@@ -361,6 +372,10 @@ async function attempt(
     infer,
     inputBudget,
     countTokens,
+    final: {
+      infer: (next) => options.infer(model, next, options.finalInstructions, tier.outputReserve),
+      countTokens: (next) => options.countTokens(next, options.finalInstructions),
+    },
     // A partial page leaves it to the model to fetch the rest before answering.
     // Another tier or map-reduce can read all of it.
     oversized: "throw",

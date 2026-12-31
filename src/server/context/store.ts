@@ -83,11 +83,12 @@ export class ContextStore {
       .run(sessionId, id);
   }
 
-  /** True once the session has stored any turn or tool output. */
-  hasContent(sessionId = DEFAULT_CONTEXT_SESSION_ID): boolean {
-    return Boolean(
-      this.db.prepare("SELECT 1 FROM blobs WHERE session_id = ? LIMIT 1").get(sessionId),
-    );
+  /** Ids of every stored turn and tool output, without the lists that point at them. */
+  listContentIds(sessionId = DEFAULT_CONTEXT_SESSION_ID): string[] {
+    const rows = this.db
+      .prepare("SELECT id FROM blobs WHERE session_id = ? AND kind != 'pointer'")
+      .all(sessionId) as Array<{ id: string }>;
+    return rows.map((row) => row.id);
   }
 
   listArtifactIds(sessionId = DEFAULT_CONTEXT_SESSION_ID): string[] {

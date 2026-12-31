@@ -171,6 +171,19 @@ export async function liveStopReason(target: LiveTarget): Promise<string | undef
   return budgetStopReason(target.budget) ?? (await quotaStopReason(target.model));
 }
 
+/** Whether a requested live run can start now. Prints the reason when it cannot. */
+export async function liveModelReady(label: string, model: FmModel): Promise<boolean> {
+  const status = (await fmServeAvailable?.())?.find((entry) => entry.model === model);
+  const blocked =
+    status?.available === true
+      ? await quotaStopReason(model)
+      : (status?.reason ?? "fm-serve did not report the model as available");
+  if (!blocked) return true;
+  const reason = blocked.trim().replace(/\.+$/, "");
+  console.log(`Skipping live ${label} (${model}): ${reason}.\n${await describeModelQuota(model)}`);
+  return false;
+}
+
 /**
  * Resolve the model a live scorecard runs on (FM_SERVER_EVAL_MODEL) and whether
  * it can run now. A requested run first prints how many model requests it plans
@@ -191,22 +204,13 @@ export async function resolveLiveTarget(label: string, defaultModel: FmModel): P
     outputReserve: defaultOutputReserveForWindow(contextWindow),
     available: false,
     selection,
-    budget: { cap, sent: 0, refused: false, calls: [] },
+    budget: { model: name, cap, sent: 0, refused: false, calls: [] },
   };
   if (!requested) return target;
   console.log(`\n${describePlan(name, selection, planRequests(name, selection), cap)}`);
 
-  const status = (await fmServeAvailable?.())?.find((entry) => entry.model === name);
-  const blocked =
-    status?.available === true
-      ? await quotaStopReason(name)
-      : (status?.reason ?? "fm-serve did not report the model as available");
-  if (blocked) {
-    const reason = blocked.trim().replace(/\.+$/, "");
-    console.log(`Skipping live ${label} (${name}): ${reason}.\n${await describeModelQuota(name)}`);
-    return target;
-  }
-  return { ...target, available: true, budget: sharedBudget(cap) };
+  if (!(await liveModelReady(label, name))) return target;
+  return { ...target, available: true, budget: sharedBudget(name, cap) };
 }
 
 /** Best-effort multi-line quota report for one model. Never throws. */

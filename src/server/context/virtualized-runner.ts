@@ -21,7 +21,7 @@ const RETRIEVAL_HINT =
 const MEMORY_CANDIDATES = 12;
 const MAX_FIT_ATTEMPTS = 6;
 /** First guess when the whole prompt is too large to be worth counting. */
-const DEFAULT_TOKENS_PER_CHAR = 0.25;
+const DEFAULT_TOKENS_PER_CHAR = 0.35;
 /** No text is expected to pack more characters than this into one token. */
 const MAX_CHARS_PER_TOKEN = 10;
 /**
@@ -32,9 +32,16 @@ const MAX_CHARS_PER_TOKEN = 10;
 const HOP_ROOM = { tokens: 1024, share: 0.32 };
 /** Room for one short hop when the prompt already holds the whole conversation. */
 const COMPLETE_HOP_ROOM = { tokens: 512, share: 0.2 };
+/** Room for asking again after an unusable reply, when no hop can happen. */
+const RETRY_ROOM = { tokens: 128, share: 0.05 };
 
 export interface VirtualizedContext {
+  /** Prepared messages with the retrieval hint and artifact references. */
   messages: OpenAIMessage[];
+  /** The same context without them, for a prompt that offers no retrieval. */
+  plainMessages: OpenAIMessage[];
+  /** True when retrieval could only return what `plainMessages` already hold. */
+  selfContained: boolean;
   tools: OpenAITool[];
   compactedMessages: number;
 }
@@ -55,6 +62,7 @@ interface IngestedRequest {
   hits: MemoryHit[];
   query: string;
   spilled: boolean;
+  storedElsewhere: boolean;
 }
 
 interface Candidate {
@@ -114,17 +122,27 @@ export class VirtualizedRunner {
     let smallest: { candidate: Candidate; tokens: number } | undefined;
     if (fullText.chars <= budget.inputTokens * MAX_CHARS_PER_TOKEN) {
       const tokens = await budget.countTokens(fullText.prompt, fullText.instructions);
-      const retrievable = request.spilled || full.compaction.evicted.length > 0;
-      const limit = retrievable ? soft : leaving(COMPLETE_HOP_ROOM);
+      const leftOut = request.spilled || full.compaction.evicted.length > 0;
+      const limit = full.context.selfContained
+        ? leaving(RETRY_ROOM)
+        : leftOut
+          ? soft
+          : leaving(COMPLETE_HOP_ROOM);
       if (tokens <= limit) return this.commit(full, sessionId);
       smallest = { candidate: full, tokens };
       tokensPerChar = tokens / fullText.chars;
     }
 
     // Everything outside the turns, memory, and references: system text, tool
-    // schemas, and the response format.
+    // schemas, and the response format. Leaving something out
+    // brings the retrieval tools in, so they count even if `full` has none.
+    const withRetrieval = render({
+      ...full,
+      context: { ...full.context, selfContained: false },
+    });
     const fixedChars =
-      fullText.chars - renderedChars([...full.compaction.context, ...full.compaction.conversation]);
+      withRetrieval.chars -
+      renderedChars([...full.compaction.context, ...full.compaction.conversation]);
     let previousChars = -1;
     for (let attempt = 0; attempt < MAX_FIT_ATTEMPTS; attempt += 1) {
       const chars = (tokens: number) => tokens / tokensPerChar - fixedChars;
@@ -173,17 +191,19 @@ export class VirtualizedRunner {
         if (turn.id && turn.messages[0] !== latestUser) {
           this.store.put(turn.body, turn.hasTools ? "tool-output" : "turn", sessionId);
         }
-        return {
-          ...turn,
-          messages: turn.messages.map((message) => {
-            const next = reduced.get(message) ?? message;
-            if (next.content === message.content || !turn.id) return next;
-            spilled = true;
-            return { ...next, content: `${messageText(next) ?? ""}${spillPointer(turn.id)}` };
-          }),
-        };
+        let complete = true;
+        const messages = turn.messages.map((message) => {
+          const next = reduced.get(message) ?? message;
+          if (next.content === message.content || !turn.id) return next;
+          spilled = true;
+          complete = false;
+          return { ...next, content: `${messageText(next) ?? ""}${spillPointer(turn.id)}` };
+        });
+        return { ...turn, messages, complete };
       },
     );
+    const turnIds = new Set(turns.map((turn) => turn.id));
+    const storedElsewhere = this.store.listContentIds(sessionId).some((id) => !turnIds.has(id));
 
     let hits: MemoryHit[] = this.store.search(query, MEMORY_CANDIDATES, sessionId);
     if (hits.length === 0) {
@@ -209,6 +229,7 @@ export class VirtualizedRunner {
       hits,
       query,
       spilled,
+      storedElsewhere,
     };
   }
 
@@ -237,6 +258,8 @@ export class VirtualizedRunner {
           ...compaction.context,
           ...compaction.conversation,
         ],
+        plainMessages: [...request.systems, ...compaction.plainContext, ...compaction.conversation],
+        selfContained: compaction.selfContained,
         tools: this.thinner.thin(tools, active),
         compactedMessages: compaction.evicted.reduce((sum, turn) => sum + turn.messages.length, 0),
       },
