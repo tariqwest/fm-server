@@ -113,11 +113,13 @@ export interface MapReduceOptions {
   outputReserve: number;
   countTokens: (text: string, instructions?: string) => Promise<number>;
   infer: (prompt: string, instructions?: string) => Promise<HopInferenceResult>;
+  /** Extracts facts. The client never sees them, so its output cap must not apply. */
+  inferNotes: (prompt: string, instructions?: string) => Promise<HopInferenceResult>;
   onChunk?: (chunk: number, total: number) => Promise<void> | void;
 }
 
 export async function runMapReduce(options: MapReduceOptions): Promise<HopInferenceResult> {
-  const { contextWindow, countTokens, infer } = options;
+  const { contextWindow, countTokens, infer, inferNotes } = options;
   const mapCapacity = contextWindow - Math.min(MAP_OUTPUT_RESERVE, Math.floor(contextWindow / 4));
   // `max_tokens` is a ceiling, so an oversized reservation may not starve the input.
   const answerCapacity =
@@ -169,7 +171,7 @@ export async function runMapReduce(options: MapReduceOptions): Promise<HopInfere
     // Sequential on purpose: the on-device model rejects concurrent requests.
     for (const [index, chunk] of chunks.entries()) {
       await options.onChunk?.(index + 1, chunks.length);
-      const mapped = await infer(mapPrompt(chunk), MAP_INSTRUCTIONS);
+      const mapped = await inferNotes(mapPrompt(chunk), MAP_INSTRUCTIONS);
       usage = addUsage(usage, mapped.usage);
       const text = mapped.content.trim();
       if (text && !/^none\.?$/i.test(text)) facts.push(text);

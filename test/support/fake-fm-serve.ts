@@ -14,6 +14,11 @@ export interface FakeFmServeCall {
   model: string;
   messages: Array<{ role: string; content: string }>;
   stream: boolean;
+  stream_options?: { include_usage?: boolean };
+  max_completion_tokens?: number;
+  temperature?: number;
+  top_p?: number;
+  seed?: number;
 }
 
 export interface FakeFmServe {
@@ -21,11 +26,22 @@ export interface FakeFmServe {
   env: Record<string, string>;
   /** Make every completion fail with this message until cleared. */
   failWith(message: string | undefined): void;
+  /** End every stream with a context overflow after this text until cleared. */
+  overflowAfter(text: string | undefined): void;
   stop(): void;
 }
 
 /** Tokens the fake `fm count-tokens` reports for any text. */
 export const FAKE_TOKEN_COUNT = 7;
+
+/** Usage the fake reports when a stream asks for it. */
+export const FAKE_USAGE = { prompt_tokens: 40, completion_tokens: 3, total_tokens: 43 };
+
+/** Recorded from a live `system` stream; no `[DONE]` follows it. */
+const OVERFLOW_EVENT = `event: error
+data: {"error":{"type":"server_error","code":"500","message":"The session's transcript exceeded the model's context size."}}
+
+`;
 
 /** Each model answers in its own words, so a misrouted request is visible. */
 export function fakeReply(model: string): string {
@@ -57,6 +73,7 @@ export function startFakeFmServe(
 
   const calls: FakeFmServeCall[] = [];
   let failure: string | undefined;
+  let cutText: string | undefined;
 
   const server = Bun.serve({
     unix: socket,
@@ -76,12 +93,20 @@ export function startFakeFmServe(
       const call = (await request.json()) as FakeFmServeCall;
       calls.push(call);
       if (failure) return Response.json({ error: { message: failure } }, { status: 500 });
-      const text = reply(call.model, call);
+      const text = cutText ?? reply(call.model, call);
       if (!call.stream) return Response.json({ choices: [{ message: { content: text } }] });
       const events = text
         .split(/(?= )/)
         .map((content) => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`);
-      return new Response(`${events.join("")}data: [DONE]\n\n`, {
+      if (cutText !== undefined) {
+        events.push(OVERFLOW_EVENT);
+      } else {
+        if (call.stream_options?.include_usage) {
+          events.push(`data: ${JSON.stringify({ choices: [], usage: FAKE_USAGE })}\n\n`);
+        }
+        events.push("data: [DONE]\n\n");
+      }
+      return new Response(events.join(""), {
         headers: { "content-type": "text/event-stream" },
       });
     },
@@ -96,6 +121,9 @@ export function startFakeFmServe(
     },
     failWith(message) {
       failure = message;
+    },
+    overflowAfter(text) {
+      cutText = text;
     },
     stop() {
       server.stop(true);

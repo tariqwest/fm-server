@@ -14,7 +14,7 @@ import type { InferenceService } from "../../src/server/sdk/InferenceService.js"
 type Model = "system" | "pcc";
 type Reply = (prompt: string, instructions: string) => string;
 
-const calls: Array<{ model: Model; prompt: string; instructions: string }> = [];
+const calls: Array<{ model: Model; prompt: string; instructions: string; cap?: number }> = [];
 const replies: Record<Model, Reply> = { system: () => "", pcc: () => "" };
 let pccHealth: Record<string, unknown>;
 let healthProbes = 0;
@@ -25,10 +25,16 @@ mock.module("fm-serve-anywhere", () => ({
   }),
   respond: (
     prompt: string,
-    options: { model: Model; instructions?: string; stream?: boolean; signal?: AbortSignal },
+    options: {
+      model: Model;
+      instructions?: string;
+      stream?: boolean;
+      signal?: AbortSignal;
+      maxCompletionTokens?: number;
+    },
   ) => {
     const instructions = options.instructions ?? "";
-    calls.push({ model: options.model, prompt, instructions });
+    calls.push({ model: options.model, prompt, instructions, cap: options.maxCompletionTokens });
     const finish = async () => ({ text: replies[options.model](prompt, instructions) });
     if (!options.stream) return finish();
     return (async function* () {
@@ -936,4 +942,23 @@ test("the tier output reserve is passed as maxTokens on compact and auto routes"
   const capped = await answer({ messages: HELLO });
   expect(capped.model).toBe("system");
   expect(capped.choice.finish_reason).toBe("length");
+});
+
+test("the client's output cap applies to the answer but not to map-reduce notes", async () => {
+  pccHealth = { available: false };
+  replies.system = mapReply;
+  const { choice } = await answer({ messages: LONG, max_tokens: 300 });
+  expect(choice.message.content).toBe("reduced: WH-4417");
+  const notes = calls.filter((call) => call.prompt.endsWith("Facts:"));
+  expect(notes.length).toBeGreaterThan(0);
+  expect(notes.every((call) => call.cap === undefined)).toBe(true);
+  expect(calls.at(-1)?.cap).toBe(300);
+});
+
+test("a tool call cut off by the client's cap does not escalate to pcc", async () => {
+  replies.system = () => toolCall("read_file", { path: "fixture.txt" }).slice(0, -20);
+  const response = await post({ tools: [READ_FILE_TOOL], max_tokens: 5 });
+  const body = await response.json();
+  expect(body).toMatchObject({ model: "system", choices: [{ finish_reason: "length" }] });
+  expect(calls.map((call) => call.model)).toEqual(["system"]);
 });

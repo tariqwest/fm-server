@@ -25,7 +25,13 @@ export interface InferenceRespondResult {
 
 export type InferenceStreamEvent =
   | { kind: "delta"; text: string }
-  | { kind: "done"; finishReason: string; usage: InferenceUsage };
+  | {
+      kind: "done";
+      finishReason: string;
+      usage: InferenceUsage;
+      /** Set when the reply was cut off because it filled the context window. */
+      overflow?: AfmError;
+    };
 
 export class InferenceService {
   private readonly provider: ModelProvider;
@@ -48,6 +54,12 @@ export class InferenceService {
 
   async tokenCountForPrompt(text: string, instructions?: string): Promise<number> {
     return this.provider.tokenCountForPrompt(text, instructions);
+  }
+
+  async countUsage(prompt: string, text: string): Promise<InferenceUsage> {
+    const promptTokens = await this.provider.tokenCountForPrompt(prompt);
+    const completionTokens = await this.provider.tokenCountForResponse(text);
+    return { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens };
   }
 
   openSession(

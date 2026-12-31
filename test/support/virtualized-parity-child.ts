@@ -38,6 +38,10 @@ const respondCalls: Array<{
   instructions?: string;
   stream?: boolean;
   signal?: AbortSignal;
+  maxCompletionTokens?: number;
+  temperature?: number;
+  topP?: number;
+  seed?: number;
 }> = [];
 let holdUntilAbort = false;
 let mcpFollowup = false;
@@ -46,16 +50,8 @@ mock.module("fm-serve-anywhere", () => ({
   countTokens: async (text: string, options?: { instructions?: string }) => ({
     count: text.length + (options?.instructions?.length ?? 0),
   }),
-  respond: (
-    prompt: string,
-    options?: { instructions?: string; stream?: boolean; signal?: AbortSignal },
-  ) => {
-    respondCalls.push({
-      prompt,
-      instructions: options?.instructions,
-      stream: options?.stream,
-      signal: options?.signal,
-    });
+  respond: (prompt: string, options?: Omit<(typeof respondCalls)[number], "prompt">) => {
+    respondCalls.push({ prompt, ...options });
     const finish = async () => {
       if (holdUntilAbort) {
         await new Promise<never>((_, reject) => {
@@ -128,8 +124,8 @@ test("virtualize stream emits role, content, and [DONE]", async () => {
     expect(body).toContain('"delta":{"role":"assistant"}');
     expect(body).toContain('"delta":{"content":"virtualized answer"}');
     expect(body).toContain("data: [DONE]");
-    // Buffered upstream: fm-serve-anywhere drops an error sent inside a stream.
-    expect(respondCalls.at(-1)?.stream).toBe(false);
+    // Streamed upstream, so a reply cut off by the context window keeps its text.
+    expect(respondCalls.at(-1)?.stream).toBe(true);
   } finally {
     closeAppContext(app);
     rmSync(contextCacheDir, { recursive: true, force: true });
@@ -246,7 +242,7 @@ test("AbortSignal cancels an in-flight virtualize call", async () => {
   }
 });
 
-test("virtualize keeps generation controls as instruction text", async () => {
+test("virtualize sends generation options natively, not as instruction text", async () => {
   const { app, contextCacheDir } = makeApp();
   try {
     const response = await app.request("/v1/chat/completions", {
@@ -256,15 +252,21 @@ test("virtualize keeps generation controls as instruction text", async () => {
         model: "pcc",
         temperature: 0.2,
         max_tokens: 32,
+        top_p: 0.9,
         seed: 7,
         messages: [{ role: "user", content: "hello" }],
         x_context_strategy: "virtualize",
       }),
     });
     expect(response.status).toBe(200);
-    expect(respondCalls.at(-1)?.instructions).toContain(
-      "Generation controls: temperature=0.2, max_tokens=32, seed=7.",
-    );
+    const call = respondCalls.at(-1);
+    expect(call).toMatchObject({
+      maxCompletionTokens: 32,
+      temperature: 0.2,
+      topP: 0.9,
+      seed: 7,
+    });
+    expect(call?.instructions ?? "").not.toContain("Generation controls");
   } finally {
     closeAppContext(app);
     rmSync(contextCacheDir, { recursive: true, force: true });

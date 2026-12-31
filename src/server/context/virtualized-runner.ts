@@ -134,7 +134,7 @@ export class VirtualizedRunner {
     }
 
     // Everything outside the turns, memory, and references: system text, tool
-    // schemas, response format, and generation controls. Leaving something out
+    // schemas, and the response format. Leaving something out
     // brings the retrieval tools in, so they count even if `full` has none.
     const withRetrieval = render({
       ...full,

@@ -35,17 +35,3 @@ export function renderMessageBody(message: OpenAIMessage): string {
     : "";
   return [messageText(message), calls].filter(Boolean).join("\n");
 }
-
-/**
- * fm-serve-anywhere does not forward temperature, max_tokens, or seed.
- * Keep those controls as instruction text instead of pretending they are native.
- */
-export function withGenerationControlInstructions(
-  instructions: string | undefined,
-  options?: { temperature?: number; maxTokens?: number; seed?: number },
-): string | undefined {
-  if (options?.temperature == null && options?.maxTokens == null && options?.seed == null) {
-    return instructions;
-  }
-  return `${instructions ?? ""}\n\nGeneration controls: temperature=${options?.temperature ?? "default"}, max_tokens=${options?.maxTokens ?? "default"}, seed=${options?.seed ?? "default"}.`;
-}
