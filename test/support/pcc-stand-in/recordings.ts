@@ -122,7 +122,7 @@ export class RecordingStore {
 
 // MARK: - PCC ledger
 
-/** What Tariq approved on 2026-12-30 for calibration/record: 40 prompts in total, 20 a day. */
+/** What Tariq approved on 2026-12-30 for calibration/record: 40 prompts in total, 20 in any rolling 24 hours. */
 export const APPROVED_PCC_PROMPTS = { perDay: 20, total: 40 };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -135,10 +135,11 @@ export interface LedgerLimits {
 
 /**
  * Remembers every real PCC prompt across runs, so repeating a command cannot
- * pass the approved amount. A day is any 24 hours, because PCC's own reset time
- * is not documented. Defaults to the calibration/record approval; the eval
- * ledger passes its own limits and keeps its own file, so the two budgets
- * never mix.
+ * pass the approved amount. The perDay limit is a rolling quota: at most
+ * perDay prompts in the last 24 hours. PCC's own reset time is not documented,
+ * so this accounting is not tied to a calendar day. Defaults to the
+ * calibration/record approval; the eval ledger passes its own limits and keeps
+ * its own file, so the two budgets never mix.
  */
 export class PccLedger {
   constructor(
@@ -154,12 +155,12 @@ export class PccLedger {
     return Math.max(0, Math.min(this.limits.perDay - today, total - sent.length));
   }
 
-  /** Prompts sent so far, over all days. */
+  /** Prompts sent so far, over all time. */
   get used(): number {
     return this.sent().length;
   }
 
-  /** When a day's full allowance of prompts is free again. */
+  /** When the full rolling 24-hour allowance of prompts is free again. */
   fullDayAt(): Date {
     const last = this.sent().at(-1);
     return new Date(last === undefined ? this.now() : Math.max(this.now(), last + DAY_MS));

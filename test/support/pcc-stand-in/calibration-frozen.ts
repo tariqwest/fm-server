@@ -26,12 +26,28 @@ export interface Freeze {
 
 const sha256 = (content: string) => createHash("sha256").update(content).digest("hex");
 
+/**
+ * The committed `order` hash was taken while each slot's batch field was
+ * named `day`. Re-serialize with that legacy key so the hash, the freeze id
+ * and the saved batch-1 replies folder stay unchanged after the batch rename.
+ */
+function frozenOrderSnapshot(): string {
+  return JSON.stringify(
+    CALIBRATION_SLOTS.map(({ slot, batch, promptId, repeat }) => ({
+      slot,
+      day: batch,
+      promptId,
+      repeat,
+    })),
+  );
+}
+
 export function currentFreeze(): Freeze {
   return {
     prompts: Object.fromEntries(
       CALIBRATION_PROMPTS.map((prompt) => [prompt.id, sha256(JSON.stringify(prompt))]),
     ),
-    order: sha256(JSON.stringify(CALIBRATION_SLOTS)),
+    order: sha256(frozenOrderSnapshot()),
     grading: sha256(GRADING_FILES.map((path) => readFileSync(path, "utf8")).join("\n")),
     criteria: CRITERIA,
   };

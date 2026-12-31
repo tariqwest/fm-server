@@ -28,11 +28,16 @@ export interface CalibrationPrompt {
   expect: Expectation;
 }
 
-/** One of the 40 sends. A repeat has the same prompt as an earlier slot. */
+/**
+ * One of the 40 sends, in two frozen batches of 20. A repeat has the same
+ * prompt as an earlier slot. Batches are not tied to calendar days: quota is
+ * accounted separately by the rolling ledger (20 prompts in any 24 hours).
+ */
 export interface CalibrationSlot {
   /** 1 to 40, in sending order. */
   slot: number;
-  day: 1 | 2;
+  /** Frozen send-order cohort: batch-1 (slots 1–20) or batch-2 (slots 21–40). */
+  batch: 1 | 2;
   promptId: string;
   repeat: boolean;
 }
@@ -576,7 +581,7 @@ export function tokenRange(prompt: CalibrationPrompt): [low: number, high: numbe
 
 // MARK: - Sending order
 
-const DAY_1 = [
+const BATCH_1 = [
   "tool-read-named-file",
   "long-4k-one-fact",
   "code-parse-duration",
@@ -599,7 +604,7 @@ const DAY_1 = [
   "tool-stop-when-done",
 ];
 
-const DAY_2 = [
+const BATCH_2 = [
   "tool-corrected-path",
   "long-4k-three-facts",
   "code-csv-line",
@@ -613,7 +618,7 @@ const DAY_2 = [
   "long-12k-near-miss",
 ];
 
-/** Sent again on day 2, to see how often PCC agrees with itself. */
+/** Sent again in batch-2, to see how often PCC agrees with itself. */
 export const REPEATED = [
   "tool-follow-build-error",
   "long-12k-exact-quote",
@@ -627,10 +632,10 @@ export const REPEATED = [
 
 /** The prompt over the window goes last, in case it affects the quota. */
 export const CALIBRATION_SLOTS: CalibrationSlot[] = [
-  ...DAY_1.map((promptId) => ({ day: 1 as const, promptId, repeat: false })),
-  ...DAY_2.map((promptId) => ({ day: 2 as const, promptId, repeat: false })),
-  ...REPEATED.map((promptId) => ({ day: 2 as const, promptId, repeat: true })),
-  { day: 2 as const, promptId: "overflow", repeat: false },
+  ...BATCH_1.map((promptId) => ({ batch: 1 as const, promptId, repeat: false })),
+  ...BATCH_2.map((promptId) => ({ batch: 2 as const, promptId, repeat: false })),
+  ...REPEATED.map((promptId) => ({ batch: 2 as const, promptId, repeat: true })),
+  { batch: 2 as const, promptId: "overflow", repeat: false },
 ].map((slot, index) => ({ slot: index + 1, ...slot }));
 
 export function promptById(id: string): CalibrationPrompt {
