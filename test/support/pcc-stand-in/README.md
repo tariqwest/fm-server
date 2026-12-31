@@ -236,3 +236,27 @@ period (anchored on `resets_at`), trailing hour and minute, proven reach
 period usage at which Apple refused) — so the real limit can be bracketed in
 requests and tokens from normal work, never from extra probes. Method,
 history and tracker: `afm-context-virtualization/docs/pcc-quota-experiment.md`.
+
+## Remote PCC from a second Mac (SSH port forward + bridge)
+
+`fm-serve-anywhere` speaks Unix sockets only; a second Mac can expose `fm serve`
+over HTTP (e.g. `fm serve --port 1976`), reached through an SSH local forward:
+
+```
+ssh -fN -L 127.0.0.1:1976:127.0.0.1:1976 homeserver          # tunnel
+bun run pcc:bridge                                           # unix:/tmp/fm-serve-remote.sock -> http://127.0.0.1:1976
+FM_SERVE_ANYWHERE_SERVE_SOCK=/tmp/fm-serve-remote.sock \
+FM_SERVE_ANYWHERE_AUTO_SERVE=0 FM_SERVER_PCC_REMOTE=1 PCC_DEVICE=homeserver \
+  bun run eval:pcc   |   bun run calibrate:stand-in --target pcc --send-to-pcc
+```
+
+- `FM_SERVER_PCC_REMOTE=1` marks the non-default socket as real PCC (without it
+  any non-default socket is a stand-in/test double): pacing, backoff, stretch,
+  quota probes and the usage log all apply.
+- `PCC_DEVICE` labels the usage-log entries and scopes the refusal block to
+  that device's pool (an unlabelled refusal blocks only the local device).
+- The bridge listens on `FM_SERVE_ANYWHERE_REMOTE_SOCK` (default
+  `/tmp/fm-serve-remote.sock`) and forwards to `FM_SERVE_ANYWHERE_REMOTE_URL`
+  (default `http://127.0.0.1:1976`); request bodies are buffered and responses
+  streamed through (SSE included).
+- Offload plan and allocation: `afm-context-virtualization/docs/pcc-second-mac-offload-plan.md`.

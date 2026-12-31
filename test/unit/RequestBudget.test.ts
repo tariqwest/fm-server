@@ -618,6 +618,14 @@ describe("pcc pacing and rate-limit backoff", () => {
   test("pacing keys off the serve socket, and the plan counts retries only for real pcc", () => {
     expect(pccPacingEnabled({})).toBe(true);
     expect(pccPacingEnabled({ FM_SERVE_ANYWHERE_SERVE_SOCK: "/tmp/stand-in/s" })).toBe(false);
+    // A remote real-PCC socket (SSH bridge) is real only with the explicit flag.
+    expect(
+      pccPacingEnabled({
+        FM_SERVE_ANYWHERE_SERVE_SOCK: "/tmp/fm-serve-remote.sock",
+        FM_SERVER_PCC_REMOTE: "1",
+      }),
+    ).toBe(true);
+    expect(standInPlanEnv({ FM_SERVER_PCC_REMOTE: "1" }).FM_SERVER_PCC_REMOTE).toBe("");
     const selection = selectEvals("pcc", {});
     const real = planRequests("pcc", selection, {});
     const standIn = planRequests("pcc", selection, standInPlanEnv());
@@ -783,6 +791,33 @@ describe("stretch past the approved budget", () => {
     );
     expect(activeRefusal(usagePath, () => Date.parse("2026-12-31T20:00:00Z"))).toBeDefined();
     expect(activeRefusal(usagePath, () => Date.parse("2027-01-01T11:00:00Z"))).toBeUndefined();
+  });
+
+  test("refusal blocking is per device: a local refusal does not block a remote device", () => {
+    const dir = mkdtempSync(join(tmpdir(), "fm-device-"));
+    const usagePath = join(dir, "pcc-usage.jsonl");
+    const reset = "2027-01-01T07:47:41Z";
+    const now = () => Date.parse("2026-12-31T18:00:00Z");
+    // Local device refused (no device label = this host).
+    recordPccUsage(
+      { source: "calibration", windowCount: 19, stretch: false, outcome: "refused", quota: { limit_reached: true, resets_at: reset } },
+      usagePath,
+      () => Date.parse("2026-12-31T17:03:00Z"),
+    );
+    // An unlabelled (local) refusal blocks only the local device, not a labelled one.
+    expect(activeRefusal(usagePath, now)).toBeDefined();
+    expect(activeRefusal(usagePath, now, "homeserver")).toBeUndefined();
+    expect(activeRefusal(usagePath, now)).toBeDefined(); // no PCC_DEVICE in tests = local
+    // A homeserver refusal blocks only homeserver.
+    recordPccUsage(
+      { source: "eval", device: "homeserver", windowCount: 20, stretch: false, outcome: "refused", quota: { limit_reached: true, resets_at: reset } },
+      usagePath,
+      () => Date.parse("2026-12-31T17:30:00Z"),
+    );
+    expect(activeRefusal(usagePath, now, "homeserver")).toBeDefined();
+    expect(readPccUsage(usagePath).at(-1)?.device).toBe("homeserver");
+    // A labelled refusal does not block another device label.
+    expect(activeRefusal(usagePath, now, "another-mac")).toBeUndefined();
   });
 
   test("stand-in runs never stretch: the approved budget still refuses", async () => {
