@@ -15,7 +15,9 @@ import { ToolCallHandler } from "../../src/server/tools/ToolCallHandler.js";
 import { startFakeFmServe } from "../support/fake-fm-serve.js";
 import { initConfig, parseConfig } from "../support/pcc-stand-in/config.js";
 import { FAKE_REPLY, startFakeProvider } from "../support/pcc-stand-in/fake-provider.js";
+import { GEMMA_EMPTY_REPLIES } from "../support/pcc-stand-in/gemma-empty-replies.js";
 import { PCC_WINDOW, SpendGuard, pccDelayMs } from "../support/pcc-stand-in/limits.js";
+import { callsAsText } from "../support/pcc-stand-in/native-calls.js";
 import { createProvider } from "../support/pcc-stand-in/provider.js";
 import {
   APPROVED_PCC_PROMPTS,
@@ -240,6 +242,101 @@ describe("live stand-in", () => {
       [false, false, true],
     ]);
     expect(summarize(server.requests, undefined).totals.rebuiltCalls).toBe(4);
+  });
+
+  test("restores every empty reply the full sweep recorded, from the exact raw text", async () => {
+    const { fake, server } = live({}, new SpendGuard(40, 5));
+    for (const { written } of GEMMA_EMPTY_REPLIES) {
+      fake.failNext(() =>
+        Response.json({
+          choices: [{ message: { content: null }, logprobs: { content: [{ token: written }] } }],
+          usage: { completion_tokens_details: { reasoning_tokens: 0 } },
+        }),
+      );
+      const { text } = await post(server.socket, { ...ask("do the task"), stream: false });
+      const { content } = JSON.parse(text).choices[0].message;
+      const calls = ToolCallHandler.detectToolCall(content) ?? [];
+      expect(calls.length).toBeGreaterThan(0);
+      for (const call of calls) {
+        expect(call.name).toMatch(/^(write_file|bash|read_file|web_fetch)$/);
+        expect(() => JSON.parse(call.argumentsString)).not.toThrow();
+      }
+    }
+    // Every restore is still counted, so the summary's caveat keeps its numbers.
+    expect(server.requests.every((item) => item.rebuiltCall && !item.empty)).toBe(true);
+    expect(summarize(server.requests, undefined).totals.rebuiltCalls).toBe(
+      GEMMA_EMPTY_REPLIES.length,
+    );
+  });
+
+  test("reads the sweep's three marker variants as the calls Gemma wrote", () => {
+    const byShape = (needle: string) =>
+      GEMMA_EMPTY_REPLIES.filter(({ written }) => written.includes(needle));
+    const read = (written: string) => JSON.parse(callsAsText(undefined, written) ?? "null");
+
+    // `call:tool(s):read_file({...})` — native format with a tool(s) prefix (6 of 11).
+    for (const { written } of byShape("call:tool(s):")) {
+      const parsed = read(written);
+      expect(parsed.tool_calls).toHaveLength(1);
+      expect(parsed.tool_calls[0].function).toEqual({
+        name: "read_file",
+        arguments: '{"path":"src/core/parser.ts"}',
+      });
+    }
+
+    // `call:tool_calls:{...}` — the asked-for JSON under a label (4 of 11), with
+    // or without an empty thought-channel prefix. Whole envelopes pass through
+    // verbatim; the one missing its function-closing brace is closed only because
+    // the single added brace makes it parse with every call intact.
+    for (const { written } of byShape("call:tool_calls:{")) {
+      const restored = callsAsText(undefined, written) ?? "";
+      const original = /\{"tool_calls"[\s\S]*\}(?=<tool_call\|>)/.exec(written)?.[0] ?? "";
+      const broken = (() => {
+        try {
+          JSON.parse(original);
+          return false;
+        } catch {
+          return true;
+        }
+      })();
+      expect(restored).toBe(broken ? original.replace(/"\}\]\}$/, '"}}]}') : original);
+      const parsed = JSON.parse(restored);
+      expect(parsed.tool_calls.length).toBeGreaterThan(0);
+      for (const call of parsed.tool_calls) {
+        expect(() => JSON.parse(call.function.arguments)).not.toThrow();
+      }
+    }
+
+    // `call:tool_calls":[...]` — the malformed one (1 of 11): a stray quote after
+    // the label and no opening brace, but the array itself parses whole, so the
+    // calls are unambiguous.
+    const [malformed] = byShape('call:tool_calls":[');
+    const parsed = read(malformed?.written ?? "");
+    expect(parsed.tool_calls).toHaveLength(1);
+    expect(parsed.tool_calls[0].function.name).toBe("read_file");
+    expect(JSON.parse(parsed.tool_calls[0].function.arguments)).toEqual({
+      path: "src/core/parser.ts",
+    });
+
+    // An array that does NOT parse whole stays un-restored: no guessing at a repair.
+    expect(
+      callsAsText(
+        undefined,
+        '<|tool_call>call:tool_calls":[{"id": "call_x", "type": "function", "function": {"name": "read_file", "arguments": "{\\"path\\": <tool_call|>',
+      ),
+    ).toBeUndefined();
+    // Same for an array whose entries lack a usable function.
+    expect(
+      callsAsText(undefined, '<|tool_call>call:tool_calls":[{"id": "call_x"}]<tool_call|>'),
+    ).toBeUndefined();
+    expect(callsAsText(undefined, "<|tool_call>call:tool_calls:[]<tool_call|>")).toBeUndefined();
+    // An envelope broken in more than the one recorded way is not repaired either.
+    expect(
+      callsAsText(
+        undefined,
+        '<|tool_call>call:tool_calls:{"tool_calls": [{"id": "call_x", "function": {"name": "bash", "arguments": "{\\"command\\": <tool_call|>',
+      ),
+    ).toBeUndefined();
   });
 
   test("flags a reply without text and keeps what came instead", async () => {
