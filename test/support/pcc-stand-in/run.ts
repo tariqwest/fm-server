@@ -271,8 +271,8 @@ async function main(argv: string[]): Promise<number> {
     );
     planned.push(
       `REAL PCC        up to ${maxRequests} prompts from the Apple ID's daily allowance`,
-      `Approved left   ${ledger.remaining()} now (${APPROVED_PCC_PROMPTS.perDay} in 24 hours, ${APPROVED_PCC_PROMPTS.total} in total)`,
-      `Eval budget     ${evalRemaining} of ${PCC_EVAL_DAILY_CAP} left in any 24 hours, shared with live eval runs`,
+      `Approved left   ${ledger.remaining()} now (${APPROVED_PCC_PROMPTS.perDay} per day, resets midnight EST, ${APPROVED_PCC_PROMPTS.total} in total)`,
+      `Eval budget     ${evalRemaining} of ${PCC_EVAL_DAILY_CAP} left today (resets midnight EST), shared with live eval runs`,
     );
     if (maxRequests === 0) {
       throw new UsageError(

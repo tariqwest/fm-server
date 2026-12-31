@@ -2,7 +2,7 @@
 // PccCalibration.test.ts — Calibration against a fake PCC and a fake provider.
 //
 // What matters most here is what must not happen: a prompt sent twice, a 21st
-// inside the rolling 24-hour quota window, or anything sent without its flag.
+// inside the daily (midnight EST) quota window, or anything sent without its flag.
 // ============================================================================
 
 import { afterEach, describe, expect, test } from "bun:test";
@@ -78,14 +78,14 @@ function pccRun(home: string, fake: FakePcc, options: Partial<PccRunOptions> = {
     guard: new SpendGuard(20),
     countTokens,
     print: () => {},
-    // The 15-second pace is pinned in RequestBudget.test.ts; these tests
+    // The random 5–30 s pace is pinned in RequestBudget.test.ts; these tests
     // exercise slot/ledger semantics and skip the wall-clock waits.
     sleep: async () => {},
     ...options,
   });
 }
 
-/** Moves every ledger line back 24 hours, as the rolling quota window rolls past them. */
+/** Moves every ledger line back just over 24 hours, onto the previous EST day. */
 function ageRollingWindow(home: string): void {
   const path = join(home, "pcc-ledger.txt");
   const lines = readFileSync(path, "utf8").trim().split("\n");
@@ -257,7 +257,7 @@ describe("grading", () => {
 });
 
 describe("sending to PCC", () => {
-  test("sends batch-1's 20, nothing more until the rolling quota moves, then batch-2's 20", async () => {
+  test("sends batch-1's 20, nothing more until midnight EST, then batch-2's 20", async () => {
     const home = tempDir();
     const fake = fakePcc();
     expect(await pccRun(home, fake)).toEqual({ sent: 20 });
@@ -305,7 +305,7 @@ describe("sending to PCC", () => {
     );
   });
 
-  test("stops at a failure, never retries it, and counts it against the rolling quota", async () => {
+  test("stops at a failure, never retries it, and counts it against the daily quota", async () => {
     const home = tempDir();
     const fake = fakePcc();
     fake.failNext(429, FM_ERRORS.quota);
@@ -336,8 +336,8 @@ describe("sending to PCC", () => {
     });
     expect(result.sent).toBe(3);
     expect(result.stopped).toBeUndefined();
-    // Two 429 retries wait 15s then 30s; the pace floor adds nothing extra
-    // because the fake clock advances with each sleep.
+    // Two 429 retries wait 15s then 30s; the 5 s pace floor adds nothing
+    // extra because the fake clock advances with each sleep.
     expect(sleeps.slice(0, 2)).toEqual([15_000, 30_000]);
     expect(pccLog(join(home, "calibration")).replies()).toHaveLength(1);
   }, 30_000);
@@ -577,6 +577,6 @@ describe("the command", () => {
     for (const name of ["pcc-ledger.txt", "recordings", "calibration"]) {
       expect(existsSync(join(home, name))).toBe(false);
     }
-    // 20 prompts at the real 15-second pace take about 285 seconds.
+    // 20 prompts at the random 5–30 s pace (avg 17.5 s) take about 330 seconds.
   }, 600_000);
 });

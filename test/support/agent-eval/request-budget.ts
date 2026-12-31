@@ -2,19 +2,21 @@
 // request-budget.ts — What a live scorecard may send, and a hard stop on it.
 //
 // `pcc` draws on a small daily allowance shared with everything else the
-// signed-in Apple ID does. Every real `pcc` request is written to a rolling
-// 24-hour ledger that persists across runs, so repeated runs together stay
-// within the approved daily budget. A live run prints how many model requests
-// it plans to make and how much of the daily budget is left, refuses before
+// signed-in Apple ID does. Every real `pcc` request is written to a daily
+// ledger that persists across runs, counted per EST calendar day (the quota
+// is assumed to reset at midnight EST), so repeated runs together stay within
+// the approved daily budget. A live run prints how many model requests it
+// plans to make and how much of the daily budget is left, refuses before
 // sending anything when the plan cannot fit, and a counter on the fm-serve
 // adapter refuses to go past the cap. Every request passes that adapter,
 // including hidden retrieval hops and rate-limit retries, so the count is
 // what is really sent. `system` stays uncapped and uncounted.
 //
-// Real `pcc` requests are paced to at most one every 15 seconds, and a 429
-// rate limit is retried with an escalating backoff (15s → 30s → 60s → 90s,
-// four retries) instead of failing the row. Stand-in runs keep their own
-// pace: pacing keys off the serve socket, not the model name.
+// Real `pcc` requests are paced to a random interval between 5 and 30
+// seconds, and a 429 rate limit is retried with an escalating backoff
+// (15s → 30s → 60s → 90s, four retries) instead of failing the row. Stand-in
+// runs keep their own pace: pacing keys off the serve socket, not the model
+// name.
 // ============================================================================
 
 import { execSync } from "node:child_process";
@@ -33,7 +35,7 @@ import {
   readPccUsage,
   recordPccUsage,
 } from "../pcc-stand-in/pcc-usage.js";
-import { PccLedger } from "../pcc-stand-in/recordings.js";
+import { PccLedger, quotaNextReset } from "../pcc-stand-in/recordings.js";
 import type { ModelCall } from "./failure-record.js";
 import {
   type AgentScenario,
@@ -43,15 +45,16 @@ import {
 } from "./scenarios.js";
 
 /**
- * What Tariq approved on 2026-12-30 for eval runs: 100 `pcc` requests in any
- * 24 hours, counted across every eval run together. The ledger only stops the
+ * What Tariq approved on 2026-12-30 for eval runs: 100 `pcc` requests per day
+ * (EST calendar day, resets midnight EST), counted across every eval run
+ * together. The ledger only stops the
  * harness from being the limiter; PCC's own allowance is unpublished and may
  * be as low as about 45 prompts a day, so the quota pre-flight still applies.
  */
 export const PCC_EVAL_DAILY_CAP = 100;
 
 /**
- * Tariq's 2026-12-31 stretch policy, revised ~09:16 ET: 100/24h stays the
+ * Tariq's 2026-12-31 stretch policy, revised ~09:16 ET: 100/day stays the
  * approved bookkeeping budget, and past 100 the balancer keeps sending —
  * paced, usage-logged, and marked stretch — with NO hard ceiling. The real
  * allowance is unknown (~140 by Tariq's estimate; apple-bench saw ~45 on a
@@ -87,13 +90,21 @@ export function maxRateLimitRetries(model: unknown): number {
 // MARK: - PCC pacing and rate-limit backoff
 
 /**
- * Tariq's 2026-12-31 rule, project-wide: real `pcc` requests go out no faster
- * than one every 15 seconds, and a 429 rate limit is retried with an
- * escalating backoff instead of failing the row. Retries count against the
- * ledger like any send. The same schedule applies to every agent and runner
- * that sends to real PCC (eval scorecards, overflow reruns, calibration).
+ * Tariq's 2026-12-31 pacing rule, revised ~13:35 ET: real `pcc` requests go
+ * out at random intervals between 5 and 30 seconds, and a 429 rate limit is
+ * retried with an escalating backoff instead of failing the row. Retries
+ * count against the ledger like any send. The same schedule applies to every
+ * agent and runner that sends to real PCC (eval scorecards, overflow reruns,
+ * calibration).
  */
-export const PCC_MIN_INTERVAL_MS = 15_000;
+export const PCC_PACE_MIN_MS = 5_000;
+export const PCC_PACE_MAX_MS = 30_000;
+
+/** A random wait for the next real `pcc` send: 5–30 seconds inclusive. */
+export function pccPaceMs(random: () => number = Math.random): number {
+  const roll = Math.min(Math.max(random(), 0), 1);
+  return Math.round(PCC_PACE_MIN_MS + roll * (PCC_PACE_MAX_MS - PCC_PACE_MIN_MS));
+}
 /** Backoff schedule after consecutive 429s: 15s, 30s, 60s, 90s. */
 export const PCC_BACKOFF_SCHEDULE_MS = [15_000, 30_000, 60_000, 90_000] as const;
 export const PCC_MAX_RATE_LIMIT_RETRIES = PCC_BACKOFF_SCHEDULE_MS.length;
@@ -149,9 +160,10 @@ export function standInPlanEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Pro
 
 /**
  * Cross-agent pace marker beside the ledgers: the last real-PCC send time,
- * shared by every eval/runner process on this machine so the 15-second floor
- * holds across agents, not just within one run. The 100/24h ledger file is
- * already the shared running budget; this file only carries the pace.
+ * shared by every eval/runner process on this machine so the 5–30 second
+ * pacing holds across agents, not just within one run. The daily (midnight
+ * EST) ledger file is already the shared running budget; this file only
+ * carries the pace.
  */
 export function pccPacePath(home: string = standInHome()): string {
   return join(home, "pcc-pace.txt");
@@ -394,13 +406,13 @@ export function describePlan(
     lines.push(
       `  Per-run cap     ${Number.isFinite(cap) ? `${cap} requests${requestCapOverride() ? " (FM_SERVER_EVAL_MAX_REQUESTS)" : ""}` : "none (no hard ceiling; FM_SERVER_EVAL_MAX_REQUESTS can add one)"}`,
       stretching
-        ? `  Left today      ${approved} of ${PCC_EVAL_DAILY_CAP} approved in any 24 hours, across all eval runs (ledger)`
-        : `  Left today      ${approved} of ${PCC_EVAL_DAILY_CAP} in any 24 hours, across all eval runs (ledger)`,
+        ? `  Left today      ${approved} of ${PCC_EVAL_DAILY_CAP} approved per day (resets midnight EST), across all eval runs (ledger)`
+        : `  Left today      ${approved} of ${PCC_EVAL_DAILY_CAP} per day (resets midnight EST), across all eval runs (ledger)`,
     );
     if (stretching) {
       lines.push(
         refusal
-          ? `  Stretch         blocked since ${refusal.at}: Apple refused a request${refusal.quota?.resets_at ? `; quota resets ${refusal.quota.resets_at}` : " inside the last 24h"}`
+          ? `  Stretch         blocked since ${refusal.at}: Apple refused a request${refusal.quota?.resets_at ? `; quota resets ${refusal.quota.resets_at}` : " in this quota day"}`
           : `  Stretch         past ${PCC_EVAL_DAILY_CAP}: no ceiling — paced and usage-logged until Apple's quota report says limit_reached`,
       );
     }
@@ -410,7 +422,7 @@ export function describePlan(
     if (effective === 0) {
       lines.push(
         refusal
-          ? `  Nothing will be sent. Apple refused a request${refusal.quota?.resets_at ? ` and the quota resets at ${refusal.quota.resets_at}` : " inside the last 24h"}.`
+          ? `  Nothing will be sent. Apple refused a request${refusal.quota?.resets_at ? ` and the quota resets at ${refusal.quota.resets_at}` : " in this quota day"}.`
           : `  Nothing will be sent. The daily eval budget is used up; it is full again by ${ledger.fullDayAt().toISOString()}.`,
       );
     } else if (plan.total.expected > effective) {
@@ -446,17 +458,17 @@ export function dailyRefusalReason(
   const stretching = pccPacingEnabled(env);
   if (effective === 0) {
     if (!stretching) {
-      return `the daily eval budget of ${PCC_EVAL_DAILY_CAP} requests in any 24 hours is used up; it is full again by ${ledger.fullDayAt().toISOString()}`;
+      return `the daily eval budget of ${PCC_EVAL_DAILY_CAP} requests per day (resets midnight EST) is used up; it is full again by ${ledger.fullDayAt().toISOString()}`;
     }
     const refusal = activeRefusal(pccUsagePath());
     return refusal?.quota?.resets_at
       ? `Apple refused a request and reported the quota resets at ${refusal.quota.resets_at}; nothing is sent until then`
-      : "Apple refused a request inside the last 24 hours; nothing is sent while that refusal stands";
+      : "Apple refused a request in this quota day; nothing is sent while that refusal stands";
   }
   if (plan.total.expected > effective) {
     return stretching
       ? `the plan needs about ${plan.total.expected} requests but the per-run cap allows ${effective}`
-      : `the plan needs about ${plan.total.expected} requests but only ${effective} of the daily eval budget are left; the full ${PCC_EVAL_DAILY_CAP} are free again by ${ledger.fullDayAt().toISOString()}`;
+      : `the plan needs about ${plan.total.expected} requests but only ${effective} of the daily eval budget are left; the full ${PCC_EVAL_DAILY_CAP} are free again at the next midnight EST (${ledger.fullDayAt().toISOString()})`;
   }
   return undefined;
 }
@@ -464,8 +476,8 @@ export function dailyRefusalReason(
 /**
  * The active observed refusal, if any: an Apple refusal whose reported
  * resets_at is still in the future blocks every run on this machine until
- * that reset. A refusal without a reported reset falls back to the rolling
- * 24h window from the refusal. Once the reset passes, runs are allowed again
+ * that reset. A refusal without a reported reset falls back to the next
+ * midnight EST (05:00 UTC). Once the reset passes, runs are allowed again
  * (the next send re-checks Apple's quota report before going out).
  */
 export function activeRefusal(
@@ -486,7 +498,7 @@ export function activeRefusal(
     const resetAt = entry.quota?.resets_at ? Date.parse(entry.quota.resets_at) : NaN;
     if (Number.isFinite(resetAt)) {
       if (t < resetAt) return entry;
-    } else if (t - Date.parse(entry.at) < 86_400_000) {
+    } else if (t < quotaNextReset(Date.parse(entry.at))) {
       return entry;
     }
   }
@@ -522,7 +534,7 @@ export interface RequestBudget {
   refused: boolean;
   /** Every request sent, in order, with the model's unmodified reply. */
   calls: ModelCall[];
-  /** Rolling-24h eval ledger; every real `pcc` request is written to it before sending. */
+  /** Daily (midnight EST) eval ledger; every real `pcc` request is written to it before sending. */
   ledger?: PccLedger;
   /** Why the ledger refused a request, when it did. */
   ledgerRefusal?: string;
@@ -582,6 +594,8 @@ export function enforceBudget(
     quotaProbe?: () => Promise<PccQuotaReport | undefined>;
     /** Stretch past the approved budget; defaults to real-PCC runs only. */
     stretch?: boolean;
+    /** Random source for the 5–30 s pacing interval; defaults to Math.random. */
+    random?: () => number;
   } = {},
 ): () => void {
   const { respond, stream } = adapter;
@@ -592,6 +606,7 @@ export function enforceBudget(
   const now = options.now ?? Date.now;
   const pacePath = options.pacePath ?? pccPacePath();
   const usagePath = options.usagePath ?? pccUsagePath();
+  const random = options.random ?? Math.random;
   const quotaProbe = options.quotaProbe ?? (() => readPccQuota());
   // Real-PCC policy (stretch, quota probes, usage log) applies only to the
   // live adapter: an injected adapter is a unit-test double and must never
@@ -599,16 +614,17 @@ export function enforceBudget(
   const stretchEnabled =
     options.stretch ?? (adapter === FmServeInferenceService && pccPacingEnabled());
   const source = budget.source ?? "eval";
-  /** Wait out the 15s floor and any escalating 429 backoff before a send. */
+  /** Wait out the random 5–30 s pace (or a 429 backoff) before a send. */
   const paceGate = async () => {
     if (!pacing || budget.model !== "pcc") return;
-    const backoff = budget.rateLimitStreak
-      ? pccBackoffMs(budget.rateLimitStreak)
-      : 0;
-    // The floor spans agents: whichever sent last, this process or another.
+    // The pace spans agents: whichever sent last, this process or another.
     const lastSent = Math.max(budget.lastSentAt ?? 0, readPccPace(pacePath));
-    const earliest = lastSent + Math.max(PCC_MIN_INTERVAL_MS, backoff);
-    const wait = earliest - now();
+    if (lastSent === 0) return;
+    const backoff = budget.rateLimitStreak
+      ? Math.max(PCC_PACE_MIN_MS, pccBackoffMs(budget.rateLimitStreak))
+      : 0;
+    const interval = backoff || pccPaceMs(random);
+    const wait = lastSent + interval - now();
     if (wait > 0) await sleep(wait);
   };
   const sent = () => {
@@ -640,7 +656,7 @@ export function enforceBudget(
         budget.refused = true;
         budget.quotaObserved = true;
         budget.ledgerRefusal =
-          "Apple already refused a stretch request in this 24h window; waiting for it to roll";
+          "Apple already refused a stretch request in this quota day; waiting for the midnight EST reset";
         throw new Error(`${budget.ledgerRefusal}; request not sent`);
       }
       if (!budget.ledger.spend()) {
@@ -656,9 +672,9 @@ export function enforceBudget(
       }
     } else if (budget.ledger && model === "pcc" && !budget.ledger.spend()) {
       budget.refused = true;
-      budget.ledgerRefusal = `the daily eval ledger of ${PCC_EVAL_DAILY_CAP} requests in any 24 hours is used up`;
+      budget.ledgerRefusal = `the daily eval ledger of ${PCC_EVAL_DAILY_CAP} requests per day (resets midnight EST) is used up`;
       throw new Error(
-        `Evaluation daily ledger of ${PCC_EVAL_DAILY_CAP} requests in any 24 hours is used up; request not sent`,
+        `Evaluation daily ledger of ${PCC_EVAL_DAILY_CAP} requests per day (resets midnight EST) is used up; request not sent`,
       );
     }
     budget.sent += 1;
@@ -670,7 +686,7 @@ export function enforceBudget(
       estimatedTokens: Math.ceil((prompt.length + (system?.length ?? 0)) / 4),
     };
     budget.calls.push(call);
-    const windowCount = budget.ledger && model === "pcc" ? budget.ledger.usedInWindow() : 0;
+    const windowCount = budget.ledger && model === "pcc" ? budget.ledger.usedToday() : 0;
     return { call, stretch, windowCount };
   };
   const recordFailure = async (call: ModelCall, err: unknown, prompt: string, system?: string) => {

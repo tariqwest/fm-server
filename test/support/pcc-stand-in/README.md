@@ -125,10 +125,10 @@ Every reply's model, `system_fingerprint`, provider, and gateway headers are sav
 This checks how closely a stand-in matches real PCC. It sends 40 fixed prompts to PCC
 in two batches of 20 (**batch-1** = slots 1–20; **batch-2** = slots 21–40, including
 8 repeats from batch-1), and 31 of them to a stand-in five times each, then compares the
-scores. **Batches are not tied to calendar days**: spend is accounted by a rolling quota
-ledger (20 prompts in any rolling 24 hours, 40 total), so the next batch can run as soon
-as the ledger allows. Status 2026-12-31: batch-1 complete (20/20 replies); batch-2
-remains.
+scores. **Daily quota ledger (resets midnight EST)**: 20 prompts per EST calendar day,
+40 in total, so the next batch can run as soon as the ledger allows. Status 2026-12-31:
+batch-1 complete (20/20 replies); batch-2 8/20 (slots 21–28 replied; slots 29–40
+remain).
 
 1. See what each part would send. Neither command sends anything:
 
@@ -138,8 +138,8 @@ remains.
    ```
 
 2. Send batch-1 to **real PCC**, with `fm serve` running in Terminal. Run the same
-   command again once the rolling quota ledger allows more (20 in any 24 hours) for
-   batch-2:
+   command again after the next midnight EST reset (the quota day resets at 00:00
+   EST) for batch-2:
 
    ```bash
    bun run calibrate:stand-in --target pcc --send-to-pcc
@@ -161,7 +161,8 @@ What protects the PCC allowance:
 
 - Each of the 40 prompts is sent at most once and never retried. A failed prompt still
   counts as used.
-- At most 20 go out in any 24 hours, counted together with `--mode record`.
+- At most 20 go out per EST calendar day (resets midnight EST), counted together
+  with `--mode record`.
 - The quota is checked before every prompt. Sending stops when it is nearly used up or
   `fm serve` doesn't report it.
 - Ctrl-C waits for the current reply. Running a command again goes on where it stopped.
@@ -191,11 +192,13 @@ provider and keeps its files in `.stand-in/fake/`.
   provider reports the cost itself. Set a limit in the provider account as well.
 - A prompt with a path in your home folder, or anything that looks like a key, is
   not sent.
-- `record` stops at 20 prompts in 24 hours and 40 in total, across all runs. It
-  needs `fm serve` already running in Terminal and never starts it.
-- Live `pcc` eval runs (`eval:pcc`) draw on a separate rolling ledger,
-  `.stand-in/pcc-eval-ledger.txt`: 100 requests in any 24 hours across all eval
-  runs, failed and refused requests included. The two ledgers never mix.
+- `record` stops at 20 prompts per EST calendar day (resets midnight EST) and 40
+  in total, across all runs. It needs `fm serve` already running in Terminal and
+  never starts it.
+- Live `pcc` eval runs (`eval:pcc`) draw on a separate daily ledger,
+  `.stand-in/pcc-eval-ledger.txt`: 100 requests per EST calendar day (resets
+  midnight EST) across all eval runs, failed and refused requests included. The
+  two ledgers never mix.
   `record` also stops at whatever that eval ledger has left, so the combined
   real-PCC spend of eval and record runs stays within 100 a day while the
   calibration budget keeps its own 20/40 numbers.
@@ -221,19 +224,20 @@ Scorecards and a `summary.json` for each run are in `.stand-in/results/`.
 ## Pacing, backoff, and the stretching heuristic (2026-12-31)
 
 Real-PCC sends from any runner (eval scorecards, overflow reruns, calibration)
-are paced to at most one every 15 seconds through the shared
+are paced at random intervals between 5 and 30 seconds through the shared
 `.stand-in/pcc-pace.txt` marker, and a transient 429 is retried with an
 escalating backoff of 15s, 30s, 60s, 90s (four retries). Quota exhaustion is
 never backoff-retried.
 
-The approved budget stays 100 requests in any rolling 24 hours. Past 100 the
-balancer keeps sending — each send marked stretch — with **no hard ceiling**:
-`fm serve`'s quota report is captured before every real send, and
-`limit_reached` stops it. An observed refusal blocks every run on this
-machine until the reported `resets_at` (or 24h if none was reported).
+The approved budget stays 100 requests per EST calendar day (resets midnight
+EST). Past 100 the balancer keeps sending — each send marked stretch — with
+**no hard ceiling**: `fm serve`'s quota report is captured before every real
+send, and `limit_reached` stops it. An observed refusal blocks every run on
+this machine until the reported `resets_at` (or the next midnight EST if none
+was reported).
 
-Every real send is appended to `.stand-in/pcc-usage.jsonl`: source, rolling
-window count, stretch flag, prompt/completion tokens, outcome, and Apple's
+Every real send is appended to `.stand-in/pcc-usage.jsonl`: source, quota-day
+ledger count, stretch flag, prompt/completion tokens, outcome, and Apple's
 quota report around the send. `summarizeUsage()` / `describeUsage()` (also
 `bun run pcc:usage`) derive the passive-experiment view: usage in the quota
 period (anchored on `resets_at`), trailing hour and minute, proven reach
