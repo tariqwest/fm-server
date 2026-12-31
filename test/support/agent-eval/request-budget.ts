@@ -10,6 +10,11 @@
 // adapter refuses to go past the cap. Every request passes that adapter,
 // including hidden retrieval hops and rate-limit retries, so the count is
 // what is really sent. `system` stays uncapped and uncounted.
+//
+// Real `pcc` requests are paced to at most one every 10 seconds, and a 429
+// rate limit is retried with an escalating backoff (10s → 20s → 40s → 60s,
+// four retries) instead of failing the row. Stand-in runs keep their own
+// pace: pacing keys off the serve socket, not the model name.
 // ============================================================================
 
 import { execSync } from "node:child_process";
@@ -49,9 +54,64 @@ export function evalLedger(
   return new PccLedger(path, now, { perDay: PCC_EVAL_DAILY_CAP });
 }
 
-/** Rate-limited requests are not retried on `pcc`: each retry spends quota. */
+/**
+ * HTTP-level retries for throttling on `system`. `pcc` returns 0 here: real
+ * runs retry inside the adapter with pacing and escalating backoff (see
+ * enforceBudget), and stand-in runs keep the no-retry rule — either way the
+ * chat client must not retry on top.
+ */
 export function maxRateLimitRetries(model: unknown): number {
   return model === "pcc" ? 0 : 2;
+}
+
+// MARK: - PCC pacing and rate-limit backoff
+
+/**
+ * Tariq's 2026-12-31 rule: real `pcc` requests go out no faster than one every
+ * 10 seconds, and a 429 rate limit is retried with an escalating backoff
+ * instead of failing the row. Retries count against the ledger like any send.
+ */
+export const PCC_MIN_INTERVAL_MS = 10_000;
+/** Backoff schedule after consecutive 429s: 10s, 20s, 40s, then capped at 60s. */
+export const PCC_BACKOFF_BASE_MS = 10_000;
+export const PCC_BACKOFF_CAP_MS = 60_000;
+export const PCC_MAX_RATE_LIMIT_RETRIES = 4;
+
+/** Escalating delay before retry `attempt` (1-based) after a run of 429s. */
+export function pccBackoffMs(attempt: number): number {
+  return Math.min(PCC_BACKOFF_BASE_MS * 2 ** (attempt - 1), PCC_BACKOFF_CAP_MS);
+}
+
+/**
+ * Transient throttling only — never quota exhaustion (that waits for the daily
+ * reset, not a backoff). Mirrors AfmError's text classification: fm-serve-
+ * anywhere drops the HTTP status, so the message text is the signal.
+ */
+export function isRateLimitError(err: unknown): boolean {
+  if ((err as { status?: number } | null)?.status === 429) return true;
+  const text = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  if (/quota|usage limit|limit reached|limit_reached/.test(text)) return false;
+  return /rate.?limit|http 429|\b429\b/.test(text);
+}
+
+/**
+ * True when this process sends to real PCC. Stand-in scorecard children point
+ * FM_SERVE_ANYWHERE_SERVE_SOCK at the private stand-in socket; they must keep
+ * their own pace and cost profile, so pacing and backoff stay off there.
+ */
+export function pccPacingEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const sock = env.FM_SERVE_ANYWHERE_SERVE_SOCK?.trim();
+  // defaultFmServeSocket() honors the same override, so compare against the
+  // env-free default; any other socket is a stand-in or a test double.
+  return !sock || sock === fmServe.defaultFmServeSocket({});
+}
+
+/**
+ * Env for planning a stand-in run: the scorecard children will point at the
+ * private stand-in socket, so the plan must not count real-PCC 429 retries.
+ */
+export function standInPlanEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return { ...env, FM_SERVE_ANYWHERE_SERVE_SOCK: "/stand-in" };
 }
 
 // MARK: - Run selection
@@ -150,8 +210,17 @@ export interface RequestPlan {
   total: RequestCount;
 }
 
-export function planRequests(model: FmModel, selection: EvalSelection): RequestPlan {
-  const attempts = 1 + maxRateLimitRetries(model);
+export function planRequests(
+  model: FmModel,
+  selection: EvalSelection,
+  env: NodeJS.ProcessEnv = process.env,
+): RequestPlan {
+  // Real-PCC runs retry 429s with backoff; every retry is a ledgered send.
+  const attempts =
+    1 +
+    (model === "pcc" && pccPacingEnabled(env)
+      ? PCC_MAX_RATE_LIMIT_RETRIES
+      : maxRateLimitRetries(model));
   const maxHops = resolveContextConfig().maxInternalHops;
   const count = (turns: { expected: number; worst: number }, virtualize: boolean) => ({
     expected: turns.expected * (virtualize ? 2 : 1),
@@ -295,6 +364,10 @@ export interface RequestBudget {
   ledger?: PccLedger;
   /** Why the ledger refused a request, when it did. */
   ledgerRefusal?: string;
+  /** When the last real request went out; pacing waits from here. */
+  lastSentAt?: number;
+  /** Consecutive 429s; resets on any success. */
+  rateLimitStreak?: number;
 }
 
 type Adapter = Pick<typeof FmServeInferenceService, "respond" | "stream">;
@@ -331,8 +404,39 @@ export async function calm(): Promise<void> {
 export function enforceBudget(
   budget: RequestBudget,
   adapter: Adapter = FmServeInferenceService,
+  options: {
+    pacing?: boolean;
+    sleep?: (ms: number) => Promise<void>;
+    now?: () => number;
+  } = {},
 ): () => void {
   const { respond, stream } = adapter;
+  // Pacing is for live runs; an injected adapter is a unit-test double and
+  // keeps its deterministic timing unless the test opts in explicitly.
+  const pacing = options.pacing ?? (adapter === FmServeInferenceService && pccPacingEnabled());
+  const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms));
+  const now = options.now ?? Date.now;
+  /** Wait out the 10s floor and any escalating 429 backoff before a send. */
+  const paceGate = async () => {
+    if (!pacing || budget.model !== "pcc") return;
+    const backoff = budget.rateLimitStreak
+      ? pccBackoffMs(budget.rateLimitStreak)
+      : 0;
+    const earliest = (budget.lastSentAt ?? 0) + Math.max(PCC_MIN_INTERVAL_MS, backoff);
+    const wait = earliest - now();
+    if (wait > 0) await sleep(wait);
+  };
+  const sent = () => {
+    budget.lastSentAt = now();
+  };
+  const throttled = async (err: unknown) => {
+    if (!pacing || budget.model !== "pcc" || !isRateLimitError(err)) throw err;
+    budget.rateLimitStreak = (budget.rateLimitStreak ?? 0) + 1;
+    if (budget.rateLimitStreak > PCC_MAX_RATE_LIMIT_RETRIES) throw err;
+  };
+  const answered = () => {
+    budget.rateLimitStreak = 0;
+  };
   const spend = (prompt: string, system: string | undefined, model: FmModel) => {
     if (model !== budget.model) {
       throw new Error(`Evaluation on ${budget.model} tried to reach ${model}; request not sent`);
@@ -370,29 +474,45 @@ export function enforceBudget(
   };
   adapter.respond = async (...args) => {
     await calm();
-    const call = spend(args[0], args[1], args[2]);
-    try {
-      const result = await respond(...args);
-      call.reply = result.content;
-      call.promptTokens = result.usage.promptTokens;
-      return result;
-    } catch (err) {
-      await recordFailure(call, err, args[0], args[1]);
-      throw err;
+    for (;;) {
+      await paceGate();
+      const call = spend(args[0], args[1], args[2]);
+      sent();
+      try {
+        const result = await respond(...args);
+        call.reply = result.content;
+        call.promptTokens = result.usage.promptTokens;
+        answered();
+        return result;
+      } catch (err) {
+        await recordFailure(call, err, args[0], args[1]);
+        await throttled(err);
+      }
     }
   };
   adapter.stream = async function* (...args) {
     await calm();
-    const call = spend(args[0], args[1], args[2]);
-    try {
-      for await (const event of stream(...args)) {
-        if (event.kind === "delta") call.reply += event.text;
-        else call.promptTokens = event.usage.promptTokens;
-        yield event;
+    for (;;) {
+      await paceGate();
+      const call = spend(args[0], args[1], args[2]);
+      sent();
+      // Deltas already yielded cannot be un-sent; only retry before any text.
+      let emitted = false;
+      try {
+        for await (const event of stream(...args)) {
+          if (event.kind === "delta") {
+            call.reply += event.text;
+            emitted = true;
+          } else call.promptTokens = event.usage.promptTokens;
+          yield event;
+        }
+        answered();
+        return;
+      } catch (err) {
+        await recordFailure(call, err, args[0], args[1]);
+        if (emitted) throw err;
+        await throttled(err);
       }
-    } catch (err) {
-      await recordFailure(call, err, args[0], args[1]);
-      throw err;
     }
   };
   return () => {

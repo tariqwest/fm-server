@@ -20,6 +20,7 @@ import {
   evalLedgerPath,
   planRequests,
   selectEvals,
+  standInPlanEnv,
 } from "../agent-eval/request-budget.js";
 import {
   type ModelRole,
@@ -179,7 +180,9 @@ async function main(argv: string[]): Promise<number> {
 
   const scorecards = args.command.length === 0;
   const evalEnv = { ...process.env, FM_SERVER_EVAL_SET: args.set };
-  const plan = scorecards ? planRequests("pcc", selectEvals("pcc", evalEnv)) : undefined;
+  const plan = scorecards
+    ? planRequests("pcc", selectEvals("pcc", evalEnv), standInPlanEnv())
+    : undefined;
   const ledger = new PccLedger(join(home, "pcc-ledger.txt"));
   const store = new RecordingStore(join(home, "recordings"));
 
