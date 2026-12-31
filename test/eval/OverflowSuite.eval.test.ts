@@ -6,6 +6,7 @@
 // Environment:
 //   FM_SERVER_EVAL=1            enable the live run
 //   FM_SERVER_EVAL_CASE=<id>    only run one case
+//   FM_SERVER_EVAL_MODES=<list> comma-separated subset of control,lite,virtualize,map-reduce
 //   FM_SERVER_EVAL_REPEATS=3    passes over the whole suite
 //   FM_SERVER_EVAL_MAX_REQUESTS stop after this many model requests
 //   FM_SERVER_EVAL_RECORD=<file>  append every row, request, and raw reply as JSON Lines
@@ -35,6 +36,19 @@ if (requested && (process.env.FM_SERVER_EVAL_MODEL ?? "system") !== "system") {
 const only = process.env.FM_SERVER_EVAL_CASE;
 const cases = OVERFLOW_SUITE.filter(({ id }) => only === undefined || id === only);
 if (requested && cases.length === 0) throw new Error(`Unknown FM_SERVER_EVAL_CASE '${only}'`);
+const modesRequested = process.env.FM_SERVER_EVAL_MODES;
+const modes =
+  modesRequested === undefined
+    ? OVERFLOW_MODES
+    : OVERFLOW_MODES.filter((mode) => modesRequested.split(",").includes(mode));
+if (requested && modesRequested !== undefined) {
+  for (const name of modesRequested.split(",")) {
+    if (!(OVERFLOW_MODES as readonly string[]).includes(name)) {
+      throw new Error(`Unknown FM_SERVER_EVAL_MODES entry '${name}'`);
+    }
+  }
+  if (modes.length === 0) throw new Error("FM_SERVER_EVAL_MODES selected no modes");
+}
 const repeats = Number(process.env.FM_SERVER_EVAL_REPEATS ?? 3);
 if (!Number.isInteger(repeats) || repeats < 1) {
   throw new Error("FM_SERVER_EVAL_REPEATS must be a positive integer");
@@ -44,7 +58,7 @@ const ready = requested && (await liveModelReady("long-history suite", "system")
 (ready ? describe : describe.skip)("long-history suite — live scorecard", () => {
   test("compares strategies on histories larger than the window", async () => {
     const budget = sharedBudget("system", requestCap("system"));
-    const order = overflowOrder(cases, repeats);
+    const order = overflowOrder(cases, repeats, modes);
     const rows: OverflowRow[] = [];
     console.log("\npass case                        mode         ok   facts calls     ms answer");
     for (const { pass, testCase, mode } of order) {
@@ -75,9 +89,9 @@ const ready = requested && (await liveModelReady("long-history suite", "system")
     if (rows.length < order.length) {
       console.log(`\nPARTIAL RESULTS: ${rows.length} of ${order.length} rows ran.`);
     }
-    const summary = summarizeOverflow(rows);
+    const summary = summarizeOverflow(rows, modes);
     console.log("\nSummary (facts = the last prompt held everything the answer needs)");
-    for (const mode of OVERFLOW_MODES) {
+    for (const mode of modes) {
       const total = summary.totals[mode];
       console.log(
         `${mode.padEnd(12)} ${total.passed}/${total.rows} passed, facts in ${total.factsInPrompt}/${total.rows}`,

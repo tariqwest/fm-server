@@ -135,13 +135,18 @@ export async function runOverflowRow(
 }
 
 /** Whole passes, with the mode order rotated so no mode always runs first. */
-export function overflowOrder(cases: OverflowCase[], repeats: number) {
+export function overflowOrder(
+  cases: OverflowCase[],
+  repeats: number,
+  modes: readonly OverflowMode[] = OVERFLOW_MODES,
+) {
+  if (modes.length === 0) throw new Error("overflowOrder needs at least one mode");
   return Array.from({ length: repeats }, (_, pass) =>
     cases.flatMap((testCase, index) =>
-      OVERFLOW_MODES.map((_mode, offset) => ({
+      modes.map((_mode, offset) => ({
         pass: pass + 1,
         testCase,
-        mode: OVERFLOW_MODES[(offset + index + pass) % OVERFLOW_MODES.length] as OverflowMode,
+        mode: modes[(offset + index + pass) % modes.length] as OverflowMode,
       })),
     ),
   ).flat();
@@ -176,7 +181,10 @@ export function pairedP(differences: number[]): number {
  * Guardrail blocks and errors count as failures. The case is the unit of
  * comparison, because repeats of one prompt are not independent.
  */
-export function summarizeOverflow(rows: OverflowRow[]): OverflowSummary {
+export function summarizeOverflow(
+  rows: OverflowRow[],
+  modes: readonly OverflowMode[] = OVERFLOW_MODES,
+): OverflowSummary {
   const ids = [...new Set(rows.map((row) => row.id))];
   const of = (id: string, mode: OverflowMode) =>
     rows.filter((row) => row.id === id && row.mode === mode);
@@ -184,7 +192,10 @@ export function summarizeOverflow(rows: OverflowRow[]): OverflowSummary {
     const matching = of(id, mode);
     return matching.filter((row) => row.passed).length / Math.max(1, matching.length);
   };
-  const excluded = ids.filter((id) => rate(id, "control") <= 0.5);
+  // Without control rows there is nothing to exclude on; every case stays in.
+  const excluded = modes.includes("control")
+    ? ids.filter((id) => rate(id, "control") <= 0.5)
+    : [];
   const kept = ids.filter((id) => !excluded.includes(id));
   const total = (mode: OverflowMode) => {
     const matching = kept.flatMap((id) => of(id, mode));
@@ -196,16 +207,20 @@ export function summarizeOverflow(rows: OverflowRow[]): OverflowSummary {
   };
   return {
     excluded,
-    totals: {
-      control: total("control"),
-      lite: total("lite"),
-      virtualize: total("virtualize"),
-      "map-reduce": total("map-reduce"),
-    },
-    comparisons: (["lite", "map-reduce"] as const).map((other) => {
-      const differences = kept.map((id) => rate(id, "virtualize") - rate(id, other));
-      const sum = differences.reduce((acc, value) => acc + value, 0);
-      return { other, difference: sum / Math.max(1, kept.length), p: pairedP(differences) };
-    }),
+    totals: Object.fromEntries(modes.map((mode) => [mode, total(mode)])) as Record<
+      OverflowMode,
+      { passed: number; rows: number; factsInPrompt: number }
+    >,
+    // Pairing needs virtualize rows and a second mode to compare against.
+    comparisons:
+      modes.includes("virtualize") && modes.length > 1
+        ? (["lite", "map-reduce"] as const)
+            .filter((other) => modes.includes(other))
+            .map((other) => {
+              const differences = kept.map((id) => rate(id, "virtualize") - rate(id, other));
+              const sum = differences.reduce((acc, value) => acc + value, 0);
+              return { other, difference: sum / Math.max(1, kept.length), p: pairedP(differences) };
+            })
+        : [],
   };
 }
