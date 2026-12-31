@@ -417,18 +417,21 @@ describe("record and replay", () => {
 
   test("the ledger holds real PCC to the approved prompts across runs", () => {
     const path = join(tempDir(), "ledger");
-    let now = Date.parse("2026-12-31T12:00:00Z");
+    let now = Date.parse("2026-12-31T16:58:51Z"); // 11:58:51 EST Dec 31
     const spendAll = () => {
       let sent = 0;
       while (new PccLedger(path, () => now).spend()) sent += 1;
       return sent;
     };
     expect(spendAll()).toBe(20);
-    now += 23 * 60 * 60 * 1000;
+    // Still Dec 31 EST at 23:59:59 local: no fresh allowance yet.
+    now = Date.parse("2027-01-01T04:59:59Z");
     expect(spendAll()).toBe(0);
-    now += 2 * 60 * 60 * 1000;
+    // Midnight EST (05:00Z Jan 1): a fresh day, and the 40-prompt total still binds.
+    now = Date.parse("2027-01-01T05:00:00Z");
     expect(spendAll()).toBe(20);
-    now += 48 * 60 * 60 * 1000;
+    // Lifetime total of 40 is now used up; later days stay closed.
+    now = Date.parse("2027-01-03T05:00:00Z");
     expect(spendAll()).toBe(0);
   });
 

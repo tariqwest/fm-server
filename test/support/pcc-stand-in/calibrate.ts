@@ -37,7 +37,7 @@ import { fakeAnswer, startFakePcc } from "./fake-pcc.js";
 import { startFakeProvider } from "./fake-provider.js";
 import { SpendGuard, costOf } from "./limits.js";
 import { createProvider } from "./provider.js";
-import { APPROVED_PCC_PROMPTS, PccLedger } from "./recordings.js";
+import { APPROVED_PCC_PROMPTS, PccLedger, describeQuotaReset } from "./recordings.js";
 import { summarize } from "./run.js";
 
 const HELP = `Compare a stand-in with real PCC on 40 frozen prompts.
@@ -161,7 +161,7 @@ async function pccCommand(args: Args, home: string, dir: string): Promise<number
       `${label} calibration plan`,
       `  Slots used      ${used} of ${CALIBRATION_SLOTS.length}`,
       `  This run        ${slots.length} prompts${slots[0] ? `, batch-${slots[0].batch}` : ""}, never retried`,
-      `  Quota left      ${ledger.remaining()} now (${APPROVED_PCC_PROMPTS.perDay} in any rolling 24 hours), ${left} in total`,
+      `  Quota left      ${ledger.remaining()} now (${APPROVED_PCC_PROMPTS.perDay} per day, resets ${describeQuotaReset(ledger.quotaDay())}), ${left} in total`,
       `  Prompts         ${slots.map(({ slot, promptId }) => `${slot} ${promptId}`).join(", ") || "none"}`,
     ].join("\n"),
   );
@@ -174,7 +174,7 @@ async function pccCommand(args: Args, home: string, dir: string): Promise<number
   }
   if (slots.length === 0) {
     console.log(
-      `\nNothing can be sent now. The rolling 24-hour quota frees a slot by ${ledger.fullDayAt().toLocaleString()}.`,
+      `\nNothing can be sent now. The daily allowance is full again at ${ledger.fullDayAt().toLocaleString()}.`,
     );
     return 1;
   }

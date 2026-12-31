@@ -14,6 +14,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { standInHome } from "./config.js";
+import { quotaDayStart, quotaNextReset } from "./recordings.js";
 
 export interface PccQuotaReport {
   limit_reached?: boolean;
@@ -27,9 +28,9 @@ export interface PccUsageEntry {
   source: string;
   /** Device label (PCC_DEVICE) when the send went to another device's pool. */
   device?: string;
-  /** Ledger count in the rolling 24h window at send time (this send included). */
+  /** Ledger count for the quota day (Apple-reported reset when fresh, else midnight EST) at send time (this send included). */
   windowCount: number;
-  /** True when the send went past the approved 100/24h budget. */
+  /** True when the send went past the approved daily budget. */
   stretch: boolean;
   promptTokens?: number;
   completionTokens?: number;
@@ -84,7 +85,7 @@ export interface RefusalObservation {
   source: string;
   error?: string;
   quota?: PccQuotaReport;
-  /** Usage inside the quota period containing the refusal (reset-anchored, else trailing 24h). */
+  /** Usage inside the quota period containing the refusal (reset-anchored, else the EST day). */
   quotaPeriod: WindowUsage;
   trailingHour: WindowUsage;
   trailingMinute: WindowUsage;
@@ -153,7 +154,8 @@ function periodFor(
       return { start: reset - DAY_MS, end: reset, resetsAt: other.quota?.resets_at };
     }
   }
-  return { start: at - DAY_MS, end: at };
+  // No reset reported anywhere: assume the quota day resets at midnight EST.
+  return { start: quotaDayStart(at), end: quotaNextReset(at) };
 }
 
 /**

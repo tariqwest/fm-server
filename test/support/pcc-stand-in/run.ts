@@ -35,7 +35,7 @@ import { type CostEstimate, estimateRun, formatTokens, formatUsd } from "./estim
 import { startFakeProvider } from "./fake-provider.js";
 import { SpendGuard } from "./limits.js";
 import { createProvider } from "./provider.js";
-import { APPROVED_PCC_PROMPTS, PccLedger, RecordingStore, lockPcc } from "./recordings.js";
+import { APPROVED_PCC_PROMPTS, PccLedger, RecordingStore, describeQuotaReset, lockPcc } from "./recordings.js";
 import { type Backend, type RequestRecord, startPccStandIn } from "./server.js";
 import { type RunScores, describeSpread, readRow } from "./spread.js";
 import { checkHosts } from "./upstream.js";
@@ -261,9 +261,10 @@ async function main(argv: string[]): Promise<number> {
     if (prompts === 0) throw new UsageError("There are no PCC recordings to replay yet");
   } else {
     label = "REAL PCC, recording";
-    const evalRemaining = new PccLedger(evalLedgerPath(home), Date.now, {
+    const evalLedger = new PccLedger(evalLedgerPath(home), Date.now, {
       perDay: PCC_EVAL_DAILY_CAP,
-    }).remaining();
+    });
+    const evalRemaining = evalLedger.remaining();
     maxRequests = Math.min(
       args.maxRequests ?? APPROVED_PCC_PROMPTS.perDay,
       ledger.remaining(),
@@ -271,8 +272,8 @@ async function main(argv: string[]): Promise<number> {
     );
     planned.push(
       `REAL PCC        up to ${maxRequests} prompts from the Apple ID's daily allowance`,
-      `Approved left   ${ledger.remaining()} now (${APPROVED_PCC_PROMPTS.perDay} in 24 hours, ${APPROVED_PCC_PROMPTS.total} in total)`,
-      `Eval budget     ${evalRemaining} of ${PCC_EVAL_DAILY_CAP} left in any 24 hours, shared with live eval runs`,
+      `Approved left   ${ledger.remaining()} now (${APPROVED_PCC_PROMPTS.perDay} per day, resets ${describeQuotaReset(ledger.quotaDay())}, ${APPROVED_PCC_PROMPTS.total} in total)`,
+      `Eval budget     ${evalRemaining} of ${PCC_EVAL_DAILY_CAP} left today (resets ${describeQuotaReset(evalLedger.quotaDay())}), shared with live eval runs`,
     );
     if (maxRequests === 0) {
       throw new UsageError(

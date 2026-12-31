@@ -13,9 +13,10 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { dirname, join } from "node:path";
 import {
   PCC_MAX_RATE_LIMIT_RETRIES,
-  PCC_MIN_INTERVAL_MS,
+  PCC_PACE_MIN_MS,
   isRateLimitError,
   pccBackoffMs,
+  pccPaceMs,
   pccPacePath,
   readPccPace,
   writePccPace,
@@ -190,10 +191,11 @@ export interface PccRunOptions {
   /** Asked between prompts; a prompt already sent is always waited for. */
   interrupted?: () => boolean;
   print: (line: string) => void;
-  /** Test seams: the shared pace marker and how waits happen. */
+  /** Test seams: the shared pace marker, how waits happen, and the random pace. */
   pacePath?: string;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
+  random?: () => number;
   /** Usage log for the passive experiment; null disables (fake PCC). */
   usagePath?: string | null;
 }
@@ -255,11 +257,14 @@ export async function runPcc(options: PccRunOptions): Promise<{ sent: number; st
       let rateLimitStreak = 0;
       let outcome: { kept: boolean; wasSent: boolean; text: string; error?: string; ms: number; body: string; request?: RequestRecord; recording?: ReturnType<RecordingStore["latest"]>; quotaBefore?: PccQuota; quotaAfter?: PccQuota } | undefined;
       for (;;) {
-        // Shared 15-second floor across agents, stretched by the 429 backoff.
-        const wait =
-          Math.max(readPccPace(pacePath), 0) +
-          Math.max(PCC_MIN_INTERVAL_MS, rateLimitStreak ? pccBackoffMs(rateLimitStreak) : 0) -
-          clock();
+        // Random 5–30 s pace across agents; a 429 retry waits its backoff.
+        const lastSent = Math.max(readPccPace(pacePath), 0);
+        const interval = rateLimitStreak
+          ? Math.max(PCC_PACE_MIN_MS, pccBackoffMs(rateLimitStreak))
+          : lastSent
+            ? pccPaceMs(options.random)
+            : 0;
+        const wait = lastSent + interval - clock();
         if (wait > 0) await sleep(wait);
         const usedBefore = ledger.used;
         log.add({ event: "sending", at: now(), ...claim });
@@ -323,7 +328,7 @@ export async function runPcc(options: PccRunOptions): Promise<{ sent: number; st
           recordPccUsage(
             {
               source: "calibration",
-              windowCount: ledger.usedInWindow(),
+              windowCount: ledger.usedToday(),
               stretch: usedBefore >= APPROVED_PCC_PROMPTS.perDay,
               promptTokens: sizes.get(promptId),
               completionTokens: kept ? Math.ceil(text.length / 4) : undefined,

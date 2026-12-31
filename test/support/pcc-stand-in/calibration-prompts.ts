@@ -31,7 +31,7 @@ export interface CalibrationPrompt {
 /**
  * One of the 40 sends, in two frozen batches of 20. A repeat has the same
  * prompt as an earlier slot. Batches are not tied to calendar days: quota is
- * accounted separately by the rolling ledger (20 prompts in any 24 hours).
+ * accounted separately by the daily ledger (20 prompts per quota day: Apple-reported reset when fresh, else midnight EST).
  */
 export interface CalibrationSlot {
   /** 1 to 40, in sending order. */

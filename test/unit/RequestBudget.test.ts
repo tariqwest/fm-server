@@ -19,6 +19,7 @@ import {
   evalLedger,
   isRateLimitError,
   pccBackoffMs,
+  pccPaceMs,
   readPccPace,
   writePccPace,
   pccPacingEnabled,
@@ -101,12 +102,12 @@ describe("live evaluation request plan", () => {
   });
 });
 
-describe("rolling daily eval ledger", () => {
+describe("daily eval ledger (quota-day reset)", () => {
   const tempDir = () => mkdtempSync(join(tmpdir(), "fm-eval-ledger-"));
 
-  test("persists across runs and rolls over any 24 hours", () => {
+  test("persists across runs and resets at midnight EST", () => {
     const path = join(tempDir(), "pcc-eval-ledger.txt");
-    let now = Date.parse("2026-12-31T12:00:00Z");
+    let now = Date.parse("2026-12-31T16:58:51Z"); // 11:58:51 EST Dec 31
     const spendAll = () => {
       let sent = 0;
       while (evalLedger(path, () => now).spend()) sent += 1;
@@ -115,24 +116,111 @@ describe("rolling daily eval ledger", () => {
     expect(spendAll()).toBe(PCC_EVAL_DAILY_CAP);
     // A fresh instance reads the same file: repeating the command cannot pass the budget.
     expect(evalLedger(path, () => now).remaining()).toBe(0);
-    now += 23 * 60 * 60 * 1000;
+    // 23:59:59 EST on Dec 31 (04:59:59Z Jan 1) is still the same quota day.
+    now = Date.parse("2027-01-01T04:59:59Z");
     expect(spendAll()).toBe(0);
-    now += 2 * 60 * 60 * 1000;
+    // Midnight EST (05:00Z Jan 1) opens a fresh daily allowance.
+    now = Date.parse("2027-01-01T05:00:00Z");
     expect(spendAll()).toBe(PCC_EVAL_DAILY_CAP);
-    // No lifetime total: after two more days the full budget is free again.
-    now += 48 * 60 * 60 * 1000;
+    expect(evalLedger(path, () => now).remaining()).toBe(0);
+    // No lifetime total: the next midnight EST frees it again.
+    now = Date.parse("2027-01-02T05:00:00Z");
     expect(spendAll()).toBe(PCC_EVAL_DAILY_CAP);
   });
 
-  test("creates the ledger folder on first spend and estimates the full-day reset", () => {
+  test("creates the ledger folder on first spend and reports the next midnight EST reset", () => {
     const path = join(tempDir(), "nested", "pcc-eval-ledger.txt");
     let now = Date.parse("2026-12-31T12:00:00Z");
     const ledger = evalLedger(path, () => now);
-    expect(ledger.fullDayAt().getTime()).toBe(now);
+    expect(ledger.fullDayAt().toISOString()).toBe("2027-01-01T05:00:00.000Z");
     expect(ledger.spend()).toBe(true);
     expect(readFileSync(path, "utf8").trim()).toBe(new Date(now).toISOString());
     now += 60 * 60 * 1000;
-    expect(ledger.fullDayAt().toISOString()).toBe("2027-01-01T12:00:00.000Z");
+    expect(ledger.fullDayAt().toISOString()).toBe("2027-01-01T05:00:00.000Z");
+  });
+
+  test("follows Apple's reported reset when the report is fresh", () => {
+    const dir = tempDir();
+    const path = join(dir, "pcc-eval-ledger.txt");
+    const usagePath = join(dir, "pcc-usage.jsonl");
+    const reportAt = Date.parse("2026-12-31T18:15:50Z");
+    const resetsAt = "2027-01-01T07:47:41Z";
+    recordPccUsage(
+      {
+        source: "test",
+        windowCount: 1,
+        stretch: false,
+        outcome: "reply",
+        quota: { limit_reached: false, resets_at: resetsAt },
+      },
+      usagePath,
+      () => reportAt,
+    );
+    let now = Date.parse("2026-12-31T19:00:00Z");
+    const spendAll = () => {
+      let sent = 0;
+      while (evalLedger(path, () => now).spend()) sent += 1;
+      return sent;
+    };
+    expect(spendAll()).toBe(PCC_EVAL_DAILY_CAP);
+    const ledger = evalLedger(path, () => now);
+    expect(ledger.quotaDay()).toMatchObject({
+      source: "apple",
+      start: Date.parse("2026-12-31T07:47:41Z"),
+      end: Date.parse(resetsAt),
+      reportedAt: reportAt,
+    });
+    // Midnight EST no longer opens the allowance while Apple's fresh reset is later.
+    now = Date.parse("2027-01-01T05:00:00Z");
+    expect(spendAll()).toBe(0);
+    expect(evalLedger(path, () => now).fullDayAt().toISOString()).toBe("2027-01-01T07:47:41.000Z");
+    // Apple's reported reset opens a new period; the next reset is a day later.
+    now = Date.parse(resetsAt);
+    expect(spendAll()).toBe(PCC_EVAL_DAILY_CAP);
+    now = Date.parse("2027-01-01T08:00:00Z");
+    const next = evalLedger(path, () => now);
+    expect(next.quotaDay()).toMatchObject({
+      source: "apple",
+      start: Date.parse(resetsAt),
+      end: Date.parse("2027-01-02T07:47:41Z"),
+    });
+    expect(next.fullDayAt().toISOString()).toBe("2027-01-02T07:47:41.000Z");
+    expect(next.remaining()).toBe(0);
+  });
+
+  test("falls back to midnight EST when the Apple report is older than 24 hours", () => {
+    const dir = tempDir();
+    const path = join(dir, "pcc-eval-ledger.txt");
+    const usagePath = join(dir, "pcc-usage.jsonl");
+    recordPccUsage(
+      {
+        source: "test",
+        windowCount: 1,
+        stretch: false,
+        outcome: "reply",
+        quota: { limit_reached: false, resets_at: "2027-01-01T07:47:41Z" },
+      },
+      usagePath,
+      () => Date.parse("2026-12-31T04:00:00Z"),
+    );
+    let now = Date.parse("2026-12-31T19:00:00Z"); // report is 15 h old: fresh
+    const spendAll = () => {
+      let sent = 0;
+      while (evalLedger(path, () => now).spend()) sent += 1;
+      return sent;
+    };
+    expect(spendAll()).toBe(PCC_EVAL_DAILY_CAP);
+    expect(evalLedger(path, () => now).quotaDay().source).toBe("apple");
+    // At 05:00Z Jan 1 the report is 25 h old: midnight EST (05:00Z) opens the day.
+    now = Date.parse("2027-01-01T05:00:00Z");
+    const fallback = evalLedger(path, () => now);
+    expect(fallback.quotaDay()).toMatchObject({
+      source: "est",
+      start: Date.parse("2027-01-01T05:00:00Z"),
+      end: Date.parse("2027-01-02T05:00:00Z"),
+    });
+    expect(fallback.fullDayAt().toISOString()).toBe("2027-01-02T05:00:00.000Z");
+    expect(spendAll()).toBe(PCC_EVAL_DAILY_CAP);
   });
 
   test("keeps the calibration ledger's numbers and file untouched", () => {
@@ -170,7 +258,7 @@ describe("rolling daily eval ledger", () => {
 
     const printed = describePlan("pcc", selectEvals("pcc", {}), plan, 100, ledger, standInPlanEnv());
     expect(printed).toContain("Per-run cap     100 requests");
-    expect(printed).toContain("Left today      15 of 100 in any 24 hours");
+    expect(printed).toContain("Left today      15 of 100 per day (resets midnight EST)");
     expect(printed).toContain("Effective limit 15 requests = min(per-run cap, left today)");
     expect(printed).toContain("REFUSED before sending");
     expect(printed).toContain(ledger.fullDayAt().toISOString());
@@ -294,7 +382,7 @@ describe("live evaluation request cap", () => {
     expect(budget.sent).toBe(1);
 
     await expect(adapter.respond("p", undefined, "pcc")).rejects.toThrow(
-      "daily ledger of 100 requests in any 24 hours is used up; request not sent",
+      "daily ledger of 100 requests per day (resets midnight EST) is used up; request not sent",
     );
     await expect(
       (async () => {
@@ -504,28 +592,52 @@ describe("pcc pacing and rate-limit backoff", () => {
     };
   };
 
-  test("paces real pcc sends to one every 15 seconds", async () => {
+  test("paces real pcc sends at random 5–30 second intervals", async () => {
     const { adapter } = okAdapter(0);
     const c = clock();
     const pacePath = join(mkdtempSync(join(tmpdir(), "fm-pace-")), "pcc-pace.txt");
+    const rolls = [0.2, 0.9]; // 10 s, then 27.5 s
     const budget: RequestBudget = { model: "pcc", cap: 10, sent: 0, refused: false, calls: [] };
-    const restore = enforceBudget(budget, adapter, { pacing: true, sleep: c.sleep, now: c.now, pacePath });
+    const restore = enforceBudget(budget, adapter, {
+      pacing: true,
+      sleep: c.sleep,
+      now: c.now,
+      pacePath,
+      random: () => rolls.shift() ?? 0.5,
+    });
     await adapter.respond("a", undefined, "pcc");
     await adapter.respond("b", undefined, "pcc");
     await adapter.respond("c", undefined, "pcc");
-    expect(c.sleeps).toEqual([15_000, 15_000]);
+    expect(c.sleeps).toEqual([10_000, 27_500]);
     expect(budget.sent).toBe(3);
     restore();
   });
 
-  test("the 15-second floor spans agents through the shared pace marker", async () => {
+  test("the random pace is always between 5 and 30 seconds", () => {
+    expect(pccPaceMs(() => 0)).toBe(5_000);
+    expect(pccPaceMs(() => 0.5)).toBe(17_500);
+    expect(pccPaceMs(() => 1)).toBe(30_000);
+    for (let index = 0; index < 100; index += 1) {
+      const delay = pccPaceMs();
+      expect(delay).toBeGreaterThanOrEqual(5_000);
+      expect(delay).toBeLessThanOrEqual(30_000);
+    }
+  });
+
+  test("the random pace spans agents through the shared pace marker", async () => {
     const { adapter } = okAdapter(0);
     const c = clock();
     const pacePath = join(mkdtempSync(join(tmpdir(), "fm-pace-")), "pcc-pace.txt");
-    // Another agent sent 4 seconds ago.
+    // Another agent sent 4 seconds ago; this send picks a 15-second interval.
     writePccPace(c.now() - 4_000, pacePath);
     const budget: RequestBudget = { model: "pcc", cap: 10, sent: 0, refused: false, calls: [] };
-    const restore = enforceBudget(budget, adapter, { pacing: true, sleep: c.sleep, now: c.now, pacePath });
+    const restore = enforceBudget(budget, adapter, {
+      pacing: true,
+      sleep: c.sleep,
+      now: c.now,
+      pacePath,
+      random: () => 0.4, // 15 s
+    });
     await adapter.respond("a", undefined, "pcc");
     expect(c.sleeps).toEqual([11_000]);
     expect(readPccPace(pacePath)).toBe(c.now());
@@ -544,7 +656,7 @@ describe("pcc pacing and rate-limit backoff", () => {
     expect(budget.sent).toBe(5);
     expect(budget.calls).toHaveLength(5);
     expect(budget.calls.slice(0, 4).every((call) => call.error !== undefined)).toBe(true);
-    // First send is immediate; each retry waits max(15s floor, escalating backoff).
+    // First send is immediate; each retry waits its escalating 15/30/60/90 s backoff.
     expect(c.sleeps).toEqual([15_000, 30_000, 60_000, 90_000]);
     expect(budget.rateLimitStreak).toBe(0);
     restore();
@@ -782,7 +894,7 @@ describe("stretch past the approved budget", () => {
     expect(stretchRemaining(ledger, usagePath, () => afterReset, standInPlanEnv())).toBe(100);
   });
 
-  test("a refusal without a reported reset blocks for the rolling 24h", () => {
+  test("a refusal without a reported reset blocks until the next midnight EST", () => {
     const dir = mkdtempSync(join(tmpdir(), "fm-refusal-"));
     const usagePath = join(dir, "pcc-usage.jsonl");
     recordPccUsage(
@@ -791,7 +903,34 @@ describe("stretch past the approved budget", () => {
       () => Date.parse("2026-12-31T10:00:00Z"),
     );
     expect(activeRefusal(usagePath, () => Date.parse("2026-12-31T20:00:00Z"))).toBeDefined();
+    expect(activeRefusal(usagePath, () => Date.parse("2027-01-01T04:59:59Z"))).toBeDefined();
+    expect(activeRefusal(usagePath, () => Date.parse("2027-01-01T05:00:00Z"))).toBeUndefined();
     expect(activeRefusal(usagePath, () => Date.parse("2027-01-01T11:00:00Z"))).toBeUndefined();
+  });
+
+  test("a refusal without its own reset uses a fresh Apple report before midnight EST", () => {
+    const dir = mkdtempSync(join(tmpdir(), "fm-refusal-"));
+    const usagePath = join(dir, "pcc-usage.jsonl");
+    recordPccUsage(
+      {
+        source: "test",
+        windowCount: 1,
+        stretch: true,
+        outcome: "reply",
+        quota: { limit_reached: false, resets_at: "2027-01-01T07:47:41Z" },
+      },
+      usagePath,
+      () => Date.parse("2026-12-31T09:50:00Z"),
+    );
+    recordPccUsage(
+      { source: "test", windowCount: 2, stretch: true, outcome: "refused", error: "quota" },
+      usagePath,
+      () => Date.parse("2026-12-31T10:00:00Z"),
+    );
+    expect(activeRefusal(usagePath, () => Date.parse("2026-12-31T20:00:00Z"))).toBeDefined();
+    // Midnight EST has passed, but Apple's fresh report says the reset is later.
+    expect(activeRefusal(usagePath, () => Date.parse("2027-01-01T05:00:00Z"))).toBeDefined();
+    expect(activeRefusal(usagePath, () => Date.parse("2027-01-01T07:47:41Z"))).toBeUndefined();
   });
 
   test("refusal blocking is per device: a local refusal does not block a remote device", () => {
