@@ -35,6 +35,7 @@ import {
   describeUsage,
   readPccUsage,
   recordPccUsage,
+  summarizeByDevice,
   summarizeUsage,
 } from "../support/pcc-stand-in/pcc-usage.js";
 import { APPROVED_PCC_PROMPTS, PccLedger } from "../support/pcc-stand-in/recordings.js";
@@ -870,6 +871,26 @@ describe("stretch past the approved budget", () => {
     expect(reached()).toBe(0);
     expect(readPccUsage(usagePath)).toHaveLength(0);
     restore();
+  });
+
+  test("per-device summaries keep each device's pool and bracket separate", () => {
+    const now = Date.parse("2026-12-31T18:00:00Z");
+    const reset = "2027-01-01T07:47:41Z";
+    const entries = [
+      { at: "2026-12-31T17:03:00.000Z", source: "calibration", device: undefined, windowCount: 19, stretch: false, outcome: "refused" as const, promptTokens: 612, quota: { limit_reached: true, resets_at: reset } },
+      { at: "2026-12-31T16:58:53.000Z", source: "calibration", device: undefined, windowCount: 1, stretch: false, outcome: "reply" as const, promptTokens: 500, completionTokens: 10, quota: { limit_reached: false, resets_at: reset } },
+      { at: "2026-12-31T17:47:02.000Z", source: "calibration", device: "homeserver", windowCount: 2, stretch: false, outcome: "reply" as const, promptTokens: 612, completionTokens: 32, quota: { limit_reached: false, resets_at: reset } },
+    ];
+    const by = summarizeByDevice(entries, 24, () => now);
+    expect(by.map((g) => g.device)).toEqual(["homeserver", "local"]);
+    const hs = by.find((g) => g.device === "homeserver")!.summary;
+    expect(hs.requests).toBe(1);
+    expect(hs.totalTokens).toBe(644);
+    expect(hs.provenReach).toEqual({ requests: 1, totalTokens: 644 });
+    expect(hs.observedCeiling).toBeUndefined();
+    const local = by.find((g) => g.device === "local")!.summary;
+    expect(local.requests).toBe(2);
+    expect(local.observedCeiling).toEqual({ requests: 2, totalTokens: 1122 });
   });
 
   test("the usage summary builds the passive heuristic: quota period, reach, ceiling, tokens", () => {
