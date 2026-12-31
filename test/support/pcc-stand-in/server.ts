@@ -238,8 +238,10 @@ export function startPccStandIn(options: StandInOptions): StandIn {
       | { available?: boolean; quota?: { limit_reached?: boolean; approaching_limit?: boolean } }
       | undefined;
     const quota = health?.quota;
-    if (!health?.available || quota?.limit_reached || quota?.approaching_limit) {
-      throw new ProviderError("PCC is not available, or its quota is close to used up");
+    // approaching_limit is passive-experiment evidence, not a stop: only an
+    // unavailable model or an exhausted quota refuses here.
+    if (!health?.available || quota?.limit_reached) {
+      throw new ProviderError("PCC is not available, or its quota is used up");
     }
     if (ledger.remaining() === 0) {
       guard.stopReason = "the approved number of PCC prompts was used up";

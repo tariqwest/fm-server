@@ -165,6 +165,21 @@ export class PccLedger {
     return new Date(last === undefined ? this.now() : Math.max(this.now(), last + DAY_MS));
   }
 
+  /** Requests in the rolling 24h window, approved and stretch alike. */
+  usedInWindow(): number {
+    return this.sent().filter((time) => this.now() - time < DAY_MS).length;
+  }
+
+  /**
+   * A stretch send: past the approved budget, still on the same ledger so the
+   * window count stays honest for every agent. Returns the new window count.
+   */
+  recordStretch(): number {
+    mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
+    appendFileSync(this.path, `${new Date(this.now()).toISOString()}\n`, { mode: 0o600 });
+    return this.usedInWindow();
+  }
+
   /** Written before the prompt is sent: a crash must not make it free. */
   spend(): boolean {
     if (this.remaining() === 0) return false;

@@ -145,11 +145,9 @@ async function healthQuota(model: FmModel): Promise<string | undefined> {
  */
 export async function quotaStopReason(model: FmModel): Promise<string | undefined> {
   const quota = (await healthEntry(model))?.quota;
-  const state = quota?.limit_reached
-    ? "reached"
-    : quota?.approaching_limit
-      ? "nearly reached"
-      : undefined;
+  // The passive experiment records `approaching_limit` as evidence but never
+  // stops on it — only an exhausted or refused quota ends sends.
+  const state = quota?.limit_reached ? "reached" : undefined;
   if (!state) return undefined;
   return `${model} quota is ${state}${quota?.resets_at ? `; it resets at ${quota.resets_at}` : ""}`;
 }
@@ -215,6 +213,9 @@ export async function resolveLiveTarget(label: string, defaultModel: FmModel): P
   const cap = effectiveCap(name, ledger);
   const plan = planRequests(name, selection);
   console.log(`\n${describePlan(name, selection, plan, requestedCap, ledger)}`);
+  if (ledger) {
+    console.log(describeUsage(summarizeUsage(readPccUsage())));
+  }
   if (ledger) {
     const refusal = dailyRefusalReason(plan, cap, ledger);
     if (refusal) {

@@ -3,11 +3,23 @@
 //
 // Each of the 40 PCC slots is sent at most once, ever. The log line that claims a
 // slot is written before the prompt goes out, so a crash cannot send it twice.
-// Nothing is retried: a failed slot stays without a reply and the run stops.
+// A transient 429 rate limit is the one exception to "nothing is retried": the
+// same slot is re-sent after the project-wide escalating backoff (15/30/60/90 s,
+// four retries), paced to the shared 15-second floor. Any other failure stops
+// the run with the slot left without a reply.
 // ============================================================================
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import {
+  PCC_MAX_RATE_LIMIT_RETRIES,
+  PCC_MIN_INTERVAL_MS,
+  isRateLimitError,
+  pccBackoffMs,
+  pccPacePath,
+  readPccPace,
+  writePccPace,
+} from "../agent-eval/request-budget.js";
 import {
   CALIBRATION_PROMPTS,
   CALIBRATION_SLOTS,
@@ -19,7 +31,8 @@ import {
 import type { CalibrationReply } from "./calibration-report.js";
 import { type SpendGuard, type TokenCounter, promptSize } from "./limits.js";
 import type { Provider } from "./provider.js";
-import { type PccCall, PccLedger, RecordingStore, lockPcc } from "./recordings.js";
+import { pccUsagePath, recordPccUsage } from "./pcc-usage.js";
+import { APPROVED_PCC_PROMPTS, type PccCall, PccLedger, RecordingStore, lockPcc } from "./recordings.js";
 import { type RequestRecord, startPccStandIn } from "./server.js";
 
 // MARK: - Log
@@ -128,6 +141,11 @@ export function readBody(body: string): { text: string; error?: string } {
   return { text, error };
 }
 
+/** Apple's quota wording, for the usage log's refused/failed split. */
+function isQuotaText(text: string): boolean {
+  return /quota|usage limit|limit reached|limit_reached/i.test(text);
+}
+
 // MARK: - Real PCC
 
 export interface PccQuota {
@@ -151,7 +169,8 @@ export async function checkQuota(socket: string): Promise<{ quota?: PccQuota; st
     if (!pcc?.available) return { quota, stop: "fm serve says PCC is not available" };
     if (!quota) return { stop: "fm serve did not report PCC's quota" };
     if (quota.limit_reached) return { quota, stop: "PCC's quota is used up" };
-    if (quota.approaching_limit) return { quota, stop: "PCC's quota is nearly used up" };
+    // approaching_limit is recorded as passive-experiment evidence (see
+    // pcc-usage.ts and docs/pcc-quota-experiment.md) but does not stop sends.
     return { quota };
   } catch {
     return { stop: "fm serve did not answer; it must be running in Terminal" };
@@ -171,6 +190,12 @@ export interface PccRunOptions {
   /** Asked between prompts; a prompt already sent is always waited for. */
   interrupted?: () => boolean;
   print: (line: string) => void;
+  /** Test seams: the shared pace marker and how waits happen. */
+  pacePath?: string;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  /** Usage log for the passive experiment; null disables (fake PCC). */
+  usagePath?: string | null;
 }
 
 export async function runPcc(options: PccRunOptions): Promise<{ sent: number; stopped?: string }> {
@@ -221,46 +246,119 @@ export async function runPcc(options: PccRunOptions): Promise<{ sent: number; st
 
       const prompt = promptById(promptId);
       const claim = { promptId, run: repeat ? 2 : 1, slot };
-      const usedBefore = ledger.used;
       const now = () => new Date().toISOString();
-      log.add({ event: "sending", at: now(), ...claim });
-      const started = performance.now();
-      const body = await send(server.socket, prompt).catch(() => "");
-      const ms = Math.round(performance.now() - started);
-      const wasSent = ledger.used > usedBefore;
-      if (wasSent) sent += 1;
-      const request = server.requests.at(-1);
-      const kept = request?.outcome === "answered";
-      const recording = kept ? store.latest(callFor(prompt)) : undefined;
-      const { text, error } = kept ? readBody(body) : { text: "", error: undefined };
-      const after = await checkQuota(upstreamSocket);
-      log.add({
-        event: "done",
-        at: now(),
-        ...claim,
-        result: kept ? "reply" : wasSent ? "failed" : "not sent",
-        reply: kept
-          ? {
-              promptId,
-              run: claim.run,
-              text,
-              error,
-              ms: recording?.chunks.at(-1)?.ms ?? ms,
-              promptTokens: sizes.get(promptId) ?? 0,
-              // `fm serve` streams no usage, so this is four characters per token.
-              completionTokens: Math.ceil(text.length / 4),
-            }
-          : undefined,
-        firstTextMs: recording?.chunks.find((chunk) => /"content":\s*"[^"]/.test(chunk.data))?.ms,
-        detail: request?.detail,
-        body,
-        system,
-        quota: { before: check.quota, after: after.quota },
-      });
+      const pacePath = options.pacePath ?? pccPacePath(home);
+      const usagePath =
+        options.usagePath === null ? null : (options.usagePath ?? pccUsagePath(home));
+      const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms));
+      const clock = options.now ?? Date.now;
+      let rateLimitStreak = 0;
+      let outcome: { kept: boolean; wasSent: boolean; text: string; error?: string; ms: number; body: string; request?: RequestRecord; recording?: ReturnType<RecordingStore["latest"]>; quotaBefore?: PccQuota; quotaAfter?: PccQuota } | undefined;
+      for (;;) {
+        // Shared 15-second floor across agents, stretched by the 429 backoff.
+        const wait =
+          Math.max(readPccPace(pacePath), 0) +
+          Math.max(PCC_MIN_INTERVAL_MS, rateLimitStreak ? pccBackoffMs(rateLimitStreak) : 0) -
+          clock();
+        if (wait > 0) await sleep(wait);
+        const usedBefore = ledger.used;
+        log.add({ event: "sending", at: now(), ...claim });
+        const started = performance.now();
+        writePccPace(clock(), pacePath);
+        const body = await send(server.socket, prompt).catch(() => "");
+        const ms = Math.round(performance.now() - started);
+        const wasSent = ledger.used > usedBefore;
+        if (wasSent) sent += 1;
+        const request = server.requests.at(-1);
+        const kept = request?.outcome === "answered";
+        const recording = kept ? store.latest(callFor(prompt)) : undefined;
+        let text = "";
+        let error: string | undefined;
+        if (kept) {
+          ({ text, error } = readBody(body));
+        } else {
+          // Failure bodies are usually JSON, but a proxy fault may not be;
+          // classification must not crash on unparseable text.
+          try {
+            ({ text, error } = readBody(body));
+          } catch {
+            error = body.slice(0, 500);
+          }
+        }
+        const after = await checkQuota(upstreamSocket);
+        // Throttling shows up as the wire error even when the reply was not
+        // kept; the detail alone says only "not kept (status 429)". Quota
+        // wording is never throttling, whatever status carried it.
+        const failureText = `${error ?? ""} ${request?.detail ?? ""}`;
+        const rateLimited =
+          !kept &&
+          !isQuotaText(failureText) &&
+          (isRateLimitError(error ?? "") ||
+            isRateLimitError(request?.detail ?? "") ||
+            /\b429\b/.test(request?.detail ?? ""));
+        log.add({
+          event: "done",
+          at: now(),
+          ...claim,
+          result: kept ? "reply" : wasSent ? "failed" : "not sent",
+          reply: kept
+            ? {
+                promptId,
+                run: claim.run,
+                text,
+                error,
+                ms: recording?.chunks.at(-1)?.ms ?? ms,
+                promptTokens: sizes.get(promptId) ?? 0,
+                // `fm serve` streams no usage, so this is four characters per token.
+                completionTokens: Math.ceil(text.length / 4),
+              }
+            : undefined,
+          firstTextMs: recording?.chunks.find((chunk) => /"content":\s*"[^"]/.test(chunk.data))?.ms,
+          detail: request?.detail,
+          body,
+          system,
+          quota: { before: check.quota, after: after.quota },
+        });
+        if (usagePath) {
+          recordPccUsage(
+            {
+              source: "calibration",
+              windowCount: ledger.usedInWindow(),
+              stretch: usedBefore >= APPROVED_PCC_PROMPTS.perDay,
+              promptTokens: sizes.get(promptId),
+              completionTokens: kept ? Math.ceil(text.length / 4) : undefined,
+              outcome: kept ? "reply" : isQuotaText(error ?? request?.detail ?? "") ? "refused" : "failed",
+              quota: after.quota,
+              error: kept ? error : (request?.detail ?? error),
+            },
+            usagePath,
+            clock,
+          );
+        }
+        if (kept || !rateLimited || rateLimitStreak >= PCC_MAX_RATE_LIMIT_RETRIES) {
+          outcome = { kept, wasSent, text, error, ms, body, request, recording, quotaBefore: check.quota, quotaAfter: after.quota };
+          break;
+        }
+        rateLimitStreak += 1;
+        print(
+          `slot ${slot}: rate limited; retry ${rateLimitStreak} of ${PCC_MAX_RATE_LIMIT_RETRIES} after ${pccBackoffMs(rateLimitStreak) / 1000}s`,
+        );
+        if (options.interrupted?.()) return { sent, stopped: "interrupted; run it again to go on" };
+        check = await checkQuota(upstreamSocket);
+        if (check.stop) return { sent, stopped: check.stop };
+      }
+      const { kept, text, error, ms, request, recording } = outcome;
       print(
         `slot ${slot} of 40, ${promptId}${repeat ? " (repeat)" : ""}: ${kept ? `${error ?? "reply saved"}, ${(ms / 1000).toFixed(1)} s` : (request?.detail ?? "no reply")}`,
       );
-      if (!kept) return { sent, stopped: "a prompt got no usable reply, and nothing is retried" };
+      if (!kept) {
+        return {
+          sent,
+          stopped: rateLimitStreak >= PCC_MAX_RATE_LIMIT_RETRIES
+            ? `rate limited through ${PCC_MAX_RATE_LIMIT_RETRIES} backoff retries`
+            : "a prompt got no usable reply, and nothing is retried",
+        };
+      }
     }
     return { sent };
   } finally {

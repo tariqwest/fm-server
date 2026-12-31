@@ -78,6 +78,9 @@ function pccRun(home: string, fake: FakePcc, options: Partial<PccRunOptions> = {
     guard: new SpendGuard(20),
     countTokens,
     print: () => {},
+    // The 15-second pace is pinned in RequestBudget.test.ts; these tests
+    // exercise slot/ledger semantics and skip the wall-clock waits.
+    sleep: async () => {},
     ...options,
   });
 }
@@ -316,6 +319,51 @@ describe("sending to PCC", () => {
     expect(pccLog(join(home, "calibration")).replies()).toHaveLength(19);
   }, 30_000);
 
+  test("a transient 429 backs off 15/30/60/90 and re-sends the same slot", async () => {
+    const home = tempDir();
+    const fake = fakePcc();
+    fake.failNext(429, "Apple Intelligence is rate limited. Retry after a few seconds.");
+    fake.failNext(429, "Apple Intelligence is rate limited. Retry after a few seconds.");
+    const sleeps: number[] = [];
+    let t = 1_000_000_000;
+    const result = await pccRun(home, fake, {
+      maxPrompts: 1,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        t += ms;
+      },
+      now: () => t,
+    });
+    expect(result.sent).toBe(3);
+    expect(result.stopped).toBeUndefined();
+    // Two 429 retries wait 15s then 30s; the pace floor adds nothing extra
+    // because the fake clock advances with each sleep.
+    expect(sleeps.slice(0, 2)).toEqual([15_000, 30_000]);
+    expect(pccLog(join(home, "calibration")).replies()).toHaveLength(1);
+  }, 30_000);
+
+  test("gives up after four 429 retries and leaves the slot failed", async () => {
+    const home = tempDir();
+    const fake = fakePcc();
+    for (let i = 0; i < 5; i += 1) {
+      fake.failNext(429, "Apple Intelligence is rate limited. Retry after a few seconds.");
+    }
+    const sleeps: number[] = [];
+    let t = 1_000_000_000;
+    const result = await pccRun(home, fake, {
+      maxPrompts: 1,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        t += ms;
+      },
+      now: () => t,
+    });
+    expect(result.sent).toBe(5);
+    expect(result.stopped).toContain("4 backoff retries");
+    expect(sleeps.slice(0, 4)).toEqual([15_000, 30_000, 60_000, 90_000]);
+    expect(pccLog(join(home, "calibration")).replies()).toHaveLength(0);
+  }, 30_000);
+
   test("counts prompts sent by other PCC runs", async () => {
     const home = tempDir();
     const fake = fakePcc();
@@ -324,30 +372,31 @@ describe("sending to PCC", () => {
     expect(await pccRun(home, fake)).toEqual({ sent: 2 });
   });
 
-  test("sends nothing unless the quota is known and well within its limit", async () => {
-    for (const quota of [
-      undefined,
-      { limit_reached: true, approaching_limit: false },
-      { limit_reached: false, approaching_limit: true },
-    ]) {
+  test("sends nothing when the quota is unknown or exhausted; approaching_limit is evidence only", async () => {
+    for (const quota of [undefined, { limit_reached: true, approaching_limit: false }]) {
       const fake = fakePcc();
       fake.quota = quota;
       const result = await pccRun(tempDir(), fake);
       expect(result).toMatchObject({ sent: 0, stopped: expect.stringContaining("quota") });
       expect(fake.calls).toHaveLength(0);
     }
+    // approaching_limit no longer stops sends (passive experiment): the run
+    // proceeds and records the flag with each send.
+    const fake = fakePcc();
+    fake.quota = { limit_reached: false, approaching_limit: true };
+    expect(await pccRun(tempDir(), fake, { maxPrompts: 1 })).toEqual({ sent: 1 });
   });
 
-  test("checks the quota again before every prompt", async () => {
+  test("checks the quota again before every prompt and stops when it is reached", async () => {
     const fake = fakePcc();
     const result = await pccRun(tempDir(), fake, {
       print: () => {
         if (fake.calls.length === 3) {
-          fake.quota = { limit_reached: false, approaching_limit: true };
+          fake.quota = { limit_reached: true, approaching_limit: false };
         }
       },
     });
-    expect(result).toMatchObject({ sent: 3, stopped: expect.stringContaining("nearly") });
+    expect(result).toMatchObject({ sent: 3, stopped: expect.stringContaining("used up") });
   });
 
   test("sends nothing when any unsent prompt has the wrong size, even a day 2 one", async () => {
@@ -528,5 +577,6 @@ describe("the command", () => {
     for (const name of ["pcc-ledger.txt", "recordings", "calibration"]) {
       expect(existsSync(join(home, name))).toBe(false);
     }
-  }, 30_000);
+    // 20 prompts at the real 15-second pace take about 285 seconds.
+  }, 600_000);
 });
