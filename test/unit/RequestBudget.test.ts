@@ -1,13 +1,20 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { FmServeInferenceService } from "../../src/server/fm-serve/FmServeInferenceService.js";
 import { type ChatApp, emptyReplyNote, postChat } from "../support/agent-eval/chat-client.js";
 import { classifyFailure, describeFailure } from "../support/agent-eval/failure-record.js";
 import {
-  PCC_REQUEST_CAP,
+  PCC_EVAL_DAILY_CAP,
   type RequestBudget,
   budgetStopReason,
+  dailyRefusalReason,
   describePartialRun,
+  describePlan,
+  effectiveCap,
   enforceBudget,
+  evalLedger,
   planRequests,
   requestCap,
   selectEvals,
@@ -15,6 +22,7 @@ import {
 import { runAgentScenario } from "../support/agent-eval/runner.js";
 import { scenarioById } from "../support/agent-eval/scenarios.js";
 import { type FakeFmServe, startFakeFmServe } from "../support/fake-fm-serve.js";
+import { APPROVED_PCC_PROMPTS, PccLedger } from "../support/pcc-stand-in/recordings.js";
 
 describe("live evaluation request plan", () => {
   test("the default pcc run spends its cap on the most informative rows first", () => {
@@ -31,13 +39,14 @@ describe("live evaluation request plan", () => {
       total: { expected: 21, worst: 77 },
     });
     const cap = requestCap("pcc", {});
-    expect(cap).toBe(40);
+    expect(cap).toBe(PCC_EVAL_DAILY_CAP);
+    expect(cap).toBe(100);
     expect(plan.total.expected).toBeLessThan(cap);
     // Even a worst-case context suite leaves the agent loop what it should need.
     expect(cap - plan.context.worst).toBeGreaterThan(plan.agent.expected);
   });
 
-  test("the full pcc matrix is far over the cap", () => {
+  test("the full pcc matrix is far over the daily budget", () => {
     const plan = planRequests("pcc", selectEvals("pcc", { FM_SERVER_EVAL_SET: "full" }));
 
     expect(plan).toEqual({
@@ -45,7 +54,7 @@ describe("live evaluation request plan", () => {
       agent: { expected: 228, worst: 780 },
       total: { expected: 298, worst: 930 },
     });
-    expect(plan.total.expected).toBeGreaterThan(PCC_REQUEST_CAP);
+    expect(plan.total.expected).toBeGreaterThan(PCC_EVAL_DAILY_CAP);
   });
 
   test("system runs everything, uncapped, and may retry rate limits twice", () => {
@@ -68,6 +77,123 @@ describe("live evaluation request plan", () => {
     for (const bad of ["0", "-1", "ten", "1.5"]) {
       expect(() => requestCap("pcc", { FM_SERVER_EVAL_MAX_REQUESTS: bad })).toThrow(bad);
     }
+  });
+});
+
+describe("rolling daily eval ledger", () => {
+  const tempDir = () => mkdtempSync(join(tmpdir(), "fm-eval-ledger-"));
+
+  test("persists across runs and rolls over any 24 hours", () => {
+    const path = join(tempDir(), "pcc-eval-ledger.txt");
+    let now = Date.parse("2026-12-31T12:00:00Z");
+    const spendAll = () => {
+      let sent = 0;
+      while (evalLedger(path, () => now).spend()) sent += 1;
+      return sent;
+    };
+    expect(spendAll()).toBe(PCC_EVAL_DAILY_CAP);
+    // A fresh instance reads the same file: repeating the command cannot pass the budget.
+    expect(evalLedger(path, () => now).remaining()).toBe(0);
+    now += 23 * 60 * 60 * 1000;
+    expect(spendAll()).toBe(0);
+    now += 2 * 60 * 60 * 1000;
+    expect(spendAll()).toBe(PCC_EVAL_DAILY_CAP);
+    // No lifetime total: after two more days the full budget is free again.
+    now += 48 * 60 * 60 * 1000;
+    expect(spendAll()).toBe(PCC_EVAL_DAILY_CAP);
+  });
+
+  test("creates the ledger folder on first spend and estimates the full-day reset", () => {
+    const path = join(tempDir(), "nested", "pcc-eval-ledger.txt");
+    let now = Date.parse("2026-12-31T12:00:00Z");
+    const ledger = evalLedger(path, () => now);
+    expect(ledger.fullDayAt().getTime()).toBe(now);
+    expect(ledger.spend()).toBe(true);
+    expect(readFileSync(path, "utf8").trim()).toBe(new Date(now).toISOString());
+    now += 60 * 60 * 1000;
+    expect(ledger.fullDayAt().toISOString()).toBe("2027-01-01T12:00:00.000Z");
+  });
+
+  test("keeps the calibration ledger's numbers and file untouched", () => {
+    const dir = tempDir();
+    const evalPath = join(dir, "pcc-eval-ledger.txt");
+    const recordPath = join(dir, "pcc-ledger.txt");
+    for (let index = 0; index < 30; index += 1) evalLedger(evalPath).spend();
+    const record = new PccLedger(recordPath);
+    expect(record.remaining()).toBe(APPROVED_PCC_PROMPTS.perDay);
+    expect(APPROVED_PCC_PROMPTS).toEqual({ perDay: 20, total: 40 });
+    for (let index = 0; index < APPROVED_PCC_PROMPTS.perDay; index += 1) {
+      expect(record.spend()).toBe(true);
+    }
+    expect(record.spend()).toBe(false);
+    expect(evalLedger(evalPath).remaining()).toBe(PCC_EVAL_DAILY_CAP - 30);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("refuses the run before sending when the plan cannot fit what is left", () => {
+    const path = join(tempDir(), "pcc-eval-ledger.txt");
+    const ledger = evalLedger(path);
+    for (let index = 0; index < 85; index += 1) ledger.spend();
+    expect(ledger.remaining()).toBe(15);
+    const plan = planRequests("pcc", selectEvals("pcc", {}));
+    expect(plan.total.expected).toBe(21);
+
+    const effective = effectiveCap("pcc", ledger, {});
+    expect(effective).toBe(15);
+    const reason = dailyRefusalReason(plan, effective, ledger);
+    expect(reason).toContain("needs about 21 requests");
+    expect(reason).toContain("only 15");
+    expect(reason).toContain(ledger.fullDayAt().toISOString());
+    // The refusal happens before anything is sent: nothing new is on file.
+    expect(readFileSync(path, "utf8").trim().split("\n")).toHaveLength(85);
+
+    const printed = describePlan("pcc", selectEvals("pcc", {}), plan, 100, ledger);
+    expect(printed).toContain("Per-run cap     100 requests");
+    expect(printed).toContain("Left today      15 of 100 in any 24 hours");
+    expect(printed).toContain("Effective limit 15 requests = min(per-run cap, left today)");
+    expect(printed).toContain("REFUSED before sending");
+    expect(printed).toContain(ledger.fullDayAt().toISOString());
+  });
+
+  test("an exhausted budget refuses with the reset estimate and sends nothing", () => {
+    const path = join(tempDir(), "pcc-eval-ledger.txt");
+    const ledger = evalLedger(path);
+    while (ledger.spend());
+    const plan = planRequests("pcc", selectEvals("pcc", {}));
+    expect(effectiveCap("pcc", ledger, {})).toBe(0);
+    const reason = dailyRefusalReason(plan, 0, ledger);
+    expect(reason).toContain("used up");
+    expect(reason).toContain(ledger.fullDayAt().toISOString());
+    expect(dailyRefusalReason({ ...plan, total: { expected: 0, worst: 0 } }, 0, ledger)).toContain(
+      "used up",
+    );
+  });
+
+  test("a plan that fits starts, and warns when only the worst case would not", () => {
+    const path = join(tempDir(), "pcc-eval-ledger.txt");
+    const ledger = evalLedger(path);
+    for (let index = 0; index < 40; index += 1) ledger.spend();
+    const selection = selectEvals("pcc", {});
+    const plan = planRequests("pcc", selection);
+    expect(dailyRefusalReason(plan, effectiveCap("pcc", ledger, {}), ledger)).toBeUndefined();
+    const printed = describePlan("pcc", selection, plan, 100, ledger);
+    expect(printed).toContain("Left today      60 of 100");
+    expect(printed).toContain("Effective limit 60 requests");
+    expect(printed).toContain("The last rows may not run if the worst case is reached.");
+    expect(printed).not.toContain("REFUSED");
+  });
+
+  test("the override is clamped to the remaining daily allowance", () => {
+    const path = join(tempDir(), "pcc-eval-ledger.txt");
+    const ledger = evalLedger(path);
+    for (let index = 0; index < 80; index += 1) ledger.spend();
+    expect(ledger.remaining()).toBe(20);
+    expect(effectiveCap("pcc", ledger, { FM_SERVER_EVAL_MAX_REQUESTS: "250" })).toBe(20);
+    expect(effectiveCap("pcc", ledger, { FM_SERVER_EVAL_MAX_REQUESTS: "5" })).toBe(5);
+    expect(effectiveCap("pcc", ledger, {})).toBe(20);
+    const selection = selectEvals("pcc", { FM_SERVER_EVAL_CASE: "decisive-diff-hunk" });
+    const plan = planRequests("pcc", selection);
+    expect(dailyRefusalReason(plan, effectiveCap("pcc", ledger, {}), ledger)).toBeUndefined();
   });
 });
 
@@ -113,6 +239,80 @@ describe("live evaluation request cap", () => {
 
     restore();
     expect(adapter.respond as unknown).toBe(respond);
+  });
+
+  test("counts every pcc request in the ledger, failures included, and refuses past it", async () => {
+    const path = join(mkdtempSync(join(tmpdir(), "fm-eval-ledger-")), "pcc-eval-ledger.txt");
+    const ledger = evalLedger(path);
+    for (let index = 0; index < PCC_EVAL_DAILY_CAP - 1; index += 1) ledger.spend();
+    let reached = 0;
+    const respond = async () => {
+      reached += 1;
+      throw new Error("quota reached");
+    };
+    const adapter = {
+      respond,
+      async *stream() {
+        reached += 1;
+        yield { kind: "done", usage: { promptTokens: 6 } };
+      },
+    } as unknown as Pick<typeof FmServeInferenceService, "respond" | "stream">;
+    const budget: RequestBudget = {
+      model: "pcc",
+      cap: 100,
+      sent: 0,
+      refused: false,
+      calls: [],
+      ledger,
+    };
+    const restore = enforceBudget(budget, adapter);
+
+    // The failed request still counts: PCC's own counting of failures is unknown.
+    await expect(adapter.respond("p", undefined, "pcc")).rejects.toThrow("quota reached");
+    expect(ledger.remaining()).toBe(0);
+    expect(budget.sent).toBe(1);
+
+    await expect(adapter.respond("p", undefined, "pcc")).rejects.toThrow(
+      "daily ledger of 100 requests in any 24 hours is used up; request not sent",
+    );
+    await expect(
+      (async () => {
+        for await (const _ of adapter.stream("p", undefined, "pcc")) {
+          // Drain the stream.
+        }
+      })(),
+    ).rejects.toThrow("request not sent");
+    expect(reached).toBe(1);
+    expect(budget.refused).toBe(true);
+    expect(budgetStopReason(budget)).toContain("daily eval ledger");
+    expect(readFileSync(path, "utf8").trim().split("\n")).toHaveLength(PCC_EVAL_DAILY_CAP);
+    restore();
+  });
+
+  test("system requests stay uncounted even when a ledger is attached", async () => {
+    const path = join(mkdtempSync(join(tmpdir(), "fm-eval-ledger-")), "pcc-eval-ledger.txt");
+    const ledger = evalLedger(path);
+    let reached = 0;
+    const respond = async () => {
+      reached += 1;
+      return { content: "ok", usage: { promptTokens: 5 } };
+    };
+    const adapter = { respond } as unknown as typeof FmServeInferenceService;
+    const budget: RequestBudget = {
+      model: "system",
+      cap: 9,
+      sent: 0,
+      refused: false,
+      calls: [],
+      ledger,
+    };
+    const restore = enforceBudget(budget, adapter);
+    await adapter.respond("p", undefined, "system");
+    await adapter.respond("p", undefined, "system");
+    expect(reached).toBe(2);
+    expect(ledger.remaining()).toBe(PCC_EVAL_DAILY_CAP);
+    expect(ledger.used).toBe(0);
+    restore();
   });
 });
 

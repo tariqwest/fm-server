@@ -15,7 +15,12 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { defaultFmServeSocket, fmServeHealth } from "fm-serve-anywhere";
-import { planRequests, selectEvals } from "../agent-eval/request-budget.js";
+import {
+  PCC_EVAL_DAILY_CAP,
+  evalLedgerPath,
+  planRequests,
+  selectEvals,
+} from "../agent-eval/request-budget.js";
 import {
   type ModelRole,
   type StandInConfig,
@@ -253,12 +258,24 @@ async function main(argv: string[]): Promise<number> {
     if (prompts === 0) throw new UsageError("There are no PCC recordings to replay yet");
   } else {
     label = "REAL PCC, recording";
-    maxRequests = Math.min(args.maxRequests ?? APPROVED_PCC_PROMPTS.perDay, ledger.remaining());
+    const evalRemaining = new PccLedger(evalLedgerPath(home), Date.now, {
+      perDay: PCC_EVAL_DAILY_CAP,
+    }).remaining();
+    maxRequests = Math.min(
+      args.maxRequests ?? APPROVED_PCC_PROMPTS.perDay,
+      ledger.remaining(),
+      evalRemaining,
+    );
     planned.push(
       `REAL PCC        up to ${maxRequests} prompts from the Apple ID's daily allowance`,
       `Approved left   ${ledger.remaining()} now (${APPROVED_PCC_PROMPTS.perDay} in 24 hours, ${APPROVED_PCC_PROMPTS.total} in total)`,
+      `Eval budget     ${evalRemaining} of ${PCC_EVAL_DAILY_CAP} left in any 24 hours, shared with live eval runs`,
     );
-    if (maxRequests === 0) throw new UsageError("No approved PCC prompts are left for now");
+    if (maxRequests === 0) {
+      throw new UsageError(
+        "No approved PCC prompts are left for now (calibration/record or eval daily budget)",
+      );
+    }
   }
 
   console.log(`PCC stand-in plan\n  ${planned.join("\n  ")}`);

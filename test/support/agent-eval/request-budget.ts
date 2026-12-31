@@ -2,18 +2,25 @@
 // request-budget.ts — What a live scorecard may send, and a hard stop on it.
 //
 // `pcc` draws on a small daily allowance shared with everything else the
-// signed-in Apple ID does. A live run therefore prints how many model requests
-// it plans to make, and a counter on the fm-serve adapter refuses to go past
-// the cap. Every request passes that adapter, including hidden retrieval hops
-// and rate-limit retries, so the count is what is really sent.
+// signed-in Apple ID does. Every real `pcc` request is written to a rolling
+// 24-hour ledger that persists across runs, so repeated runs together stay
+// within the approved daily budget. A live run prints how many model requests
+// it plans to make and how much of the daily budget is left, refuses before
+// sending anything when the plan cannot fit, and a counter on the fm-serve
+// adapter refuses to go past the cap. Every request passes that adapter,
+// including hidden retrieval hops and rate-limit retries, so the count is
+// what is really sent. `system` stays uncapped and uncounted.
 // ============================================================================
 
 import { execSync } from "node:child_process";
+import { join } from "node:path";
 import * as fmServe from "fm-serve-anywhere";
 import type { FmModel } from "fm-serve-anywhere";
 import { resolveContextConfig } from "../../../src/server/context/config.js";
 import { FmServeInferenceService } from "../../../src/server/fm-serve/FmServeInferenceService.js";
 import { CONTEXT_SUITE, type ContextCase } from "../context-suite.js";
+import { standInHome } from "../pcc-stand-in/config.js";
+import { PccLedger } from "../pcc-stand-in/recordings.js";
 import type { ModelCall } from "./failure-record.js";
 import {
   type AgentScenario,
@@ -23,10 +30,24 @@ import {
 } from "./scenarios.js";
 
 /**
- * Default cap for `pcc`. Its daily allowance is unpublished and may be as low as
- * about 45 prompts, so one run must not be able to use all of it.
+ * What Tariq approved on 2026-12-30 for eval runs: 100 `pcc` requests in any
+ * 24 hours, counted across every eval run together. The ledger only stops the
+ * harness from being the limiter; PCC's own allowance is unpublished and may
+ * be as low as about 45 prompts a day, so the quota pre-flight still applies.
  */
-export const PCC_REQUEST_CAP = 40;
+export const PCC_EVAL_DAILY_CAP = 100;
+
+/** Beside the calibration ledger in `.stand-in/`, in its own file so the budgets never mix. */
+export function evalLedgerPath(home: string = standInHome()): string {
+  return join(home, "pcc-eval-ledger.txt");
+}
+
+export function evalLedger(
+  path: string = evalLedgerPath(),
+  now: () => number = Date.now,
+): PccLedger {
+  return new PccLedger(path, now, { perDay: PCC_EVAL_DAILY_CAP });
+}
 
 /** Rate-limited requests are not retried on `pcc`: each retry spends quota. */
 export function maxRateLimitRetries(model: unknown): number {
@@ -157,15 +178,12 @@ export function planRequests(model: FmModel, selection: EvalSelection): RequestP
   return { context, agent, total: sum([context, agent]) };
 }
 
-/** FM_SERVER_EVAL_MAX_REQUESTS, else the `pcc` default. `system` is uncapped. */
-export function requestCap(
-  model: FmModel,
+/** The FM_SERVER_EVAL_MAX_REQUESTS override, or undefined. `system` is uncapped by default. */
+export function requestCapOverride(
   env: Record<string, string | undefined> = process.env,
-): number {
+): number | undefined {
   const raw = env.FM_SERVER_EVAL_MAX_REQUESTS;
-  if (raw === undefined || raw === "") {
-    return model === "pcc" ? PCC_REQUEST_CAP : Number.POSITIVE_INFINITY;
-  }
+  if (raw === undefined || raw === "") return undefined;
   const cap = Number(raw);
   if (!Number.isInteger(cap) || cap < 1) {
     throw new Error(`FM_SERVER_EVAL_MAX_REQUESTS must be a positive integer, got '${raw}'`);
@@ -173,25 +191,93 @@ export function requestCap(
   return cap;
 }
 
+/**
+ * The per-run cap: FM_SERVER_EVAL_MAX_REQUESTS, else the daily eval budget on
+ * `pcc`. The run's effective limit is min(this, the ledger's remaining
+ * allowance); `system` without an override is uncapped.
+ */
+export function requestCap(
+  model: FmModel,
+  env: Record<string, string | undefined> = process.env,
+): number {
+  return (
+    requestCapOverride(env) ?? (model === "pcc" ? PCC_EVAL_DAILY_CAP : Number.POSITIVE_INFINITY)
+  );
+}
+
+/** The run's effective limit: the per-run cap can never exceed the daily remainder. */
+export function effectiveCap(
+  model: FmModel,
+  ledger?: PccLedger,
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const cap = requestCap(model, env);
+  return ledger ? Math.min(cap, ledger.remaining()) : cap;
+}
+
 export function describePlan(
   model: FmModel,
   selection: EvalSelection,
   plan: RequestPlan,
   cap: number,
+  ledger?: PccLedger,
 ): string {
   const line = (name: string, count: RequestCount) =>
     `  ${name.padEnd(14)} ${String(count.expected).padStart(5)} expected ${String(count.worst).padStart(5)} worst case`;
-  return [
+  const lines = [
     `Planned ${model} requests (${selection.set} set), hidden hops and retries included:`,
     line("context suite", plan.context),
     line("agent loop", plan.agent),
     line("both", plan.total),
-    Number.isFinite(cap)
-      ? `  The run stops after ${cap} requests (FM_SERVER_EVAL_MAX_REQUESTS).${
-          plan.total.worst > cap ? " The last rows may not run." : ""
-        }`
-      : "  No request cap (set FM_SERVER_EVAL_MAX_REQUESTS to add one).",
-  ].join("\n");
+  ];
+  if (ledger) {
+    const remaining = ledger.remaining();
+    const effective = Math.min(cap, remaining);
+    lines.push(
+      `  Per-run cap     ${cap} requests${requestCapOverride() ? " (FM_SERVER_EVAL_MAX_REQUESTS)" : ""}`,
+      `  Left today      ${remaining} of ${PCC_EVAL_DAILY_CAP} in any 24 hours, across all eval runs (ledger)`,
+      `  Effective limit ${effective} requests = min(per-run cap, left today)`,
+    );
+    if (effective === 0) {
+      lines.push(
+        `  Nothing will be sent. The daily eval budget is used up; it is full again by ${ledger.fullDayAt().toISOString()}.`,
+      );
+    } else if (plan.total.expected > effective) {
+      lines.push(
+        `  REFUSED before sending: the plan needs about ${plan.total.expected} requests, more than the ${effective} left. Full allowance again by ${ledger.fullDayAt().toISOString()}.`,
+      );
+    } else if (plan.total.worst > effective) {
+      lines.push("  The last rows may not run if the worst case is reached.");
+    }
+  } else {
+    lines.push(
+      Number.isFinite(cap)
+        ? `  The run stops after ${cap} requests (FM_SERVER_EVAL_MAX_REQUESTS).${
+            plan.total.worst > cap ? " The last rows may not run." : ""
+          }`
+        : "  No request cap (set FM_SERVER_EVAL_MAX_REQUESTS to add one).",
+    );
+  }
+  return lines.join("\n");
+}
+
+/**
+ * The plan-before-send gate: refuse the whole run before anything goes out
+ * when the expected plan cannot fit the remaining daily allowance. Returns
+ * the reason, or undefined when the run may start.
+ */
+export function dailyRefusalReason(
+  plan: RequestPlan,
+  effective: number,
+  ledger: PccLedger,
+): string | undefined {
+  if (effective === 0) {
+    return `the daily eval budget of ${PCC_EVAL_DAILY_CAP} requests in any 24 hours is used up; it is full again by ${ledger.fullDayAt().toISOString()}`;
+  }
+  if (plan.total.expected > effective) {
+    return `the plan needs about ${plan.total.expected} requests but only ${effective} of the daily eval budget are left; the full ${PCC_EVAL_DAILY_CAP} are free again by ${ledger.fullDayAt().toISOString()}`;
+  }
+  return undefined;
 }
 
 // MARK: - Enforcement
@@ -205,6 +291,10 @@ export interface RequestBudget {
   refused: boolean;
   /** Every request sent, in order, with the model's unmodified reply. */
   calls: ModelCall[];
+  /** Rolling-24h eval ledger; every real `pcc` request is written to it before sending. */
+  ledger?: PccLedger;
+  /** Why the ledger refused a request, when it did. */
+  ledgerRefusal?: string;
 }
 
 type Adapter = Pick<typeof FmServeInferenceService, "respond" | "stream">;
@@ -250,6 +340,14 @@ export function enforceBudget(
     if (budget.sent >= budget.cap) {
       budget.refused = true;
       throw new Error(`Evaluation request cap of ${budget.cap} reached; request not sent`);
+    }
+    // Failed and refused requests count too: PCC's own counting of them is unknown.
+    if (budget.ledger && model === "pcc" && !budget.ledger.spend()) {
+      budget.refused = true;
+      budget.ledgerRefusal = `the daily eval ledger of ${PCC_EVAL_DAILY_CAP} requests in any 24 hours is used up`;
+      throw new Error(
+        `Evaluation daily ledger of ${PCC_EVAL_DAILY_CAP} requests in any 24 hours is used up; request not sent`,
+      );
     }
     budget.sent += 1;
     const call: ModelCall = {
@@ -304,6 +402,7 @@ export function enforceBudget(
 }
 
 export function budgetStopReason(budget: RequestBudget): string | undefined {
+  if (budget.ledgerRefusal) return budget.ledgerRefusal;
   return budget.sent >= budget.cap ? `the ${budget.cap}-request cap was used up` : undefined;
 }
 
@@ -329,9 +428,9 @@ export function describePartialRun(
 let shared: RequestBudget | undefined;
 
 /** One budget per process, so both scorecards in a run share the cap. */
-export function sharedBudget(model: FmModel, cap: number): RequestBudget {
+export function sharedBudget(model: FmModel, cap: number, ledger?: PccLedger): RequestBudget {
   if (!shared) {
-    shared = { model, cap, sent: 0, refused: false, calls: [] };
+    shared = { model, cap, sent: 0, refused: false, calls: [], ...(ledger ? { ledger } : {}) };
     enforceBudget(shared);
   }
   return shared;

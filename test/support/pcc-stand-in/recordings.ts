@@ -19,7 +19,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { ChatMessage } from "./limits.js";
 
 export interface PccCall {
@@ -122,29 +122,36 @@ export class RecordingStore {
 
 // MARK: - PCC ledger
 
-/** What Tariq approved on 2026-12-30: 40 prompts in total, 20 a day. */
+/** What Tariq approved on 2026-12-30 for calibration/record: 40 prompts in total, 20 a day. */
 export const APPROVED_PCC_PROMPTS = { perDay: 20, total: 40 };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+export interface LedgerLimits {
+  perDay: number;
+  /** No lifetime cap when absent. */
+  total?: number;
+}
+
 /**
  * Remembers every real PCC prompt across runs, so repeating a command cannot
  * pass the approved amount. A day is any 24 hours, because PCC's own reset time
- * is not documented.
+ * is not documented. Defaults to the calibration/record approval; the eval
+ * ledger passes its own limits and keeps its own file, so the two budgets
+ * never mix.
  */
 export class PccLedger {
   constructor(
     private readonly path: string,
     private readonly now: () => number = Date.now,
+    private readonly limits: LedgerLimits = APPROVED_PCC_PROMPTS,
   ) {}
 
   remaining(): number {
     const sent = this.sent();
     const today = sent.filter((time) => this.now() - time < DAY_MS).length;
-    return Math.max(
-      0,
-      Math.min(APPROVED_PCC_PROMPTS.perDay - today, APPROVED_PCC_PROMPTS.total - sent.length),
-    );
+    const total = this.limits.total ?? Number.POSITIVE_INFINITY;
+    return Math.max(0, Math.min(this.limits.perDay - today, total - sent.length));
   }
 
   /** Prompts sent so far, over all days. */
@@ -161,6 +168,7 @@ export class PccLedger {
   /** Written before the prompt is sent: a crash must not make it free. */
   spend(): boolean {
     if (this.remaining() === 0) return false;
+    mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
     appendFileSync(this.path, `${new Date(this.now()).toISOString()}\n`, { mode: 0o600 });
     return true;
   }
