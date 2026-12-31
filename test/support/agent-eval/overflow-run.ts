@@ -100,6 +100,8 @@ async function viaMapReduce({ messages }: OverflowCase): Promise<Reply> {
       countTokens: (text, instructions) => tokenizer.count(text, instructions),
       infer: (prompt, instructions) =>
         FmServeInferenceService.respond(prompt, instructions, "system"),
+      inferNotes: (prompt, instructions) =>
+        FmServeInferenceService.respond(prompt, instructions, "system"),
     });
     return { answer: result.content };
   } catch (err) {
