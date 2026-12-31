@@ -28,7 +28,10 @@ import {
   type EvalSelection,
   type RequestBudget,
   budgetStopReason,
+  dailyRefusalReason,
   describePlan,
+  effectiveCap,
+  evalLedger,
   planRequests,
   requestCap,
   selectEvals,
@@ -197,20 +200,31 @@ export async function resolveLiveTarget(label: string, defaultModel: FmModel): P
   }
   const contextWindow = resolveModelWindow(name, "fmServe");
   const selection = selectEvals(name);
-  const cap = requestCap(name);
+  const requestedCap = requestCap(name);
   const target: LiveTarget = {
     model: name,
     contextWindow,
     outputReserve: defaultOutputReserveForWindow(contextWindow),
     available: false,
     selection,
-    budget: { model: name, cap, sent: 0, refused: false, calls: [] },
+    budget: { model: name, cap: requestedCap, sent: 0, refused: false, calls: [] },
   };
   if (!requested) return target;
-  console.log(`\n${describePlan(name, selection, planRequests(name, selection), cap)}`);
+  const ledger = name === "pcc" ? evalLedger() : undefined;
+  // The per-run override can never exceed what the rolling daily ledger has left.
+  const cap = effectiveCap(name, ledger);
+  const plan = planRequests(name, selection);
+  console.log(`\n${describePlan(name, selection, plan, requestedCap, ledger)}`);
+  if (ledger) {
+    const refusal = dailyRefusalReason(plan, cap, ledger);
+    if (refusal) {
+      console.log(`Skipping live ${label} (${name}): ${refusal}. Nothing was sent.`);
+      return target;
+    }
+  }
 
   if (!(await liveModelReady(label, name))) return target;
-  return { ...target, available: true, budget: sharedBudget(name, cap) };
+  return { ...target, available: true, budget: sharedBudget(name, cap, ledger) };
 }
 
 /** Best-effort multi-line quota report for one model. Never throws. */

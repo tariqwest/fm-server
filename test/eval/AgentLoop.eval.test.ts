@@ -11,7 +11,9 @@
 // counterpart is test/unit/AgentReplay.test.ts.
 //
 // The model also selects the window: `system` runs at the host's 4k/8k and
-// `pcc` at 32k. A pcc run stops at its request cap, or once its quota is
+// `pcc` at 32k. A pcc run draws on a rolling 24-hour ledger of 100 requests
+// across all eval runs: it refuses before sending when the plan cannot fit
+// what is left, and otherwise stops at its effective cap or once its quota is
 // reached or nearly reached.
 //
 // Environment:
@@ -19,7 +21,7 @@
 //   FM_SERVER_EVAL_CASE=<id>    only run one scenario
 //   FM_SERVER_EVAL_MODEL=pcc    model id (system | pcc), default pcc
 //   FM_SERVER_EVAL_SET=core     core | full, default core on pcc, full on system
-//   FM_SERVER_EVAL_MAX_REQUESTS=40  stop after this many model requests
+//   FM_SERVER_EVAL_MAX_REQUESTS=<n>  per-run cap, never above the daily ledger's remainder
 //   FM_SERVER_EVAL_RECORD=<file>  append every row, request, and raw reply as JSON Lines
 //   FM_SERVER_EVAL_STRICT=1     fail on graded misses, errors, or overflow
 // ============================================================================

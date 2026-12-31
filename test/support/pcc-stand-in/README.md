@@ -188,6 +188,12 @@ provider and keeps its files in `.stand-in/fake/`.
   not sent.
 - `record` stops at 20 prompts in 24 hours and 40 in total, across all runs. It
   needs `fm serve` already running in Terminal and never starts it.
+- Live `pcc` eval runs (`eval:pcc`) draw on a separate rolling ledger,
+  `.stand-in/pcc-eval-ledger.txt`: 100 requests in any 24 hours across all eval
+  runs, failed and refused requests included. The two ledgers never mix.
+  `record` also stops at whatever that eval ledger has left, so the combined
+  real-PCC spend of eval and record runs stays within 100 a day while the
+  calibration budget keeps its own 20/40 numbers.
 
 ## What it copies from PCC
 
