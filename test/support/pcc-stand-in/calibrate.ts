@@ -186,6 +186,9 @@ async function pccCommand(args: Args, home: string, dir: string): Promise<number
   const fake = args.fake ? startFakePcc() : undefined;
   try {
     const { FM_SERVE_ANYWHERE_SERVE_SOCK: _, ...plainEnv } = process.env;
+    // A remote endpoint (SSH forward + pcc:bridge) is explicit: honor the
+    // socket override only when FM_SERVER_PCC_REMOTE=1 says it is real PCC.
+    const remote = process.env.FM_SERVER_PCC_REMOTE?.trim() === "1";
     const version = (command: string, ...rest: string[]) => {
       try {
         return execFileSync(command, rest, { encoding: "utf8", timeout: 10_000 }).trim();
@@ -196,7 +199,7 @@ async function pccCommand(args: Args, home: string, dir: string): Promise<number
     const result = await runPcc({
       home,
       dir,
-      upstreamSocket: fake?.socket ?? defaultFmServeSocket(plainEnv),
+      upstreamSocket: fake?.socket ?? defaultFmServeSocket(remote ? process.env : plainEnv),
       maxPrompts: args.maxPrompts,
       guard: new SpendGuard(APPROVED_PCC_PROMPTS.perDay),
       system: fake

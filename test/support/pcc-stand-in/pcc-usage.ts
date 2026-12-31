@@ -25,6 +25,8 @@ export interface PccUsageEntry {
   at: string;
   /** Which runner sent it: eval, calibration, or a named agent. */
   source: string;
+  /** Device label (PCC_DEVICE) when the send went to another device's pool. */
+  device?: string;
   /** Ledger count in the rolling 24h window at send time (this send included). */
   windowCount: number;
   /** True when the send went past the approved 100/24h budget. */
@@ -48,9 +50,9 @@ export function recordPccUsage(
 ): void {
   try {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    appendFileSync(path, `${JSON.stringify({ at: new Date(now()).toISOString(), ...entry })}\n`, {
-      mode: 0o600,
-    });
+    const device = entry.device ?? (process.env.PCC_DEVICE?.trim() || undefined);
+    const row = { at: new Date(now()).toISOString(), ...entry, ...(device ? { device } : {}) };
+    appendFileSync(path, `${JSON.stringify(row)}\n`, { mode: 0o600 });
   } catch {
     // The usage log is evidence, not a gate; never fail a run over it.
   }

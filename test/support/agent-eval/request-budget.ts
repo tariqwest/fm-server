@@ -117,11 +117,22 @@ export function isRateLimitError(err: unknown): boolean {
 }
 
 /**
+ * Marks a non-default FM_SERVE_ANYWHERE_SERVE_SOCK as REAL PCC (a remote
+ * device reached through the Unix-socket bridge, e.g. `ssh -L` + `pcc:bridge`).
+ * Without it, any non-default socket is treated as a stand-in or test double.
+ */
+export const PCC_REMOTE_ENV = "FM_SERVER_PCC_REMOTE";
+/** Device label for the passive usage log and per-device refusal block. */
+export const PCC_DEVICE_ENV = "PCC_DEVICE";
+
+/**
  * True when this process sends to real PCC. Stand-in scorecard children point
  * FM_SERVE_ANYWHERE_SERVE_SOCK at the private stand-in socket; they must keep
  * their own pace and cost profile, so pacing and backoff stay off there.
+ * A remote socket counts as real PCC only with FM_SERVER_PCC_REMOTE=1.
  */
 export function pccPacingEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env[PCC_REMOTE_ENV]?.trim() === "1") return true;
   const sock = env.FM_SERVE_ANYWHERE_SERVE_SOCK?.trim();
   // defaultFmServeSocket() honors the same override, so compare against the
   // env-free default; any other socket is a stand-in or a test double.
@@ -133,7 +144,7 @@ export function pccPacingEnabled(env: NodeJS.ProcessEnv = process.env): boolean 
  * private stand-in socket, so the plan must not count real-PCC 429 retries.
  */
 export function standInPlanEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  return { ...env, FM_SERVE_ANYWHERE_SERVE_SOCK: "/stand-in" };
+  return { ...env, FM_SERVE_ANYWHERE_SERVE_SOCK: "/stand-in", [PCC_REMOTE_ENV]: "" };
 }
 
 /**
@@ -460,10 +471,16 @@ export function dailyRefusalReason(
 export function activeRefusal(
   usagePath: string = pccUsagePath(),
   now: () => number = Date.now,
+  device?: string,
 ): PccUsageEntry | undefined {
   const t = now();
+  const wanted =
+    (device ?? process.env[PCC_DEVICE_ENV]?.trim()) || undefined;
   const latest = [...readPccUsage(usagePath)]
-    .filter((entry) => entry.outcome === "refused")
+    .filter(
+      (entry) =>
+        entry.outcome === "refused" && (entry.device || undefined) === wanted,
+    )
     .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
   for (const entry of latest) {
     const resetAt = entry.quota?.resets_at ? Date.parse(entry.quota.resets_at) : NaN;
@@ -483,8 +500,9 @@ export function observedRefusalInWindow(
   _ledger: PccLedger,
   usagePath: string = pccUsagePath(),
   now: () => number = Date.now,
+  device?: string,
 ): boolean {
-  return activeRefusal(usagePath, now) !== undefined;
+  return activeRefusal(usagePath, now, device) !== undefined;
 }
 
 /** Apple's own quota exhaustion, as opposed to transient throttling. */

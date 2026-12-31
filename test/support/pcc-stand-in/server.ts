@@ -370,6 +370,7 @@ export function startPccStandIn(options: StandInOptions): StandIn {
     env: {
       FM_SERVE_ANYWHERE_AUTO_SERVE: "0",
       FM_SERVE_ANYWHERE_SERVE_SOCK: socket,
+      FM_SERVER_PCC_REMOTE: "",
       FM_BIN_PATH: shim,
       FM_BIN: shim,
       PATH: `${dir}:${process.env.PATH ?? ""}`,

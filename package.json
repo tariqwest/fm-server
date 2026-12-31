@@ -28,6 +28,7 @@
     "eval:pcc": "FM_SERVER_EVAL=1 FM_SERVER_EVAL_MODEL=pcc bun test ./test/eval/ContextSuite.eval.test.ts ./test/eval/AgentLoop.eval.test.ts",
     "eval:stand-in": "bun test/support/pcc-stand-in/run.ts",
     "calibrate:stand-in": "bun test/support/pcc-stand-in/calibrate.ts",
+    "pcc:bridge": "bun test/support/pcc-stand-in/remote-bridge.ts",
     "pcc:usage": "bun test/support/pcc-stand-in/pcc-usage-report.ts",
     "typecheck": "tsc --build",
     "clean": "tsc --build --clean && rm -rf dist",
