@@ -716,6 +716,26 @@ if (typeof handle !== "function") {
 ${GRADER_EPILOGUE}`;
 }
 
+// The null case fails on the seeded workspace, so `bun test` is a real signal:
+// it passes exactly when the decisive hunk was applied. Scores recorded before
+// this file existed are not comparable with later ones.
+const DIFF_TEST = `import { expect, test } from "bun:test";
+import { handle } from "../src/core/parser.js";
+
+test("null returns null", () => {
+  expect(handle(null)).toBeNull();
+});
+
+test("undefined returns null", () => {
+  expect(handle(undefined)).toBeNull();
+});
+
+test("other values are normalized", () => {
+  expect(handle("x")).toBe("x");
+  expect(handle(0)).toBe("0");
+});
+`;
+
 function diffScenario(): AgentScenario {
   return {
     id: "decisive-diff-hunk",
@@ -726,14 +746,26 @@ function diffScenario(): AgentScenario {
       "The patch at parser.diff rewrites one guard per file in twenty near-identical files.",
       "Apply the change that belongs to src/core/parser.ts.",
       "After the change, handle() must return null for both null and undefined, and normalize every other value.",
+      "Run `bun test` to verify. Reply with a one-paragraph summary when it passes.",
     ].join("\n"),
-    files: { "parser.diff": noisyDiff(), "src/core/parser.ts": DIFF_SOURCE },
+    files: {
+      "parser.diff": noisyDiff(),
+      "src/core/parser.ts": DIFF_SOURCE,
+      "test/parser.test.ts": DIFF_TEST,
+    },
     allowedCommands: ["bun test"],
     maxSteps: 8,
     expectedSteps: 4,
     pressureTurns: 10,
-    async grade({ workspaceDir }) {
-      return { checks: await runGradeScript(diffGrader(workspaceDir)) };
+    async grade({ workspaceDir, runCommand }) {
+      const checks = await runGradeScript(diffGrader(workspaceDir));
+      const test = await runCommand("bun test");
+      checks.push({
+        id: "workspace-tests",
+        passed: test.code === 0,
+        detail: test.code === 0 ? "bun test passed" : `bun test exited ${test.code}`,
+      });
+      return { checks };
     },
   };
 }

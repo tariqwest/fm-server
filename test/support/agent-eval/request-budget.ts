@@ -8,6 +8,7 @@
 // and rate-limit retries, so the count is what is really sent.
 // ============================================================================
 
+import { execSync } from "node:child_process";
 import * as fmServe from "fm-serve-anywhere";
 import type { FmModel } from "fm-serve-anywhere";
 import { resolveContextConfig } from "../../../src/server/context/config.js";
@@ -208,6 +209,31 @@ export interface RequestBudget {
 
 type Adapter = Pick<typeof FmServeInferenceService, "respond" | "stream">;
 
+/** macOS memory-pressure level: 1 normal, 2 warning, 4 critical. */
+function memoryPressure(): number {
+  try {
+    return Number(execSync("sysctl -n kern.memorystatus_vm_pressure_level").toString());
+  } catch {
+    return 1;
+  }
+}
+
+export let calmPauses = 0;
+
+/**
+ * Wait out warning-level memory pressure before each live request, the same
+ * pattern the E1 runner used: 10-second polls, up to two hours, then fail
+ * loudly rather than pile requests onto a pressured machine.
+ */
+export async function calm(): Promise<void> {
+  let polls = 0;
+  while (memoryPressure() >= 2) {
+    calmPauses += 1;
+    if (polls++ > 720) throw new Error("memory pressure stayed at warning");
+    await Bun.sleep(10_000);
+  }
+}
+
 /**
  * Count and record every call on the adapter, and refuse the ones past the cap.
  * The refusal happens before anything is sent. Returns a function that restores the adapter.
@@ -245,6 +271,7 @@ export function enforceBudget(
     if (counted) call.promptTokens = counted.count;
   };
   adapter.respond = async (...args) => {
+    await calm();
     const call = spend(args[0], args[1], args[2]);
     try {
       const result = await respond(...args);
@@ -257,6 +284,7 @@ export function enforceBudget(
     }
   };
   adapter.stream = async function* (...args) {
+    await calm();
     const call = spend(args[0], args[1], args[2]);
     try {
       for await (const event of stream(...args)) {

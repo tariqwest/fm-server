@@ -263,7 +263,7 @@ function aggregationCase(seed: number): ContextCase {
       {
         mode: "virtualize",
         reason:
-          "Proactive memory returns at most three sliced hits, so the model must inspect the per-turn artifacts to recount all four rows.",
+          "All four Meridian rows are in the first prompt (verified offline at the suite's settings), but `system` miscounts them there or, when a turn cap evicts rows, repeats retrieval until the hop limit instead of counting what it has.",
       },
     ],
   };
