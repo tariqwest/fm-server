@@ -90,11 +90,11 @@ export class CalibrationLog {
 
 export const pccLog = (dir: string) => new CalibrationLog(join(dir, "pcc.jsonl"));
 
-/** What the next PCC run would send: the rest of the earliest unfinished day. */
+/** What the next PCC run would send: the rest of the earliest unfinished batch. */
 export function nextSlots(log: CalibrationLog, allowed: number): CalibrationSlot[] {
   const used = log.usedSlots();
   const open = CALIBRATION_SLOTS.filter(({ slot }) => !used.has(slot));
-  return open.filter(({ day }) => day === open[0]?.day).slice(0, allowed);
+  return open.filter(({ batch }) => batch === open[0]?.batch).slice(0, allowed);
 }
 
 // MARK: - One prompt
@@ -211,7 +211,7 @@ export async function runPcc(options: PccRunOptions): Promise<{ sent: number; st
     if (check.stop) return { sent, stopped: check.stop };
 
     const slots = nextSlots(log, Math.min(options.maxPrompts, ledger.remaining()));
-    // Later days are checked too: a wrong size found on day 2 could not be fixed.
+    // Later batches are checked too: a wrong size found in batch-2 could not be fixed.
     const used = log.usedSlots();
     const unsent = CALIBRATION_SLOTS.filter(({ slot }) => !used.has(slot));
     const sizes = new Map<string, number>();

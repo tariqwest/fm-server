@@ -43,7 +43,7 @@ import { summarize } from "./run.js";
 const HELP = `Compare a stand-in with real PCC on 40 frozen prompts.
 
   bun run calibrate:stand-in                      what is done, and the comparison so far
-  bun run calibrate:stand-in --target pcc         plan the next day of real PCC prompts
+  bun run calibrate:stand-in --target pcc         plan the next batch of real PCC prompts
   bun run calibrate:stand-in --target stand-in    plan the same prompts on a stand-in
 
 Options
@@ -160,8 +160,8 @@ async function pccCommand(args: Args, home: string, dir: string): Promise<number
     [
       `${label} calibration plan`,
       `  Slots used      ${used} of ${CALIBRATION_SLOTS.length}`,
-      `  This run        ${slots.length} prompts${slots[0] ? `, day ${slots[0].day}` : ""}, never retried`,
-      `  Approved left   ${ledger.remaining()} now (${APPROVED_PCC_PROMPTS.perDay} in any 24 hours), ${left} in total`,
+      `  This run        ${slots.length} prompts${slots[0] ? `, batch-${slots[0].batch}` : ""}, never retried`,
+      `  Quota left      ${ledger.remaining()} now (${APPROVED_PCC_PROMPTS.perDay} in any rolling 24 hours), ${left} in total`,
       `  Prompts         ${slots.map(({ slot, promptId }) => `${slot} ${promptId}`).join(", ") || "none"}`,
     ].join("\n"),
   );
@@ -174,7 +174,7 @@ async function pccCommand(args: Args, home: string, dir: string): Promise<number
   }
   if (slots.length === 0) {
     console.log(
-      `\nNothing can be sent now. A full day is free from ${ledger.fullDayAt().toLocaleString()}.`,
+      `\nNothing can be sent now. The rolling 24-hour quota frees a slot by ${ledger.fullDayAt().toLocaleString()}.`,
     );
     return 1;
   }

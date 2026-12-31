@@ -122,9 +122,13 @@ Every reply's model, `system_fingerprint`, provider, and gateway headers are sav
 
 ## Calibration
 
-This checks how closely a stand-in matches real PCC. It sends 40 fixed prompts to PCC,
-20 a day over two days, and 31 of them to a stand-in five times each, then compares the
-scores. **It has not been run yet.**
+This checks how closely a stand-in matches real PCC. It sends 40 fixed prompts to PCC
+in two batches of 20 (**batch-1** = slots 1–20; **batch-2** = slots 21–40, including
+8 repeats from batch-1), and 31 of them to a stand-in five times each, then compares the
+scores. **Batches are not tied to calendar days**: spend is accounted by a rolling quota
+ledger (20 prompts in any rolling 24 hours, 40 total), so the next batch can run as soon
+as the ledger allows. Status 2026-12-31: batch-1 complete (20/20 replies); batch-2
+remains.
 
 1. See what each part would send. Neither command sends anything:
 
@@ -133,8 +137,9 @@ scores. **It has not been run yet.**
    bun run calibrate:stand-in --target stand-in
    ```
 
-2. Send the first day to **real PCC**, with `fm serve` running in Terminal. Run the
-   same command again at least 24 hours later for the second day:
+2. Send batch-1 to **real PCC**, with `fm serve` running in Terminal. Run the same
+   command again once the rolling quota ledger allows more (20 in any 24 hours) for
+   batch-2:
 
    ```bash
    bun run calibrate:stand-in --target pcc --send-to-pcc

@@ -1,8 +1,8 @@
 // ============================================================================
 // PccCalibration.test.ts — Calibration against a fake PCC and a fake provider.
 //
-// What matters most here is what must not happen: a prompt sent twice, a 21st in
-// a day, or anything sent without its flag.
+// What matters most here is what must not happen: a prompt sent twice, a 21st
+// inside the rolling 24-hour quota window, or anything sent without its flag.
 // ============================================================================
 
 import { afterEach, describe, expect, test } from "bun:test";
@@ -85,8 +85,8 @@ function pccRun(home: string, fake: FakePcc, options: Partial<PccRunOptions> = {
   });
 }
 
-/** Moves every ledger line back, as if a day had passed. */
-function passOneDay(home: string): void {
+/** Moves every ledger line back 24 hours, as the rolling quota window rolls past them. */
+function ageRollingWindow(home: string): void {
   const path = join(home, "pcc-ledger.txt");
   const lines = readFileSync(path, "utf8").trim().split("\n");
   const earlier = lines.map((line) => new Date(Date.parse(line) - 86_400_001).toISOString());
@@ -162,15 +162,15 @@ describe("the frozen set", () => {
     }
   });
 
-  test("has 40 slots, 20 a day, with 8 repeats of day 1 prompts", () => {
+  test("has 40 slots in two batches of 20, with 8 repeats of batch-1 prompts", () => {
     expect(CALIBRATION_SLOTS.map(({ slot }) => slot)).toEqual(
       Array.from({ length: 40 }, (_, index) => index + 1),
     );
-    const day = (wanted: number) => CALIBRATION_SLOTS.filter((slot) => slot.day === wanted);
-    expect([day(1).length, day(2).length]).toEqual([20, 20]);
-    expect(day(2).flatMap((slot) => (slot.repeat ? [slot.promptId] : []))).toEqual(REPEATED);
-    const firstDay = new Set(day(1).map(({ promptId }) => promptId));
-    expect(REPEATED.every((id) => firstDay.has(id))).toBe(true);
+    const batch = (wanted: number) => CALIBRATION_SLOTS.filter((slot) => slot.batch === wanted);
+    expect([batch(1).length, batch(2).length]).toEqual([20, 20]);
+    expect(batch(2).flatMap((slot) => (slot.repeat ? [slot.promptId] : []))).toEqual(REPEATED);
+    const firstBatch = new Set(batch(1).map(({ promptId }) => promptId));
+    expect(REPEATED.every((id) => firstBatch.has(id))).toBe(true);
     const sent = new Set(CALIBRATION_SLOTS.map(({ promptId }) => promptId));
     expect(sent.size).toBe(CALIBRATION_PROMPTS.length);
   });
@@ -257,16 +257,16 @@ describe("grading", () => {
 });
 
 describe("sending to PCC", () => {
-  test("sends 20 on day 1, nothing more that day, then the other 20", async () => {
+  test("sends batch-1's 20, nothing more until the rolling quota moves, then batch-2's 20", async () => {
     const home = tempDir();
     const fake = fakePcc();
     expect(await pccRun(home, fake)).toEqual({ sent: 20 });
     expect(await pccRun(home, fake)).toEqual({ sent: 0 });
     expect(fake.calls).toHaveLength(20);
 
-    passOneDay(home);
+    ageRollingWindow(home);
     expect(await pccRun(home, fake)).toEqual({ sent: 20 });
-    passOneDay(home);
+    ageRollingWindow(home);
     expect(await pccRun(home, fake)).toEqual({ sent: 0 });
     const sent = fake.calls.map((call) => JSON.stringify(call.messages));
     const planned = CALIBRATION_SLOTS.map((slot) =>
@@ -305,7 +305,7 @@ describe("sending to PCC", () => {
     );
   });
 
-  test("stops at a failure, never retries it, and counts it against the day", async () => {
+  test("stops at a failure, never retries it, and counts it against the rolling quota", async () => {
     const home = tempDir();
     const fake = fakePcc();
     fake.failNext(429, FM_ERRORS.quota);
@@ -399,7 +399,7 @@ describe("sending to PCC", () => {
     expect(result).toMatchObject({ sent: 3, stopped: expect.stringContaining("used up") });
   });
 
-  test("sends nothing when any unsent prompt has the wrong size, even a day 2 one", async () => {
+  test("sends nothing when any unsent prompt has the wrong size, even a batch-2 one", async () => {
     const fake = fakePcc();
     const result = await pccRun(tempDir(), fake, {
       countTokens: async (prompt, instructions) => {
@@ -515,7 +515,7 @@ describe("the comparison", () => {
     expect(report.verdict).toBe("pass");
   }, 60_000);
 
-  test("gives no verdict on too few runs or after day 1 only", async () => {
+  test("gives no verdict on too few runs or after batch-1 only", async () => {
     expect((await compareReplies(pcc, standIn(1))).verdict).toBe("no verdict");
     const report = await compareReplies(pcc.slice(0, 20), standIn(CRITERIA.standInRuns));
     expect(report.verdict).toBe("no verdict");
@@ -538,7 +538,7 @@ describe("the command", () => {
     const home = tempDir();
     const { code, output } = await calibrate(home, "--target", "pcc");
     expect(code).toBe(0);
-    expect(output).toContain("20 prompts, day 1");
+    expect(output).toContain("20 prompts, batch-1");
     expect(output).toContain("Nothing was sent");
     expect(existsSync(join(home, "pcc-ledger.txt"))).toBe(false);
   });
