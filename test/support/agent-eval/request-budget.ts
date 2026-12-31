@@ -11,8 +11,8 @@
 // including hidden retrieval hops and rate-limit retries, so the count is
 // what is really sent. `system` stays uncapped and uncounted.
 //
-// Real `pcc` requests are paced to at most one every 10 seconds, and a 429
-// rate limit is retried with an escalating backoff (10s → 30s → 60s → 90s,
+// Real `pcc` requests are paced to at most one every 15 seconds, and a 429
+// rate limit is retried with an escalating backoff (15s → 30s → 60s → 90s,
 // four retries) instead of failing the row. Stand-in runs keep their own
 // pace: pacing keys off the serve socket, not the model name.
 // ============================================================================
@@ -86,14 +86,14 @@ export function maxRateLimitRetries(model: unknown): number {
 
 /**
  * Tariq's 2026-12-31 rule, project-wide: real `pcc` requests go out no faster
- * than one every 10 seconds, and a 429 rate limit is retried with an
+ * than one every 15 seconds, and a 429 rate limit is retried with an
  * escalating backoff instead of failing the row. Retries count against the
  * ledger like any send. The same schedule applies to every agent and runner
  * that sends to real PCC (eval scorecards, overflow reruns, calibration).
  */
-export const PCC_MIN_INTERVAL_MS = 10_000;
-/** Backoff schedule after consecutive 429s: 10s, 30s, 60s, 90s. */
-export const PCC_BACKOFF_SCHEDULE_MS = [10_000, 30_000, 60_000, 90_000] as const;
+export const PCC_MIN_INTERVAL_MS = 15_000;
+/** Backoff schedule after consecutive 429s: 15s, 30s, 60s, 90s. */
+export const PCC_BACKOFF_SCHEDULE_MS = [15_000, 30_000, 60_000, 90_000] as const;
 export const PCC_MAX_RATE_LIMIT_RETRIES = PCC_BACKOFF_SCHEDULE_MS.length;
 
 /** Escalating delay before retry `attempt` (1-based) after a run of 429s. */
@@ -136,7 +136,7 @@ export function standInPlanEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Pro
 
 /**
  * Cross-agent pace marker beside the ledgers: the last real-PCC send time,
- * shared by every eval/runner process on this machine so the 10-second floor
+ * shared by every eval/runner process on this machine so the 15-second floor
  * holds across agents, not just within one run. The 100/24h ledger file is
  * already the shared running budget; this file only carries the pace.
  */
@@ -546,7 +546,7 @@ export function enforceBudget(
   const quotaProbe = options.quotaProbe ?? (() => readPccQuota());
   const stretchEnabled = options.stretch ?? pccPacingEnabled();
   const source = budget.source ?? "eval";
-  /** Wait out the 10s floor and any escalating 429 backoff before a send. */
+  /** Wait out the 15s floor and any escalating 429 backoff before a send. */
   const paceGate = async () => {
     if (!pacing || budget.model !== "pcc") return;
     const backoff = budget.rateLimitStreak

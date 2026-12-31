@@ -164,7 +164,7 @@ export async function postChat(
     ) {
       return result;
     }
-    // The project-wide escalating schedule (10/30/60/90 s), same as the adapter.
+    // The project-wide escalating schedule (15/30/60/90 s), same as the adapter.
     await Bun.sleep(pccBackoffMs(attempt + 1));
   }
 }

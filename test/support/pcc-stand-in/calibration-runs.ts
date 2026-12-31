@@ -4,8 +4,8 @@
 // Each of the 40 PCC slots is sent at most once, ever. The log line that claims a
 // slot is written before the prompt goes out, so a crash cannot send it twice.
 // A transient 429 rate limit is the one exception to "nothing is retried": the
-// same slot is re-sent after the project-wide escalating backoff (10/30/60/90 s,
-// four retries), paced to the shared 10-second floor. Any other failure stops
+// same slot is re-sent after the project-wide escalating backoff (15/30/60/90 s,
+// four retries), paced to the shared 15-second floor. Any other failure stops
 // the run with the slot left without a reply.
 // ============================================================================
 
@@ -250,7 +250,7 @@ export async function runPcc(options: PccRunOptions): Promise<{ sent: number; st
       let rateLimitStreak = 0;
       let outcome: { kept: boolean; wasSent: boolean; text: string; error?: string; ms: number; body: string; request?: RequestRecord; recording?: ReturnType<RecordingStore["latest"]>; quotaBefore?: PccQuota; quotaAfter?: PccQuota } | undefined;
       for (;;) {
-        // Shared 10-second floor across agents, stretched by the 429 backoff.
+        // Shared 15-second floor across agents, stretched by the 429 backoff.
         const wait =
           Math.max(readPccPace(pacePath), 0) +
           Math.max(PCC_MIN_INTERVAL_MS, rateLimitStreak ? pccBackoffMs(rateLimitStreak) : 0) -

@@ -216,9 +216,9 @@ Scorecards and a `summary.json` for each run are in `.stand-in/results/`.
 ## Pacing, backoff, and the stretching heuristic (2026-12-31)
 
 Real-PCC sends from any runner (eval scorecards, overflow reruns, calibration)
-are paced to at most one every 10 seconds through the shared
+are paced to at most one every 15 seconds through the shared
 `.stand-in/pcc-pace.txt` marker, and a transient 429 is retried with an
-escalating backoff of 10s, 30s, 60s, 90s (four retries). Quota exhaustion is
+escalating backoff of 15s, 30s, 60s, 90s (four retries). Quota exhaustion is
 never backoff-retried.
 
 The approved budget stays 100 requests in any rolling 24 hours, but the real

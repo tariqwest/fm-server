@@ -502,7 +502,7 @@ describe("pcc pacing and rate-limit backoff", () => {
     };
   };
 
-  test("paces real pcc sends to one every 10 seconds", async () => {
+  test("paces real pcc sends to one every 15 seconds", async () => {
     const { adapter } = okAdapter(0);
     const c = clock();
     const pacePath = join(mkdtempSync(join(tmpdir(), "fm-pace-")), "pcc-pace.txt");
@@ -511,12 +511,12 @@ describe("pcc pacing and rate-limit backoff", () => {
     await adapter.respond("a", undefined, "pcc");
     await adapter.respond("b", undefined, "pcc");
     await adapter.respond("c", undefined, "pcc");
-    expect(c.sleeps).toEqual([10_000, 10_000]);
+    expect(c.sleeps).toEqual([15_000, 15_000]);
     expect(budget.sent).toBe(3);
     restore();
   });
 
-  test("the 10-second floor spans agents through the shared pace marker", async () => {
+  test("the 15-second floor spans agents through the shared pace marker", async () => {
     const { adapter } = okAdapter(0);
     const c = clock();
     const pacePath = join(mkdtempSync(join(tmpdir(), "fm-pace-")), "pcc-pace.txt");
@@ -525,12 +525,12 @@ describe("pcc pacing and rate-limit backoff", () => {
     const budget: RequestBudget = { model: "pcc", cap: 10, sent: 0, refused: false, calls: [] };
     const restore = enforceBudget(budget, adapter, { pacing: true, sleep: c.sleep, now: c.now, pacePath });
     await adapter.respond("a", undefined, "pcc");
-    expect(c.sleeps).toEqual([6_000]);
+    expect(c.sleeps).toEqual([11_000]);
     expect(readPccPace(pacePath)).toBe(c.now());
     restore();
   });
 
-  test("a 429 escalates 10s, 30s, 60s, 90s and every retry is ledgered", async () => {
+  test("a 429 escalates 15s, 30s, 60s, 90s and every retry is ledgered", async () => {
     const { adapter, reached } = okAdapter(4);
     const c = clock();
     const pacePath = join(mkdtempSync(join(tmpdir(), "fm-pace-")), "pcc-pace.txt");
@@ -542,8 +542,8 @@ describe("pcc pacing and rate-limit backoff", () => {
     expect(budget.sent).toBe(5);
     expect(budget.calls).toHaveLength(5);
     expect(budget.calls.slice(0, 4).every((call) => call.error !== undefined)).toBe(true);
-    // First send is immediate; each retry waits max(10s floor, escalating backoff).
-    expect(c.sleeps).toEqual([10_000, 30_000, 60_000, 90_000]);
+    // First send is immediate; each retry waits max(15s floor, escalating backoff).
+    expect(c.sleeps).toEqual([15_000, 30_000, 60_000, 90_000]);
     expect(budget.rateLimitStreak).toBe(0);
     restore();
   });
@@ -557,7 +557,7 @@ describe("pcc pacing and rate-limit backoff", () => {
     await expect(adapter.respond("a", undefined, "pcc")).rejects.toThrow("rate limited");
     expect(reached()).toBe(5);
     expect(budget.sent).toBe(5);
-    expect(c.sleeps).toEqual([10_000, 30_000, 60_000, 90_000]);
+    expect(c.sleeps).toEqual([15_000, 30_000, 60_000, 90_000]);
     restore();
   });
 
@@ -597,12 +597,12 @@ describe("pcc pacing and rate-limit backoff", () => {
       for await (const event of adapter.stream("a", undefined, "pcc")) events.push(event);
       return events;
     };
-    // First attempt 429s before any text: retried after the 10s backoff.
+    // First attempt 429s before any text: retried after the 15s backoff.
     // Second attempt emits a delta then 429s: surfaced, not replayed.
     await expect(drain()).rejects.toThrow("rate limited");
     expect(reached).toBe(2);
     expect(budget.sent).toBe(2);
-    expect(c.sleeps).toEqual([10_000]);
+    expect(c.sleeps).toEqual([15_000]);
     restore();
   });
 
@@ -622,7 +622,7 @@ describe("pcc pacing and rate-limit backoff", () => {
     const standIn = planRequests("pcc", selection, standInPlanEnv());
     expect(real.total.worst).toBe(standIn.total.worst * (1 + PCC_MAX_RATE_LIMIT_RETRIES));
     expect(real.total.expected).toBe(standIn.total.expected);
-    expect(pccBackoffMs(1)).toBe(10_000);
+    expect(pccBackoffMs(1)).toBe(15_000);
     expect(pccBackoffMs(2)).toBe(30_000);
     expect(pccBackoffMs(3)).toBe(60_000);
     expect(pccBackoffMs(4)).toBe(90_000);

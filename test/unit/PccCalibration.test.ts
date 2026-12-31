@@ -78,7 +78,7 @@ function pccRun(home: string, fake: FakePcc, options: Partial<PccRunOptions> = {
     guard: new SpendGuard(20),
     countTokens,
     print: () => {},
-    // The 10-second pace is pinned in RequestBudget.test.ts; these tests
+    // The 15-second pace is pinned in RequestBudget.test.ts; these tests
     // exercise slot/ledger semantics and skip the wall-clock waits.
     sleep: async () => {},
     ...options,
@@ -319,7 +319,7 @@ describe("sending to PCC", () => {
     expect(pccLog(join(home, "calibration")).replies()).toHaveLength(19);
   }, 30_000);
 
-  test("a transient 429 backs off 10/30/60/90 and re-sends the same slot", async () => {
+  test("a transient 429 backs off 15/30/60/90 and re-sends the same slot", async () => {
     const home = tempDir();
     const fake = fakePcc();
     fake.failNext(429, "Apple Intelligence is rate limited. Retry after a few seconds.");
@@ -336,9 +336,9 @@ describe("sending to PCC", () => {
     });
     expect(result.sent).toBe(3);
     expect(result.stopped).toBeUndefined();
-    // Two 429 retries wait 10s then 30s; the pace floor adds nothing extra
+    // Two 429 retries wait 15s then 30s; the pace floor adds nothing extra
     // because the fake clock advances with each sleep.
-    expect(sleeps.slice(0, 2)).toEqual([10_000, 30_000]);
+    expect(sleeps.slice(0, 2)).toEqual([15_000, 30_000]);
     expect(pccLog(join(home, "calibration")).replies()).toHaveLength(1);
   }, 30_000);
 
@@ -360,7 +360,7 @@ describe("sending to PCC", () => {
     });
     expect(result.sent).toBe(5);
     expect(result.stopped).toContain("4 backoff retries");
-    expect(sleeps.slice(0, 4)).toEqual([10_000, 30_000, 60_000, 90_000]);
+    expect(sleeps.slice(0, 4)).toEqual([15_000, 30_000, 60_000, 90_000]);
     expect(pccLog(join(home, "calibration")).replies()).toHaveLength(0);
   }, 30_000);
 
@@ -576,6 +576,6 @@ describe("the command", () => {
     for (const name of ["pcc-ledger.txt", "recordings", "calibration"]) {
       expect(existsSync(join(home, name))).toBe(false);
     }
-    // 20 prompts at the real 10-second pace take about 190 seconds.
-  }, 300_000);
+    // 20 prompts at the real 15-second pace take about 285 seconds.
+  }, 600_000);
 });
