@@ -214,7 +214,7 @@ export async function resolveLiveTarget(label: string, defaultModel: FmModel): P
   const plan = planRequests(name, selection);
   console.log(`\n${describePlan(name, selection, plan, requestedCap, ledger)}`);
   if (ledger) {
-    console.log(describeUsage(summarizeUsage(readPccUsage())));
+    console.log(describeUsageByDevice(readPccUsage()));
   }
   if (ledger) {
     const refusal = dailyRefusalReason(plan, cap, ledger);

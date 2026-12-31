@@ -281,6 +281,41 @@ export function describeUsage(summary: UsageSummary): string {
   return lines.join("\n");
 }
 
+/** Per-device summaries: quota pools are per device, so brackets are too. */
+export function summarizeByDevice(
+  entries: PccUsageEntry[],
+  windowHours = 24,
+  now: () => number = Date.now,
+): Array<{ device: string; summary: UsageSummary }> {
+  const groups = new Map<string, PccUsageEntry[]>();
+  for (const entry of entries) {
+    const label = entry.device?.trim() || "local";
+    const list = groups.get(label) ?? [];
+    list.push(entry);
+    groups.set(label, list);
+  }
+  return [...groups.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([device, list]) => ({ device, summary: summarizeUsage(list, windowHours, now) }));
+}
+
+/** Read-out split by device pool (for plans and the tracker). */
+export function describeUsageByDevice(
+  entries: PccUsageEntry[],
+  windowHours = 24,
+  now: () => number = Date.now,
+): string {
+  return summarizeByDevice(entries, windowHours, now)
+    .map(
+      ({ device, summary }) =>
+        `Device ${device}:\n${describeUsage(summary)
+          .split("\n")
+          .map((line) => `  ${line}`)
+          .join("\n")}`,
+    )
+    .join("\n");
+}
+
 /** Read fm serve's health and pull the pcc quota fields; never throws. */
 export async function readPccQuota(socket?: string): Promise<PccQuotaReport | undefined> {
   try {

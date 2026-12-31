@@ -593,7 +593,11 @@ export function enforceBudget(
   const pacePath = options.pacePath ?? pccPacePath();
   const usagePath = options.usagePath ?? pccUsagePath();
   const quotaProbe = options.quotaProbe ?? (() => readPccQuota());
-  const stretchEnabled = options.stretch ?? pccPacingEnabled();
+  // Real-PCC policy (stretch, quota probes, usage log) applies only to the
+  // live adapter: an injected adapter is a unit-test double and must never
+  // write the real usage log or honor ambient remote env flags.
+  const stretchEnabled =
+    options.stretch ?? (adapter === FmServeInferenceService && pccPacingEnabled());
   const source = budget.source ?? "eval";
   /** Wait out the 15s floor and any escalating 429 backoff before a send. */
   const paceGate = async () => {

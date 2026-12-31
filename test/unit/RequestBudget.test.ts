@@ -35,6 +35,7 @@ import {
   describeUsage,
   readPccUsage,
   recordPccUsage,
+  summarizeByDevice,
   summarizeUsage,
 } from "../support/pcc-stand-in/pcc-usage.js";
 import { APPROVED_PCC_PROMPTS, PccLedger } from "../support/pcc-stand-in/recordings.js";
@@ -798,26 +799,67 @@ describe("stretch past the approved budget", () => {
     const usagePath = join(dir, "pcc-usage.jsonl");
     const reset = "2027-01-01T07:47:41Z";
     const now = () => Date.parse("2026-12-31T18:00:00Z");
-    // Local device refused (no device label = this host).
-    recordPccUsage(
-      { source: "calibration", windowCount: 19, stretch: false, outcome: "refused", quota: { limit_reached: true, resets_at: reset } },
-      usagePath,
-      () => Date.parse("2026-12-31T17:03:00Z"),
-    );
-    // An unlabelled (local) refusal blocks only the local device, not a labelled one.
-    expect(activeRefusal(usagePath, now)).toBeDefined();
-    expect(activeRefusal(usagePath, now, "homeserver")).toBeUndefined();
-    expect(activeRefusal(usagePath, now)).toBeDefined(); // no PCC_DEVICE in tests = local
-    // A homeserver refusal blocks only homeserver.
-    recordPccUsage(
-      { source: "eval", device: "homeserver", windowCount: 20, stretch: false, outcome: "refused", quota: { limit_reached: true, resets_at: reset } },
-      usagePath,
-      () => Date.parse("2026-12-31T17:30:00Z"),
-    );
-    expect(activeRefusal(usagePath, now, "homeserver")).toBeDefined();
-    expect(readPccUsage(usagePath).at(-1)?.device).toBe("homeserver");
-    // A labelled refusal does not block another device label.
-    expect(activeRefusal(usagePath, now, "another-mac")).toBeUndefined();
+    const savedDevice = process.env.PCC_DEVICE;
+    delete process.env.PCC_DEVICE; // local device = no label
+    try {
+      // Local device refused (no device label = this host).
+      recordPccUsage(
+        { source: "calibration", windowCount: 19, stretch: false, outcome: "refused", quota: { limit_reached: true, resets_at: reset } },
+        usagePath,
+        () => Date.parse("2026-12-31T17:03:00Z"),
+      );
+      expect(activeRefusal(usagePath, now)).toBeDefined();
+      expect(activeRefusal(usagePath, now, "homeserver")).toBeUndefined();
+      // A homeserver refusal blocks only homeserver.
+      recordPccUsage(
+        { source: "eval", device: "homeserver", windowCount: 20, stretch: false, outcome: "refused", quota: { limit_reached: true, resets_at: reset } },
+        usagePath,
+        () => Date.parse("2026-12-31T17:30:00Z"),
+      );
+      expect(activeRefusal(usagePath, now, "homeserver")).toBeDefined();
+      expect(readPccUsage(usagePath).at(-1)?.device).toBe("homeserver");
+      expect(activeRefusal(usagePath, now, "another-mac")).toBeUndefined();
+    } finally {
+      if (savedDevice === undefined) delete process.env.PCC_DEVICE;
+      else process.env.PCC_DEVICE = savedDevice;
+    }
+  });
+
+  test("unit-test adapters never write the usage log even with ambient remote env flags", async () => {
+    const { ledger, usagePath, pacePath } = setup(0);
+    const saved = {
+      sock: process.env.FM_SERVE_ANYWHERE_SERVE_SOCK,
+      remote: process.env.FM_SERVER_PCC_REMOTE,
+      device: process.env.PCC_DEVICE,
+    };
+    process.env.FM_SERVE_ANYWHERE_SERVE_SOCK = "/tmp/not-the-default-socket";
+    process.env.FM_SERVER_PCC_REMOTE = "1";
+    process.env.PCC_DEVICE = "homeserver";
+    const adapter = {
+      respond: async () => {
+        throw new Error("quota reached");
+      },
+      async *stream() {
+        throw new Error("quota reached");
+      },
+    } as unknown as Pick<typeof FmServeInferenceService, "respond" | "stream">;
+    const budget: RequestBudget = { model: "pcc", cap: 100, sent: 0, refused: false, calls: [], ledger };
+    const restore = enforceBudget(budget, adapter, { usagePath, pacePath });
+    try {
+      await expect(adapter.respond("p", undefined, "pcc")).rejects.toThrow("quota reached");
+      expect(budget.sent).toBe(1);
+      expect(readPccUsage(usagePath)).toHaveLength(0);
+    } finally {
+      restore();
+      for (const [key, value] of [
+        ["FM_SERVE_ANYWHERE_SERVE_SOCK", saved.sock],
+        ["FM_SERVER_PCC_REMOTE", saved.remote],
+        ["PCC_DEVICE", saved.device],
+      ] as const) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
   });
 
   test("stand-in runs never stretch: the approved budget still refuses", async () => {
@@ -829,6 +871,26 @@ describe("stretch past the approved budget", () => {
     expect(reached()).toBe(0);
     expect(readPccUsage(usagePath)).toHaveLength(0);
     restore();
+  });
+
+  test("per-device summaries keep each device's pool and bracket separate", () => {
+    const now = Date.parse("2026-12-31T18:00:00Z");
+    const reset = "2027-01-01T07:47:41Z";
+    const entries = [
+      { at: "2026-12-31T17:03:00.000Z", source: "calibration", device: undefined, windowCount: 19, stretch: false, outcome: "refused" as const, promptTokens: 612, quota: { limit_reached: true, resets_at: reset } },
+      { at: "2026-12-31T16:58:53.000Z", source: "calibration", device: undefined, windowCount: 1, stretch: false, outcome: "reply" as const, promptTokens: 500, completionTokens: 10, quota: { limit_reached: false, resets_at: reset } },
+      { at: "2026-12-31T17:47:02.000Z", source: "calibration", device: "homeserver", windowCount: 2, stretch: false, outcome: "reply" as const, promptTokens: 612, completionTokens: 32, quota: { limit_reached: false, resets_at: reset } },
+    ];
+    const by = summarizeByDevice(entries, 24, () => now);
+    expect(by.map((g) => g.device)).toEqual(["homeserver", "local"]);
+    const hs = by.find((g) => g.device === "homeserver")!.summary;
+    expect(hs.requests).toBe(1);
+    expect(hs.totalTokens).toBe(644);
+    expect(hs.provenReach).toEqual({ requests: 1, totalTokens: 644 });
+    expect(hs.observedCeiling).toBeUndefined();
+    const local = by.find((g) => g.device === "local")!.summary;
+    expect(local.requests).toBe(2);
+    expect(local.observedCeiling).toEqual({ requests: 2, totalTokens: 1122 });
   });
 
   test("the usage summary builds the passive heuristic: quota period, reach, ceiling, tokens", () => {
