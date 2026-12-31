@@ -221,16 +221,18 @@ are paced to at most one every 15 seconds through the shared
 escalating backoff of 15s, 30s, 60s, 90s (four retries). Quota exhaustion is
 never backoff-retried.
 
-The approved budget stays 100 requests in any rolling 24 hours, but the real
-allowance may reach ~140. Past 100 the balancer keeps sending — each send
-marked stretch — up to a hard ceiling of 140, checking `fm serve`'s quota
-report before each stretch send and stopping when Apple reports the quota
-used up. An observed refusal blocks every run on this machine until the
-window rolls.
+The approved budget stays 100 requests in any rolling 24 hours. Past 100 the
+balancer keeps sending — each send marked stretch — with **no hard ceiling**:
+`fm serve`'s quota report is captured before every real send, and
+`limit_reached` stops it. An observed refusal blocks every run on this
+machine until the reported `resets_at` (or 24h if none was reported).
 
 Every real send is appended to `.stand-in/pcc-usage.jsonl`: source, rolling
 window count, stretch flag, prompt/completion tokens, outcome, and Apple's
-quota report around the send. `summarizeUsage()` turns that into the
-heuristic inputs — proven reach (highest window count that still got a
-reply) and observed ceiling (lowest count Apple refused at) — so the
-approved budget can be revised from evidence instead of guesswork.
+quota report around the send. `summarizeUsage()` / `describeUsage()` (also
+`bun run pcc:usage`) derive the passive-experiment view: usage in the quota
+period (anchored on `resets_at`), trailing hour and minute, proven reach
+(highest period usage that still got a reply) and observed ceiling (lowest
+period usage at which Apple refused) — so the real limit can be bracketed in
+requests and tokens from normal work, never from extra probes. Method,
+history and tracker: `afm-context-virtualization/docs/pcc-quota-experiment.md`.

@@ -31,7 +31,7 @@ import {
 import type { CalibrationReply } from "./calibration-report.js";
 import { type SpendGuard, type TokenCounter, promptSize } from "./limits.js";
 import type { Provider } from "./provider.js";
-import { recordPccUsage } from "./pcc-usage.js";
+import { pccUsagePath, recordPccUsage } from "./pcc-usage.js";
 import { APPROVED_PCC_PROMPTS, type PccCall, PccLedger, RecordingStore, lockPcc } from "./recordings.js";
 import { type RequestRecord, startPccStandIn } from "./server.js";
 
@@ -169,7 +169,8 @@ export async function checkQuota(socket: string): Promise<{ quota?: PccQuota; st
     if (!pcc?.available) return { quota, stop: "fm serve says PCC is not available" };
     if (!quota) return { stop: "fm serve did not report PCC's quota" };
     if (quota.limit_reached) return { quota, stop: "PCC's quota is used up" };
-    if (quota.approaching_limit) return { quota, stop: "PCC's quota is nearly used up" };
+    // approaching_limit is recorded as passive-experiment evidence (see
+    // pcc-usage.ts and docs/pcc-quota-experiment.md) but does not stop sends.
     return { quota };
   } catch {
     return { stop: "fm serve did not answer; it must be running in Terminal" };
@@ -193,6 +194,8 @@ export interface PccRunOptions {
   pacePath?: string;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
+  /** Usage log for the passive experiment; null disables (fake PCC). */
+  usagePath?: string | null;
 }
 
 export async function runPcc(options: PccRunOptions): Promise<{ sent: number; stopped?: string }> {
@@ -245,6 +248,8 @@ export async function runPcc(options: PccRunOptions): Promise<{ sent: number; st
       const claim = { promptId, run: repeat ? 2 : 1, slot };
       const now = () => new Date().toISOString();
       const pacePath = options.pacePath ?? pccPacePath(home);
+      const usagePath =
+        options.usagePath === null ? null : (options.usagePath ?? pccUsagePath(home));
       const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms));
       const clock = options.now ?? Date.now;
       let rateLimitStreak = 0;
@@ -314,20 +319,22 @@ export async function runPcc(options: PccRunOptions): Promise<{ sent: number; st
           system,
           quota: { before: check.quota, after: after.quota },
         });
-        recordPccUsage(
-          {
-            source: "calibration",
-            windowCount: ledger.usedInWindow(),
-            stretch: usedBefore >= APPROVED_PCC_PROMPTS.perDay,
-            promptTokens: sizes.get(promptId),
-            completionTokens: kept ? Math.ceil(text.length / 4) : undefined,
-            outcome: kept ? "reply" : isQuotaText(error ?? request?.detail ?? "") ? "refused" : "failed",
-            quota: after.quota,
-            error: kept ? error : (request?.detail ?? error),
-          },
-          undefined,
-          clock,
-        );
+        if (usagePath) {
+          recordPccUsage(
+            {
+              source: "calibration",
+              windowCount: ledger.usedInWindow(),
+              stretch: usedBefore >= APPROVED_PCC_PROMPTS.perDay,
+              promptTokens: sizes.get(promptId),
+              completionTokens: kept ? Math.ceil(text.length / 4) : undefined,
+              outcome: kept ? "reply" : isQuotaText(error ?? request?.detail ?? "") ? "refused" : "failed",
+              quota: after.quota,
+              error: kept ? error : (request?.detail ?? error),
+            },
+            usagePath,
+            clock,
+          );
+        }
         if (kept || !rateLimited || rateLimitStreak >= PCC_MAX_RATE_LIMIT_RETRIES) {
           outcome = { kept, wasSent, text, error, ms, body, request, recording, quotaBefore: check.quota, quotaAfter: after.quota };
           break;

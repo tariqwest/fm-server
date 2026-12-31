@@ -8,8 +8,8 @@ import { classifyFailure, describeFailure } from "../support/agent-eval/failure-
 import {
   PCC_EVAL_DAILY_CAP,
   PCC_MAX_RATE_LIMIT_RETRIES,
-  PCC_STRETCH_HARD_CEILING,
   type RequestBudget,
+  activeRefusal,
   budgetStopReason,
   dailyRefusalReason,
   describePartialRun,
@@ -26,6 +26,7 @@ import {
   requestCap,
   selectEvals,
   standInPlanEnv,
+  stretchRemaining,
 } from "../support/agent-eval/request-budget.js";
 import { runAgentScenario } from "../support/agent-eval/runner.js";
 import { scenarioById } from "../support/agent-eval/scenarios.js";
@@ -53,10 +54,10 @@ describe("live evaluation request plan", () => {
       total: { expected: 21, worst: 385 },
     });
     const cap = requestCap("pcc", {});
-    // Real PCC: the balancer's ceiling is the stretch ceiling; the approved
-    // 100/24h budget stays the ledger's own limit, stretched past deliberately.
-    expect(cap).toBe(PCC_STRETCH_HARD_CEILING);
-    expect(cap).toBe(140);
+    // Real PCC: no hard ceiling — the stretch experiment lets Apple's quota
+    // report stop it, so the per-run cap is unbounded unless overridden.
+    // Stand-in runs keep the approved-budget semantics.
+    expect(cap).toBe(Number.POSITIVE_INFINITY);
     expect(requestCap("pcc", standInPlanEnv())).toBe(PCC_EVAL_DAILY_CAP);
     expect(plan.total.expected).toBeLessThan(cap);
     // With 429 retries counted, a worst-case context suite can exhaust the
@@ -729,18 +730,59 @@ describe("stretch past the approved budget", () => {
     restore();
   });
 
-  test("the hard ceiling stops stretch at 140 in the window", async () => {
+  test("there is no hard ceiling: stretch keeps going past 140 until Apple refuses", async () => {
     const { ledger, usagePath, pacePath } = setup(100);
-    for (let index = 0; index < 40; index += 1) ledger.recordStretch();
+    for (let index = 0; index < 60; index += 1) ledger.recordStretch();
     const { adapter, reached } = okAdapter();
-    const budget: RequestBudget = { model: "pcc", cap: 200, sent: 0, refused: false, calls: [], ledger };
+    let limitReached = false;
+    const budget: RequestBudget = { model: "pcc", cap: Infinity, sent: 0, refused: false, calls: [], ledger };
     const restore = enforceBudget(budget, adapter, {
       pacing: true, stretch: true, sleep: async () => {}, pacePath, usagePath,
-      quotaProbe: async () => ({ limit_reached: false }),
+      quotaProbe: async () => ({ limit_reached: limitReached, resets_at: "2027-01-01T07:47:41Z" }),
     });
-    await expect(adapter.respond("a", undefined, "pcc")).rejects.toThrow("stretch ceiling of 140");
-    expect(reached()).toBe(0);
+    // 160 requests already in the window — past the old 140 ceiling — still sends.
+    await adapter.respond("a", undefined, "pcc");
+    expect(reached()).toBe(1);
+    expect(budget.refused).toBe(false);
+    // Then Apple's own report says the quota is used up: stop and log it.
+    limitReached = true;
+    await expect(adapter.respond("b", undefined, "pcc")).rejects.toThrow("quota used up");
+    expect(reached()).toBe(1);
+    expect(budget.quotaObserved).toBe(true);
+    const refused = readPccUsage(usagePath).at(-1);
+    expect(refused).toMatchObject({ outcome: "refused", quota: { limit_reached: true } });
     restore();
+  });
+
+  test("an observed refusal blocks until its reported reset, then runs resume", () => {
+    const dir = mkdtempSync(join(tmpdir(), "fm-refusal-"));
+    const usagePath = join(dir, "pcc-usage.jsonl");
+    const ledger = evalLedger(join(dir, "pcc-eval-ledger.txt"));
+    const reset = "2027-01-01T07:47:41Z";
+    recordPccUsage(
+      { source: "test", windowCount: 1, stretch: true, outcome: "refused", quota: { limit_reached: true, resets_at: reset } },
+      usagePath,
+    );
+    const beforeReset = Date.parse("2027-01-01T07:00:00Z");
+    const afterReset = Date.parse("2027-01-01T08:00:00Z");
+    expect(activeRefusal(usagePath, () => beforeReset)).toBeDefined();
+    expect(stretchRemaining(ledger, usagePath, () => beforeReset, {})).toBe(0);
+    expect(activeRefusal(usagePath, () => afterReset)).toBeUndefined();
+    expect(stretchRemaining(ledger, usagePath, () => afterReset, {})).toBe(Number.POSITIVE_INFINITY);
+    // Stand-ins never stretch: remaining is the approved ledger remainder.
+    expect(stretchRemaining(ledger, usagePath, () => afterReset, standInPlanEnv())).toBe(100);
+  });
+
+  test("a refusal without a reported reset blocks for the rolling 24h", () => {
+    const dir = mkdtempSync(join(tmpdir(), "fm-refusal-"));
+    const usagePath = join(dir, "pcc-usage.jsonl");
+    recordPccUsage(
+      { source: "test", windowCount: 1, stretch: true, outcome: "refused", error: "quota" },
+      usagePath,
+      () => Date.parse("2026-12-31T10:00:00Z"),
+    );
+    expect(activeRefusal(usagePath, () => Date.parse("2026-12-31T20:00:00Z"))).toBeDefined();
+    expect(activeRefusal(usagePath, () => Date.parse("2027-01-01T11:00:00Z"))).toBeUndefined();
   });
 
   test("stand-in runs never stretch: the approved budget still refuses", async () => {
@@ -754,23 +796,36 @@ describe("stretch past the approved budget", () => {
     restore();
   });
 
-  test("the usage summary builds the heuristic: proven reach, ceiling, tokens", () => {
+  test("the usage summary builds the passive heuristic: quota period, reach, ceiling, tokens", () => {
     const now = Date.parse("2026-12-31T12:00:00Z");
     const at = (hoursAgo: number) => new Date(now - hoursAgo * 3_600_000).toISOString();
+    const resetsAt = "2027-01-01T07:47:41Z"; // period start 2026-12-31T07:47:41Z
     const entries = [
-      { at: at(20), source: "eval", windowCount: 98, stretch: false, outcome: "reply" as const, promptTokens: 700, completionTokens: 100 },
-      { at: at(3), source: "eval", windowCount: 101, stretch: true, outcome: "reply" as const, promptTokens: 800, completionTokens: 120 },
-      { at: at(2), source: "calibration", windowCount: 118, stretch: true, outcome: "reply" as const, promptTokens: 900, completionTokens: 150 },
-      { at: at(1), source: "eval", windowCount: 119, stretch: true, outcome: "refused" as const, error: "quota" },
       { at: at(30), source: "eval", windowCount: 40, stretch: false, outcome: "reply" as const, promptTokens: 500, completionTokens: 50 },
+      { at: at(3), source: "eval", windowCount: 98, stretch: false, outcome: "reply" as const, promptTokens: 700, completionTokens: 100, quota: { limit_reached: false, resets_at: resetsAt } },
+      { at: at(2), source: "eval", windowCount: 101, stretch: true, outcome: "reply" as const, promptTokens: 800, completionTokens: 120, quota: { limit_reached: false, resets_at: resetsAt } },
+      { at: at(1), source: "calibration", windowCount: 118, stretch: true, outcome: "reply" as const, promptTokens: 900, completionTokens: 150, quota: { limit_reached: false, resets_at: resetsAt } },
+      { at: at(0.5), source: "eval", windowCount: 119, stretch: true, outcome: "refused" as const, error: "quota", quota: { limit_reached: true, resets_at: resetsAt } },
     ];
     const summary = summarizeUsage(entries, 24, () => now);
     expect(summary.requests).toBe(4);
     expect(summary.stretchRequests).toBe(3);
     expect(summary.totalTokens).toBe(2770);
-    expect(summary.provenReached).toBe(118);
-    expect(summary.observedCeiling).toBe(119);
-    expect(summary.refusals).toBe(1);
-    expect(describeUsage(summary)).toContain("Observed ceiling: Apple refused at 119");
+    expect(summary.lastHour.requests).toBe(2);
+    expect(summary.quotaPeriod).toMatchObject({
+      requests: 4,
+      totalTokens: 2770,
+      resetsAt,
+      start: "2026-12-31T07:47:41.000Z",
+    });
+    // Replies reached 3 requests / 2770 tokens inside the period; Apple refused at 4 requests.
+    expect(summary.provenReach).toEqual({ requests: 3, totalTokens: 2770 });
+    expect(summary.observedCeiling).toEqual({ requests: 4, totalTokens: 2770 });
+    expect(summary.refusalObservations).toHaveLength(1);
+    expect(summary.refusalObservations[0]?.trailingHour.requests).toBe(2);
+    expect(summary.refusalObservations[0]?.periodResetsAt).toBe(resetsAt);
+    const text = describeUsage(summary);
+    expect(text).toContain("Observed ceiling  Apple refused at 4 req / 2770 tok");
+    expect(text).toContain("Proven reach");
   });
 });

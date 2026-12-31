@@ -51,14 +51,16 @@ import {
 export const PCC_EVAL_DAILY_CAP = 100;
 
 /**
- * Tariq's 2026-12-31 stretch policy: 100/24h stays the approved budget, but the
- * real allowance may reach ~140. Past 100 the balancer keeps sending — paced,
- * usage-logged, and marked stretch — until Apple itself reports the quota used
- * up, or the hard exploration ceiling below. An observed refusal stops every
- * run on this machine until the window rolls, and the refusal count feeds the
- * heuristic for the real limit.
+ * Tariq's 2026-12-31 stretch policy, revised ~09:16 ET: 100/24h stays the
+ * approved bookkeeping budget, and past 100 the balancer keeps sending —
+ * paced, usage-logged, and marked stretch — with NO hard ceiling. The real
+ * allowance is unknown (~140 by Tariq's estimate; apple-bench saw ~45 on a
+ * 27.3 beta); it is measured passively from normal work: Apple's own quota
+ * report is captured before every send, and every reply/refusal with its
+ * token counts is logged. A send stops on the quota report's limit_reached or
+ * on an observed refusal, which blocks runs until Apple's reset time. See
+ * afm-context-virtualization/docs/pcc-quota-experiment.md.
  */
-export const PCC_STRETCH_HARD_CEILING = 140;
 
 /** Beside the calibration ledger in `.stand-in/`, in its own file so the budgets never mix. */
 export function evalLedgerPath(home: string = standInHome()): string {
@@ -318,20 +320,22 @@ export function requestCap(
   model: FmModel,
   env: Record<string, string | undefined> = process.env,
 ): number {
-  // Past the approved 100 the balancer keeps exploring up to the stretch
-  // ceiling on real PCC; stand-in runs keep the approved-budget semantics.
+  // Real PCC has no policy cap past the approved 100 — the passive limit
+  // experiment lets Apple's own quota report stop it. Stand-in runs keep the
+  // approved-budget semantics.
   const pccDefault =
     model !== "pcc"
       ? Number.POSITIVE_INFINITY
       : pccPacingEnabled(env)
-        ? PCC_STRETCH_HARD_CEILING
+        ? Number.POSITIVE_INFINITY
         : PCC_EVAL_DAILY_CAP;
   return requestCapOverride(env) ?? pccDefault;
 }
 
 /**
- * The balancer's remainder: the approved budget first, then the stretch room
- * up to the hard ceiling — zero once Apple refused inside the window.
+ * The balancer's remainder for real PCC: unbounded past the approved budget
+ * (no hard ceiling) until Apple refuses inside the current quota window;
+ * zero while that refusal is active, and the approved remainder on stand-ins.
  */
 export function stretchRemaining(
   ledger: PccLedger,
@@ -341,7 +345,7 @@ export function stretchRemaining(
 ): number {
   if (!pccPacingEnabled(env)) return ledger.remaining();
   if (observedRefusalInWindow(ledger, usagePath, now)) return 0;
-  return Math.max(0, PCC_STRETCH_HARD_CEILING - ledger.usedInWindow());
+  return Number.POSITIVE_INFINITY;
 }
 
 /** The run's effective limit: the per-run cap can never exceed the daily remainder. */
@@ -375,27 +379,32 @@ export function describePlan(
     const remaining = stretchRemaining(ledger, pccUsagePath(), Date.now, env);
     const approved = ledger.remaining();
     const effective = Math.min(cap, remaining);
+    const refusal = stretching ? activeRefusal(pccUsagePath()) : undefined;
     lines.push(
-      `  Per-run cap     ${cap} requests${requestCapOverride() ? " (FM_SERVER_EVAL_MAX_REQUESTS)" : ""}`,
+      `  Per-run cap     ${Number.isFinite(cap) ? `${cap} requests${requestCapOverride() ? " (FM_SERVER_EVAL_MAX_REQUESTS)" : ""}` : "none (no hard ceiling; FM_SERVER_EVAL_MAX_REQUESTS can add one)"}`,
       stretching
         ? `  Left today      ${approved} of ${PCC_EVAL_DAILY_CAP} approved in any 24 hours, across all eval runs (ledger)`
         : `  Left today      ${approved} of ${PCC_EVAL_DAILY_CAP} in any 24 hours, across all eval runs (ledger)`,
     );
     if (stretching) {
       lines.push(
-        `  Stretch room    ${Math.max(0, remaining - approved)} more up to ${PCC_STRETCH_HARD_CEILING}, paced and usage-logged; Apple's quota report stops it`,
+        refusal
+          ? `  Stretch         blocked since ${refusal.at}: Apple refused a request${refusal.quota?.resets_at ? `; quota resets ${refusal.quota.resets_at}` : " inside the last 24h"}`
+          : `  Stretch         past ${PCC_EVAL_DAILY_CAP}: no ceiling — paced and usage-logged until Apple's quota report says limit_reached`,
       );
     }
     lines.push(
-      `  Effective limit ${effective} requests = min(per-run cap, left today${stretching ? " + stretch room" : ""})`,
+      `  Effective limit ${Number.isFinite(effective) ? `${effective} requests = min(per-run cap, left today${stretching ? " + stretch room" : ""})` : "none beyond the pace — Apple's quota report and an observed refusal stop the run"}`,
     );
     if (effective === 0) {
       lines.push(
-        `  Nothing will be sent. The daily eval budget is used up; it is full again by ${ledger.fullDayAt().toISOString()}.`,
+        refusal
+          ? `  Nothing will be sent. Apple refused a request${refusal.quota?.resets_at ? ` and the quota resets at ${refusal.quota.resets_at}` : " inside the last 24h"}.`
+          : `  Nothing will be sent. The daily eval budget is used up; it is full again by ${ledger.fullDayAt().toISOString()}.`,
       );
     } else if (plan.total.expected > effective) {
       lines.push(
-        `  REFUSED before sending: the plan needs about ${plan.total.expected} requests, more than the ${effective} left. Full allowance again by ${ledger.fullDayAt().toISOString()}.`,
+        `  REFUSED before sending: the plan needs about ${plan.total.expected} requests, more than the ${effective} allowed. Full allowance again by ${ledger.fullDayAt().toISOString()}.`,
       );
     } else if (plan.total.worst > effective) {
       lines.push("  The last rows may not run if the worst case is reached.");
@@ -428,32 +437,54 @@ export function dailyRefusalReason(
     if (!stretching) {
       return `the daily eval budget of ${PCC_EVAL_DAILY_CAP} requests in any 24 hours is used up; it is full again by ${ledger.fullDayAt().toISOString()}`;
     }
-    return observedRefusalInWindow(ledger)
-      ? `Apple already refused a stretch request in this 24h window; waiting for it to roll (full approved budget free by ${ledger.fullDayAt().toISOString()})`
-      : `the stretch ceiling of ${PCC_STRETCH_HARD_CEILING} requests in any 24 hours is reached; the window rolls by ${ledger.fullDayAt().toISOString()}`;
+    const refusal = activeRefusal(pccUsagePath());
+    return refusal?.quota?.resets_at
+      ? `Apple refused a request and reported the quota resets at ${refusal.quota.resets_at}; nothing is sent until then`
+      : "Apple refused a request inside the last 24 hours; nothing is sent while that refusal stands";
   }
   if (plan.total.expected > effective) {
     return stretching
-      ? `the plan needs about ${plan.total.expected} requests but only ${effective} of the daily budget plus stretch room are left; the window rolls by ${ledger.fullDayAt().toISOString()}`
+      ? `the plan needs about ${plan.total.expected} requests but the per-run cap allows ${effective}`
       : `the plan needs about ${plan.total.expected} requests but only ${effective} of the daily eval budget are left; the full ${PCC_EVAL_DAILY_CAP} are free again by ${ledger.fullDayAt().toISOString()}`;
   }
   return undefined;
 }
 
 /**
- * True when Apple already refused a stretch send inside the rolling window:
- * every agent on this machine then waits for the window to roll instead of
- * burning more refused requests against the heuristic.
+ * The active observed refusal, if any: an Apple refusal whose reported
+ * resets_at is still in the future blocks every run on this machine until
+ * that reset. A refusal without a reported reset falls back to the rolling
+ * 24h window from the refusal. Once the reset passes, runs are allowed again
+ * (the next send re-checks Apple's quota report before going out).
+ */
+export function activeRefusal(
+  usagePath: string = pccUsagePath(),
+  now: () => number = Date.now,
+): PccUsageEntry | undefined {
+  const t = now();
+  const latest = [...readPccUsage(usagePath)]
+    .filter((entry) => entry.outcome === "refused")
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  for (const entry of latest) {
+    const resetAt = entry.quota?.resets_at ? Date.parse(entry.quota.resets_at) : NaN;
+    if (Number.isFinite(resetAt)) {
+      if (t < resetAt) return entry;
+    } else if (t - Date.parse(entry.at) < 86_400_000) {
+      return entry;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * True when an observed refusal still blocks sends (see activeRefusal).
  */
 export function observedRefusalInWindow(
   _ledger: PccLedger,
   usagePath: string = pccUsagePath(),
   now: () => number = Date.now,
 ): boolean {
-  const cutoff = now() - 86_400_000;
-  return readPccUsage(usagePath).some(
-    (entry) => entry.outcome === "refused" && Date.parse(entry.at) >= cutoff,
-  );
+  return activeRefusal(usagePath, now) !== undefined;
 }
 
 /** Apple's own quota exhaustion, as opposed to transient throttling. */
@@ -560,7 +591,9 @@ export function enforceBudget(
   };
   const sent = () => {
     budget.lastSentAt = now();
-    writePccPace(budget.lastSentAt, pacePath);
+    // Only real paced runs share the cross-agent marker; unit doubles and
+    // stand-ins must never touch it.
+    if (pacing && budget.model === "pcc") writePccPace(budget.lastSentAt, pacePath);
   };
   const throttled = async (err: unknown) => {
     if (!pacing || budget.model !== "pcc" || !isRateLimitError(err)) throw err;
@@ -589,13 +622,8 @@ export function enforceBudget(
         throw new Error(`${budget.ledgerRefusal}; request not sent`);
       }
       if (!budget.ledger.spend()) {
-        // Past the approved budget: keep exploring toward the real limit,
-        // bounded by the hard ceiling and Apple's own quota report.
-        if (budget.ledger.usedInWindow() >= PCC_STRETCH_HARD_CEILING) {
-          budget.refused = true;
-          budget.ledgerRefusal = `the stretch ceiling of ${PCC_STRETCH_HARD_CEILING} requests in any 24 hours is reached`;
-          throw new Error(`${budget.ledgerRefusal}; request not sent`);
-        }
+        // Past the approved budget: keep going — no hard ceiling. Apple's own
+        // quota report (probed before the send) and an observed refusal stop it.
         if (budget.quotaObserved) {
           budget.refused = true;
           budget.ledgerRefusal = "Apple reported the quota used up; stretch stops here";
@@ -631,38 +659,51 @@ export function enforceBudget(
       .catch(() => undefined);
     if (counted) call.promptTokens = counted.count;
   };
-  /** Stretch sends check Apple's own quota first and log what it reported. */
-  const beforeStretch = async (stretch: boolean): Promise<PccQuotaReport | undefined> => {
-    if (!stretch) return undefined;
+  /** The usage log is the passive experiment's evidence: real PCC sends only. */
+  const logUsage = (entry: {
+    stretch: boolean;
+    windowCount: number;
+    outcome: "reply" | "failed" | "refused";
+    promptTokens?: number;
+    completionTokens?: number;
+    quota?: PccQuotaReport;
+    error?: string;
+  }) => {
+    if (budget.model !== "pcc" || !budget.ledger || !stretchEnabled) return;
+    recordPccUsage({ source, ...entry }, usagePath, now);
+  };
+  /**
+   * Apple's own quota report is captured before every real send (cheap local
+   * health read). limit_reached stops the send and is logged as the observed
+   * ceiling; approaching_limit is recorded but does not stop anything.
+   */
+  const beforeSend = async (
+    stretch: boolean,
+    windowCount: number,
+  ): Promise<PccQuotaReport | undefined> => {
+    if (!stretchEnabled || budget.model !== "pcc") return undefined;
     const quota = await quotaProbe();
     if (quota?.limit_reached) {
       budget.quotaObserved = true;
       budget.refused = true;
-      budget.ledgerRefusal = "Apple reported the quota used up; stretch stops here";
+      budget.ledgerRefusal = "Apple reported the quota used up";
+      logUsage({
+        stretch,
+        windowCount,
+        outcome: "refused",
+        quota,
+        error: budget.ledgerRefusal,
+      });
       throw new Error(`${budget.ledgerRefusal}; request not sent`);
     }
     return quota;
-  };
-  const logUsage = (
-    entry: {
-      stretch: boolean;
-      windowCount: number;
-      outcome: "reply" | "failed" | "refused";
-      promptTokens?: number;
-      completionTokens?: number;
-      quota?: PccQuotaReport;
-      error?: string;
-    },
-  ) => {
-    if (budget.model !== "pcc" || !budget.ledger || !stretchEnabled) return;
-    recordPccUsage({ source, ...entry }, usagePath, now);
   };
   adapter.respond = async (...args) => {
     await calm();
     for (;;) {
       await paceGate();
       const { call, stretch, windowCount } = spend(args[0], args[1], args[2]);
-      const quota = await beforeStretch(stretch);
+      const quota = await beforeSend(stretch, windowCount);
       sent();
       try {
         const result = await respond(...args);
@@ -681,7 +722,11 @@ export function enforceBudget(
       } catch (err) {
         await recordFailure(call, err, args[0], args[1]);
         const exhausted = isQuotaExhaustedError(err);
-        if (exhausted && stretch) budget.quotaObserved = true;
+        if (exhausted) {
+          budget.quotaObserved = true;
+          budget.refused = true;
+          budget.ledgerRefusal = "Apple refused the request: quota used up";
+        }
         logUsage({
           stretch,
           windowCount,
@@ -700,7 +745,7 @@ export function enforceBudget(
     for (;;) {
       await paceGate();
       const { call, stretch, windowCount } = spend(args[0], args[1], args[2]);
-      const quota = await beforeStretch(stretch);
+      const quota = await beforeSend(stretch, windowCount);
       sent();
       // Deltas already yielded cannot be un-sent; only retry before any text.
       let emitted = false;
@@ -729,7 +774,11 @@ export function enforceBudget(
       } catch (err) {
         await recordFailure(call, err, args[0], args[1]);
         const exhausted = isQuotaExhaustedError(err);
-        if (exhausted && stretch) budget.quotaObserved = true;
+        if (exhausted) {
+          budget.quotaObserved = true;
+          budget.refused = true;
+          budget.ledgerRefusal = "Apple refused the request: quota used up";
+        }
         logUsage({
           stretch,
           windowCount,

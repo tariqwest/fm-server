@@ -372,30 +372,31 @@ describe("sending to PCC", () => {
     expect(await pccRun(home, fake)).toEqual({ sent: 2 });
   });
 
-  test("sends nothing unless the quota is known and well within its limit", async () => {
-    for (const quota of [
-      undefined,
-      { limit_reached: true, approaching_limit: false },
-      { limit_reached: false, approaching_limit: true },
-    ]) {
+  test("sends nothing when the quota is unknown or exhausted; approaching_limit is evidence only", async () => {
+    for (const quota of [undefined, { limit_reached: true, approaching_limit: false }]) {
       const fake = fakePcc();
       fake.quota = quota;
       const result = await pccRun(tempDir(), fake);
       expect(result).toMatchObject({ sent: 0, stopped: expect.stringContaining("quota") });
       expect(fake.calls).toHaveLength(0);
     }
+    // approaching_limit no longer stops sends (passive experiment): the run
+    // proceeds and records the flag with each send.
+    const fake = fakePcc();
+    fake.quota = { limit_reached: false, approaching_limit: true };
+    expect(await pccRun(tempDir(), fake, { maxPrompts: 1 })).toEqual({ sent: 1 });
   });
 
-  test("checks the quota again before every prompt", async () => {
+  test("checks the quota again before every prompt and stops when it is reached", async () => {
     const fake = fakePcc();
     const result = await pccRun(tempDir(), fake, {
       print: () => {
         if (fake.calls.length === 3) {
-          fake.quota = { limit_reached: false, approaching_limit: true };
+          fake.quota = { limit_reached: true, approaching_limit: false };
         }
       },
     });
-    expect(result).toMatchObject({ sent: 3, stopped: expect.stringContaining("nearly") });
+    expect(result).toMatchObject({ sent: 3, stopped: expect.stringContaining("used up") });
   });
 
   test("sends nothing when any unsent prompt has the wrong size, even a day 2 one", async () => {

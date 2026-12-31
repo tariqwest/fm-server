@@ -206,6 +206,8 @@ async function pccCommand(args: Args, home: string, dir: string): Promise<number
             fmVersion: version("/usr/bin/fm", "--version"),
           },
       countTokens: fake ? fakeTokens : undefined,
+      // Fake PCC must never appear in the real usage log (passive experiment).
+      usagePath: fake ? null : undefined,
       interrupted: onInterrupt(),
       print: (line) => console.log(`[${label}] ${line}`),
     });
@@ -262,6 +264,8 @@ async function standInCommand(args: Args, home: string, dir: string): Promise<nu
       guard: new SpendGuard(cap, maxUsd),
       runs: args.runs,
       countTokens: fake ? fakeTokens : undefined,
+      // Fake PCC must never appear in the real usage log (passive experiment).
+      usagePath: fake ? null : undefined,
       interrupted: onInterrupt(),
       print: (line) => console.log(`[${label}] ${line}`),
     });
