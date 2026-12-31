@@ -122,10 +122,26 @@ export class RecordingStore {
 
 // MARK: - PCC ledger
 
-/** What Tariq approved on 2026-12-30 for calibration/record: 40 prompts in total, 20 in any rolling 24 hours. */
+/** What Tariq approved on 2026-12-30 for calibration/record: 40 prompts in total, 20 per EST calendar day (resets midnight EST). */
 export const APPROVED_PCC_PROMPTS = { perDay: 20, total: 40 };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+/**
+ * Quota days are assumed to reset at midnight EST (UTC−5, no DST). Every
+ * daily budget (calibration 20/day, eval 100/day) counts the sends inside the
+ * current EST calendar day, so a full allowance is free again at 05:00 UTC.
+ */
+export const QUOTA_RESET_OFFSET_MS = -5 * 60 * 60 * 1000;
+
+/** Start of the quota day (midnight EST) containing `now`, in epoch ms. */
+export function quotaDayStart(now: number = Date.now()): number {
+  return Math.floor((now + QUOTA_RESET_OFFSET_MS) / DAY_MS) * DAY_MS - QUOTA_RESET_OFFSET_MS;
+}
+
+/** Next midnight EST after `now`, in epoch ms. */
+export function quotaNextReset(now: number = Date.now()): number {
+  return quotaDayStart(now) + DAY_MS;
+}
 
 export interface LedgerLimits {
   perDay: number;
@@ -135,11 +151,10 @@ export interface LedgerLimits {
 
 /**
  * Remembers every real PCC prompt across runs, so repeating a command cannot
- * pass the approved amount. The perDay limit is a rolling quota: at most
- * perDay prompts in the last 24 hours. PCC's own reset time is not documented,
- * so this accounting is not tied to a calendar day. Defaults to the
- * calibration/record approval; the eval ledger passes its own limits and keeps
- * its own file, so the two budgets never mix.
+ * pass the approved amount. A day is the EST calendar day: the quota is
+ * assumed to reset at midnight EST (05:00 UTC). Defaults to the
+ * calibration/record approval; the eval ledger passes its own limits and
+ * keeps its own file, so the two budgets never mix.
  */
 export class PccLedger {
   constructor(
@@ -150,7 +165,7 @@ export class PccLedger {
 
   remaining(): number {
     const sent = this.sent();
-    const today = sent.filter((time) => this.now() - time < DAY_MS).length;
+    const today = this.sentToday(sent).length;
     const total = this.limits.total ?? Number.POSITIVE_INFINITY;
     return Math.max(0, Math.min(this.limits.perDay - today, total - sent.length));
   }
@@ -160,25 +175,24 @@ export class PccLedger {
     return this.sent().length;
   }
 
-  /** When the full rolling 24-hour allowance of prompts is free again. */
+  /** When the day's full allowance of prompts is free again: the next midnight EST. */
   fullDayAt(): Date {
-    const last = this.sent().at(-1);
-    return new Date(last === undefined ? this.now() : Math.max(this.now(), last + DAY_MS));
+    return new Date(quotaNextReset(this.now()));
   }
 
-  /** Requests in the rolling 24h window, approved and stretch alike. */
-  usedInWindow(): number {
-    return this.sent().filter((time) => this.now() - time < DAY_MS).length;
+  /** Requests sent today (since midnight EST), approved and stretch alike. */
+  usedToday(): number {
+    return this.sentToday(this.sent()).length;
   }
 
   /**
    * A stretch send: past the approved budget, still on the same ledger so the
-   * window count stays honest for every agent. Returns the new window count.
+   * day's count stays honest for every agent. Returns the new count for today.
    */
   recordStretch(): number {
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
     appendFileSync(this.path, `${new Date(this.now()).toISOString()}\n`, { mode: 0o600 });
-    return this.usedInWindow();
+    return this.usedToday();
   }
 
   /** Written before the prompt is sent: a crash must not make it free. */
@@ -197,6 +211,11 @@ export class PccLedger {
       if (Number.isNaN(time)) throw new Error(`Unreadable PCC ledger: ${this.path}`);
       return time;
     });
+  }
+
+  private sentToday(sent: number[]): number[] {
+    const start = quotaDayStart(this.now());
+    return sent.filter((time) => time >= start);
   }
 }
 
