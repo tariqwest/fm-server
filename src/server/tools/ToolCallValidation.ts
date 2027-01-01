@@ -108,5 +108,22 @@ function matchesType(value: unknown, expected: string): boolean {
 }
 
 function isJsonEqual(left: unknown, right: unknown): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
+  if (left === right) return true;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return (
+      Array.isArray(left) &&
+      Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((value, index) => isJsonEqual(value, right[index]))
+    );
+  }
+  if (!left || typeof left !== "object" || !right || typeof right !== "object") return false;
+  const leftEntries = Object.entries(left);
+  const rightObject = right as Record<string, unknown>;
+  return (
+    leftEntries.length === Object.keys(rightObject).length &&
+    leftEntries.every(
+      ([key, value]) => Object.hasOwn(rightObject, key) && isJsonEqual(value, rightObject[key]),
+    )
+  );
 }
