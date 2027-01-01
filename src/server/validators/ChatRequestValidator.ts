@@ -5,6 +5,12 @@
 // ============================================================================
 
 import { ModelBackend } from "../backend/ModelBackend.js";
+import {
+  type ImageInputFailure,
+  imageInputEvent,
+  imageInputMessage,
+  inspectImageInput,
+} from "../chat/ImageInput.js";
 import type { ChatCompletionRequest } from "../openai/index.js";
 
 export type ChatRequestValidationFailure =
@@ -12,6 +18,7 @@ export type ChatRequestValidationFailure =
   | { kind: "unsupportedParameter"; name: UnsupportedChatParameter }
   | { kind: "invalidLastRole" }
   | { kind: "imageContent" }
+  | { kind: "invalidImage"; failure: ImageInputFailure }
   | { kind: "invalidParameterValue"; detail: string }
   | { kind: "invalidModel"; model: string };
 
@@ -21,6 +28,13 @@ export type UnsupportedChatParameter =
   | "stop"
   | "presence_penalty"
   | "frequency_penalty";
+
+export interface ChatRequestValidationOptions {
+  /** Route `system` through the on-device SDK, where image input is unsupported. */
+  useSdkForSystem?: boolean;
+}
+
+const REASONING_EFFORT_VALUES = new Set(["low", "medium", "high"]);
 
 export const ChatRequestValidator = {
   /**
@@ -37,7 +51,10 @@ export const ChatRequestValidator = {
    */
   acceptedModelIDs: new Set<string>(["system", "pcc", "auto"]),
 
-  validate(request: ChatCompletionRequest): ChatRequestValidationFailure | null {
+  validate(
+    request: ChatCompletionRequest,
+    options: ChatRequestValidationOptions = {},
+  ): ChatRequestValidationFailure | null {
     if (request.messages.length === 0) {
       return { kind: "emptyMessages" };
     }
@@ -81,13 +98,30 @@ export const ChatRequestValidator = {
       return { kind: "unsupportedParameter", name: "frequency_penalty" };
     }
 
+    if (
+      request.reasoning_effort != null &&
+      !REASONING_EFFORT_VALUES.has(request.reasoning_effort as string)
+    ) {
+      return {
+        kind: "invalidParameterValue",
+        detail: "Parameter 'reasoning_effort' must be 'low', 'medium', or 'high'.",
+      };
+    }
+
     const last = request.messages.at(-1);
     if (!last || (last.role !== "user" && last.role !== "tool")) {
       return { kind: "invalidLastRole" };
     }
 
-    if (containsImageContent(request)) {
-      return { kind: "imageContent" };
+    const image = inspectImageInput(request);
+    if (image.failure) {
+      return { kind: "invalidImage", failure: image.failure };
+    }
+    if (image.image !== undefined) {
+      const route = ModelBackend.resolveRoute(request.model, options.useSdkForSystem);
+      if (route.backend === "onDevice") {
+        return { kind: "imageContent" };
+      }
     }
 
     return null;
@@ -102,7 +136,9 @@ export const ChatRequestValidator = {
       case "invalidLastRole":
         return "Last message must have role 'user' or 'tool'";
       case "imageContent":
-        return "Image content is not supported by the configured inference backend";
+        return "Image content (image_url) is not supported by the on-device SDK route. Use the fm-serve backend or disable useSdkForSystem.";
+      case "invalidImage":
+        return imageInputMessage(f.failure);
       case "invalidParameterValue":
         return f.detail;
       case "invalidModel":
@@ -123,7 +159,9 @@ export const ChatRequestValidator = {
       case "invalidLastRole":
         return "validation failed: last role != user/tool";
       case "imageContent":
-        return "rejected: image content";
+        return "rejected: image content on on-device SDK route";
+      case "invalidImage":
+        return imageInputEvent(f.failure);
       case "invalidParameterValue":
         return `validation failed: ${f.detail}`;
       case "invalidModel":
@@ -145,15 +183,4 @@ function unsupportedParameterMessage(name: UnsupportedChatParameter): string {
     case "frequency_penalty":
       return "Parameter 'frequency_penalty' is not supported by Apple's on-device model.";
   }
-}
-
-function containsImageContent(request: ChatCompletionRequest): boolean {
-  for (const message of request.messages) {
-    if (Array.isArray(message.content)) {
-      for (const part of message.content) {
-        if (part.type === "image_url") return true;
-      }
-    }
-  }
-  return false;
 }

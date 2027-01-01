@@ -8,6 +8,7 @@ import { type Context, Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { AUTO_MODEL_ID, ModelBackend, type ModelID } from "./backend/ModelBackend.js";
 import { FinishReason, FinishReasonResolver } from "./chat/FinishReasonResolver.js";
+import { inspectImageInput } from "./chat/ImageInput.js";
 import { ToolResolution } from "./chat/ToolResolution.js";
 import { translateMessagesForFm } from "./context/backend-adapter.js";
 import {
@@ -31,6 +32,7 @@ import { ContextStore } from "./context/store.js";
 import { CachedTokenizer } from "./context/tokenizer.js";
 import { type VirtualizedContext, VirtualizedRunner } from "./context/virtualized-runner.js";
 import { AfmError } from "./errors/AfmError.js";
+import { normalizeResponseFormat } from "./fm-serve/response-format.js";
 import type { McpStdioClient } from "./mcp/McpClient.js";
 import {
   ChatCompletionRequest,
@@ -55,7 +57,7 @@ import {
 import type { InferenceService } from "./sdk/InferenceService.js";
 import { prepareBudgetedContext } from "./session/ContextBudget.js";
 import { type PromptCompressionMode, compressMessages } from "./session/PromptCompressor.js";
-import { type CollectedReply, Session } from "./session/Session.js";
+import { type CollectedReply, Session, type SessionOptions } from "./session/Session.js";
 import { JSONFenceStripper } from "./tools/JSONFenceStripper.js";
 import { type ParsedToolCall, ToolCallHandler } from "./tools/ToolCallHandler.js";
 import { ChatRequestValidator } from "./validators/ChatRequestValidator.js";
@@ -162,6 +164,7 @@ export function createApp(config: AppConfig): Hono {
       "response_format",
     ];
     const fmServeParams = [...sdkParams, "top_p"];
+    const pccParams = [...fmServeParams, "reasoning_effort"];
     const unsupported = ["logprobs", "n", "stop", "presence_penalty", "frequency_penalty"];
     const windowConfig = {
       contextWindow: config.contextWindow,
@@ -184,6 +187,9 @@ export function createApp(config: AppConfig): Hono {
           notes:
             "Apple Foundation Models system model. Routed to fm-serve-anywhere model 'system' " +
             "through the fm-serve backend by default, or on-device via javascript-apple-fm-sdk when useSdkForSystem is enabled. " +
+            "Single-image input (image_url content) is supported only on fm-serve routes. " +
+            "reasoning_effort is accepted but ignored for 'system' (it applies to 'pcc' only). " +
+            "response_format is forwarded natively on fm-serve routes. " +
             "Unsupported parameters are rejected with 400 when present (except n=1 and logprobs=false).",
         },
         {
@@ -192,11 +198,13 @@ export function createApp(config: AppConfig): Hono {
           created: 1719792000,
           owned_by: "apple",
           context_window: pccContextWindow,
-          supported_parameters: fmServeParams,
+          supported_parameters: pccParams,
           unsupported_parameters: unsupported,
           notes:
             "The `pcc` model on the fm-serve backend, invoked via fm-serve-anywhere and Apple's fm CLI. " +
-            "Runs inference on Apple's Private Cloud Compute infrastructure.",
+            "Runs inference on Apple's Private Cloud Compute infrastructure. " +
+            "Supports reasoning_effort ('low', 'medium', or 'high'), single-image input (image_url content), " +
+            "and native structured-output response_format.",
         },
         {
           id: AUTO_MODEL_ID,
@@ -204,11 +212,13 @@ export function createApp(config: AppConfig): Hono {
           created: 1719792000,
           owned_by: "apple",
           context_window: pccContextWindow,
-          supported_parameters: fmServeParams,
+          supported_parameters: pccParams,
           unsupported_parameters: unsupported,
           notes:
             "Pseudo-model: `system` with escalation to `pcc`. Requests use the virtualize context strategy, " +
-            "start on `system`, and may spend PCC quota. Completions report the model that answered.",
+            "start on `system`, and may spend PCC quota. Completions report the model that answered. " +
+            "reasoning_effort applies only when `pcc` answers; single-image input (image_url content) " +
+            "and native response_format are forwarded on fm-serve routes.",
         },
       ],
     });
@@ -278,7 +288,9 @@ export function createApp(config: AppConfig): Hono {
     }
     const request = parsed.data;
 
-    const failure = ChatRequestValidator.validate(request);
+    const failure = ChatRequestValidator.validate(request, {
+      useSdkForSystem: config.useSdkForSystem,
+    });
     if (failure) {
       debug(ChatRequestValidator.event(failure));
       return c.json(
@@ -296,6 +308,8 @@ export function createApp(config: AppConfig): Hono {
     const autoRoute = ModelBackend.isAuto(request.model) || request.x_route === "auto";
     // Automatic routing virtualizes, which needs fm-serve even for `system`.
     const backend = autoRoute ? "fmServe" : route.backend;
+    // Validation already rejected invalid/multiple/on-device image inputs.
+    const image = inspectImageInput(request).image;
     for (const [name, value] of [
       ["x_context_output_reserve", request.x_context_output_reserve],
       ["x_context_max_turns", request.x_context_max_turns],
@@ -392,7 +406,7 @@ export function createApp(config: AppConfig): Hono {
         const translated = translateMessagesForFm(messages);
         return {
           prompt: translated.prompt,
-          instructions: virtualizedInstructions(request, translated.instructions, tools),
+          instructions: virtualizedInstructions(translated.instructions, tools),
         };
       };
       // `system` calls retrieval whenever it is offered, even for text it already
@@ -435,6 +449,7 @@ export function createApp(config: AppConfig): Hono {
           startModel: route.model,
           tools: effectiveTools ?? [],
           mcpClients: resolved.injected ? config.mcpClients : undefined,
+          image,
         });
       }
       let contextTokens: number;
@@ -489,7 +504,9 @@ export function createApp(config: AppConfig): Hono {
           messages: compressed.messages,
           tools: effectiveTools,
           injectToolInstructions: effectiveTools != null && effectiveTools.length > 0,
-          responseFormat: request.response_format,
+          // fm-serve forwards response_format natively; only the on-device SDK
+          // route still prompt-engineers the schema into its instructions.
+          responseFormat: backend === "onDevice" ? request.response_format : undefined,
           contextWindow,
           outputReserve,
           maxRecentTurns: request.x_context_max_turns ?? config.contextMaxRecentTurns,
@@ -549,14 +566,17 @@ export function createApp(config: AppConfig): Hono {
       request.response_format?.type === "json_schema";
     const cleanContent = (raw: string): string => (wantsJson ? JSONFenceStripper.strip(raw) : raw);
 
-    const generation = {
-      temperature: request.temperature,
-      // The reserve is the reply's room in the window. fm-serve-anywhere 2.1
-      // forwards a set maxTokens as the model's output limit.
-      maxTokens: request.max_tokens ?? outputLimit,
-      topP: request.top_p,
-      seed: request.seed,
-    };
+    const generation: SessionOptions =
+      backend === "fmServe"
+        ? fmServeGeneration(request, route.model, request.max_tokens ?? outputLimit, image)
+        : {
+            temperature: request.temperature,
+            // The reserve is the reply's room in the window. `fm-serve-anywhere`
+            // forwards a set maxTokens as the model's output limit.
+            maxTokens: request.max_tokens ?? outputLimit,
+            topP: request.top_p,
+            seed: request.seed,
+          };
 
     /**
      * Resolve hidden hops, and MCP calls when the server injected those tools.
@@ -933,16 +953,13 @@ export function createApp(config: AppConfig): Hono {
       startModel: ModelID;
       tools: OpenAITool[];
       mcpClients: McpStdioClient[] | undefined;
+      image?: string;
     },
   ): Promise<Response> {
     const { request, virtual, rendered } = turn;
     const signal = c.req.raw.signal;
-    const generation = {
-      temperature: request.temperature,
-      maxTokens: request.max_tokens,
-      topP: request.top_p,
-      seed: request.seed,
-    };
+    const generationFor = (model: ModelID, maxTokens: number | undefined, responseFormat = true) =>
+      fmServeGeneration(request, model, maxTokens, turn.image, { responseFormat });
     const clientSystem = request.messages
       .filter((message) => message.role === "system")
       .map((message) => messageText(message))
@@ -954,11 +971,16 @@ export function createApp(config: AppConfig): Hono {
       prompt: string,
       instructions: string | undefined,
       maxTokens: number | undefined,
+      responseFormat = true,
     ) => {
       lastModel = model;
       const session = Session.open(config.inference, "fmServe", instructions, model);
       try {
-        return await session.respond(prompt, { ...generation, maxTokens }, signal);
+        return await session.respond(
+          prompt,
+          generationFor(model, maxTokens, responseFormat),
+          signal,
+        );
       } finally {
         await session.close();
       }
@@ -970,7 +992,7 @@ export function createApp(config: AppConfig): Hono {
       instructions: rendered.instructions,
       finalInstructions: rendered.finalInstructions,
       prompt: rendered.prompt,
-      answerInstructions: virtualizedInstructions(request, clientSystem, virtual.tools),
+      answerInstructions: virtualizedInstructions(clientSystem, virtual.tools),
       tools: turn.tools,
       multiFile: isMultiFileTurn(request.messages),
       tiers: { system: routeTier("system", request), pcc: routeTier("pcc", request) },
@@ -986,7 +1008,7 @@ export function createApp(config: AppConfig): Hono {
             infer(model, prompt, instructions, request.max_tokens ?? retryTokens ?? maxTokens),
           request.max_tokens,
         ),
-      inferNotes: (prompt, instructions) => infer("system", prompt, instructions, undefined),
+      inferNotes: (prompt, instructions) => infer("system", prompt, instructions, undefined, false),
       signal,
       debug,
     };
@@ -1150,17 +1172,35 @@ function refusalChunks(refusal: string) {
   ];
 }
 
-/** Add tool schemas and the response format once, after all context. */
-function virtualizedInstructions(
+/** Build fm-serve session options, omitting undefined and gating reasoning to PCC. */
+function fmServeGeneration(
   request: ChatCompletionRequest,
+  model: ModelID,
+  maxTokens: number | undefined,
+  image: string | undefined,
+  options: { responseFormat?: boolean } = {},
+): SessionOptions {
+  const responseFormat =
+    options.responseFormat === false ? undefined : normalizeResponseFormat(request.response_format);
+  return {
+    temperature: request.temperature,
+    maxTokens,
+    topP: request.top_p,
+    seed: request.seed,
+    ...(model === "pcc" && request.reasoning_effort !== undefined
+      ? { reasoningEffort: request.reasoning_effort }
+      : {}),
+    ...(responseFormat ? { responseFormat } : {}),
+    ...(image !== undefined ? { image } : {}),
+  };
+}
+
+/** Add tool schemas once, after all context (response_format is native on fm-serve). */
+function virtualizedInstructions(
   context: string | undefined,
   tools: OpenAITool[],
 ): string | undefined {
-  return (
-    [context, toolInstructions(tools), responseFormatInstructions(request)]
-      .filter(Boolean)
-      .join("\n\n") || undefined
-  );
+  return [context, toolInstructions(tools)].filter(Boolean).join("\n\n") || undefined;
 }
 
 function toolInstructions(tools: OpenAITool[]): string {
@@ -1175,14 +1215,6 @@ function toolInstructions(tools: OpenAITool[]): string {
       })),
     ),
   ].join("\n\n");
-}
-
-function responseFormatInstructions(request: ChatCompletionRequest): string {
-  if (request.response_format?.type === "json_object")
-    return "Respond with valid JSON only, without markdown fences.";
-  if (request.response_format?.type === "json_schema")
-    return `Respond with JSON matching this schema: ${JSON.stringify(request.response_format.json_schema.schema)}`;
-  return "";
 }
 
 export function closeAppContext(app: Hono): void {

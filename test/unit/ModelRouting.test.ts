@@ -132,6 +132,44 @@ describe("fm-serve model routing", () => {
         image: "data:image/png;base64,AA==",
       });
     }
+
+    calls.length = 0;
+    await service.respond("system", undefined, "system", options);
+    expect(calls[0]).not.toHaveProperty("reasoningEffort");
+    expect(calls[0]).toMatchObject({
+      responseFormat: options?.responseFormat,
+      image: "data:image/png;base64,AA==",
+    });
+  });
+
+  it("omits text response_format and normalizes json_schema for fm-serve-anywhere", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const service = createFmServeInferenceService({
+      respond: ((_prompt: string, options: Record<string, unknown>) => {
+        calls.push(options);
+        return Promise.resolve({
+          text: "ok",
+          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        });
+      }) as unknown as FmServeInferenceClient["respond"],
+      countTokens: (async () => ({ count: 1 })) as unknown as FmServeInferenceClient["countTokens"],
+    });
+    const optionsWith = (responseFormat: Parameters<typeof service.respond>[3]) =>
+      service.respond("hello", undefined, "pcc", responseFormat);
+
+    await optionsWith({ responseFormat: { type: "text" } });
+    expect(calls[0]).not.toHaveProperty("responseFormat");
+
+    await optionsWith({ responseFormat: { type: "json_object" } });
+    expect(calls[1]?.responseFormat).toEqual({ type: "json_object" });
+
+    await optionsWith({
+      responseFormat: { type: "json_schema", json_schema: { name: "answer" } },
+    });
+    expect(calls[2]?.responseFormat).toEqual({
+      type: "json_schema",
+      json_schema: { name: "answer", schema: {} },
+    });
   });
 
   it("ends an on-device stream with length when it overflows after some text", async () => {

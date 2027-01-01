@@ -23,6 +23,12 @@ export interface SessionOptions {
   /** Applied by fm-serve only; the on-device SDK route ignores it. */
   topP?: number;
   seed?: number;
+  /** PCC-only reasoning control; fm-serve omits it for `system`. */
+  reasoningEffort?: "low" | "medium" | "high";
+  /** Native structured-output format for fm-serve routes. */
+  responseFormat?: import("../openai/index.js").ResponseFormat;
+  /** Opaque image input for fm-serve routes. */
+  image?: string;
 }
 
 export type SessionRespondResult = InferenceRespondResult;

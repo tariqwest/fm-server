@@ -15,8 +15,8 @@ const TextContentPart = z.object({
 
 const ImageContentPart = z.object({
   type: z.literal("image_url"),
-  // fm-server rejects image content with a 400 (the on-device model is text-only),
-  // but we accept the shape so the validator can give a clear error.
+  // fm-serve routes forward one opaque image string to fm-serve-anywhere as `image`;
+  // the on-device SDK route rejects image content with a 400.
   image_url: z.object({ url: z.string() }).passthrough(),
 });
 
@@ -112,6 +112,11 @@ export const ResponseFormat = z.union([
 ]);
 export type ResponseFormat = z.infer<typeof ResponseFormat>;
 
+// MARK: - Reasoning effort (PCC-only; ignored for `system`)
+
+export const ReasoningEffort = z.enum(["low", "medium", "high"]);
+export type ReasoningEffort = z.infer<typeof ReasoningEffort>;
+
 // MARK: - Stream options
 
 export const StreamOptions = z.object({
@@ -133,6 +138,8 @@ export const ChatCompletionRequest = z.object({
   tools: z.array(OpenAITool).optional(),
   tool_choice: ToolChoice.optional(),
   response_format: ResponseFormat.optional(),
+  /** PCC reasoning control: low/medium/high. Ignored for `system`. */
+  reasoning_effort: ReasoningEffort.optional(),
   logprobs: z.boolean().optional(),
   n: z.number().int().optional(),
   stop: z.unknown().optional(),

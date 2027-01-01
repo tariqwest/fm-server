@@ -8,7 +8,6 @@
 import * as fmServeAnywhere from "fm-serve-anywhere";
 import type {
   FmModel,
-  GenerationOptions,
   TokenUsage,
   countTokens as fmCountTokens,
   respond as fmRespond,
@@ -20,6 +19,7 @@ import type {
   InferenceStreamEvent,
   InferenceUsage,
 } from "../sdk/InferenceService.js";
+import { type FmServeResponseFormat, normalizeResponseFormat } from "./response-format.js";
 
 export interface FmServeRespondOptions {
   temperature?: number;
@@ -45,18 +45,37 @@ const liveClient: FmServeInferenceClient = {
     fmServeAnywhere.countTokens(...args)) as typeof fmCountTokens,
 };
 
+type FmServeGenerationOptions = {
+  maxCompletionTokens?: number;
+  temperature?: number;
+  topP?: number;
+  seed?: number;
+  reasoningEffort?: "low" | "medium" | "high";
+  responseFormat?: FmServeResponseFormat;
+  image?: string;
+};
+
+/**
+ * Build the options passed to fm-serve-anywhere. Unset options are omitted entirely so
+ * undefined keys never leak into mocks or SDK calls.
+ */
 function generationOptions(
   options: FmServeRespondOptions | undefined,
-): GenerationOptions & Pick<FmServeRespondOptions, "reasoningEffort" | "responseFormat" | "image"> {
-  return {
-    maxCompletionTokens: options?.maxTokens,
-    temperature: options?.temperature,
-    topP: options?.topP,
-    seed: options?.seed,
-    reasoningEffort: options?.reasoningEffort,
-    responseFormat: options?.responseFormat,
-    image: options?.image,
-  };
+  model: FmModel,
+): FmServeGenerationOptions {
+  const result: FmServeGenerationOptions = {};
+  if (options?.maxTokens !== undefined) result.maxCompletionTokens = options.maxTokens;
+  if (options?.temperature !== undefined) result.temperature = options.temperature;
+  if (options?.topP !== undefined) result.topP = options.topP;
+  if (options?.seed !== undefined) result.seed = options.seed;
+  // PCC-only: fm-serve-anywhere also omits reasoning_effort for system, and we mirror it here.
+  if (model === "pcc" && options?.reasoningEffort !== undefined) {
+    result.reasoningEffort = options.reasoningEffort;
+  }
+  const responseFormat = normalizeResponseFormat(options?.responseFormat);
+  if (responseFormat) result.responseFormat = responseFormat;
+  if (options?.image !== undefined) result.image = options.image;
+  return result;
 }
 
 export function createFmServeInferenceService(client: FmServeInferenceClient = liveClient) {
@@ -111,7 +130,7 @@ export function createFmServeInferenceService(client: FmServeInferenceClient = l
         model,
         instructions,
         stream: false,
-        ...generationOptions(options),
+        ...generationOptions(options, model),
         ...(signal ? { signal } : {}),
       });
 
@@ -135,7 +154,7 @@ export function createFmServeInferenceService(client: FmServeInferenceClient = l
         instructions,
         stream: true,
         includeUsage: true,
-        ...generationOptions(options),
+        ...generationOptions(options, model),
         ...(signal ? { signal } : {}),
       });
 

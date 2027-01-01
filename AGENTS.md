@@ -113,7 +113,7 @@ import {
 | Package | Spec |
 |---------|------|
 | `javascript-apple-fm-sdk` | `https://github.com/tariqwest/javascript-apple-fm-sdk/releases/download/v0.1.0/javascript-apple-fm-sdk-0.1.0.tgz` |
-| `fm-serve-anywhere` | `https://github.com/tariqwest/fm-serve-anywhere/releases/download/v2.0.0/fm-serve-anywhere-2.0.0.tgz` |
+| `fm-serve-anywhere` | `https://github.com/tariqwest/fm-serve-anywhere/releases/download/v2.2.0/fm-serve-anywhere-2.2.0.tgz` |
 
 Release packaging vendors from `node_modules` (or optional path overrides).
 

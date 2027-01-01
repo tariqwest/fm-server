@@ -109,7 +109,11 @@ curl http://127.0.0.1:11434/v1/chat/completions \
   }'
 ```
 
-Set `"stream": true` for server-sent event responses. Supported request options include `temperature`, `max_tokens`, `top_p` (`fm-serve` only), `seed`, `stream_options`, `tools`, `tool_choice`, and `response_format` (`json_object` or `json_schema`). Unsupported options and model IDs are rejected with `400`.
+Set `"stream": true` for server-sent event responses. Supported request options include `temperature`, `max_tokens`, `top_p` (`fm-serve` only), `seed`, `stream_options`, `tools`, `tool_choice`, `response_format` (`json_object` or `json_schema`), and `reasoning_effort` (`low`, `medium`, or `high`). Unsupported options and model IDs are rejected with `400`.
+
+`reasoning_effort` matches `fm-serve-anywhere`: it is forwarded to `pcc` requests and omitted/ignored for `system` (including automatic routing's `system` attempts; an escalation to `pcc` sends it). Invalid values are rejected with `400`. On `fm-serve` routes, `response_format` is forwarded natively and normalized for compatibility (`text` is omitted, and a `json_schema` without an object schema gets `{}`) while `fm-serve-anywhere` sanitizes unsupported schema keywords; the on-device SDK route keeps its prompt-engineered formatting instructions.
+
+Image input uses OpenAI `image_url` content parts. A request may include at most one image, with a non-empty `image_url.url` (the string is forwarded to `fm-serve-anywhere` as its opaque `image` option; it may be a data URI, URL, or path). Image input is supported on `fm-serve` routes, including `auto`, and is rejected with `400` on the on-device SDK route. Non-image requests keep the existing text-only behavior.
 
 When a streamed reply fills the context window partway through, it ends with `finish_reason: "length"` and keeps the partial text. If the window overflows before any text, or the request is not streamed, the response is a `context_length_exceeded` error. Automatic routing (`auto`) tries another route on overflow instead. On `fm-serve`, `max_tokens` is a hard limit. It does not apply to hidden steps such as map-reduce notes, and a hidden retrieval call that it would cut off gets more room.
 
