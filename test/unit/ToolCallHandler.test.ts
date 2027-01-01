@@ -150,6 +150,7 @@ describe("prompted tool call normalization (recorded PCC write loop)", () => {
           properties: {
             mode: { type: "string", enum: ["read", "write"] },
             selection: { type: "object", enum: [{ a: 1, b: 2 }] },
+            sequence: { type: "array", enum: [[1, 2]] },
             options: {
               type: "object",
               required: ["enabled"],
@@ -168,6 +169,7 @@ describe("prompted tool call normalization (recorded PCC write loop)", () => {
         argumentsString: JSON.stringify({
           mode: "read",
           selection: { b: 2, a: 1 },
+          sequence: [1, 2],
           options: { enabled: true },
           paths: ["a.ts"],
         }),
@@ -176,16 +178,42 @@ describe("prompted tool call normalization (recorded PCC write loop)", () => {
     expect(invalidToolCallReason("", valid, [structuredTool])).toBeNull();
 
     const invalidCases = [
-      { mode: "delete", selection: { a: 1, b: 2 }, options: { enabled: true }, paths: ["a.ts"] },
-      { mode: "read", selection: { a: 1, b: 2 }, options: {}, paths: ["a.ts"] },
+      {
+        mode: "delete",
+        selection: { a: 1, b: 2 },
+        sequence: [1, 2],
+        options: { enabled: true },
+        paths: ["a.ts"],
+      },
+      { mode: "read", selection: { a: 1, b: 2 }, sequence: [1, 2], options: {}, paths: ["a.ts"] },
       {
         mode: "read",
         selection: { a: 1, b: 2 },
+        sequence: [1, 2],
         options: { enabled: "yes" },
         paths: ["a.ts"],
       },
-      { mode: "read", selection: { a: 1, b: 2 }, options: { enabled: true }, paths: [1] },
-      { mode: "read", selection: { a: 1, b: 3 }, options: { enabled: true }, paths: ["a.ts"] },
+      {
+        mode: "read",
+        selection: { a: 1, b: 2 },
+        sequence: [1, 2],
+        options: { enabled: true },
+        paths: [1],
+      },
+      {
+        mode: "read",
+        selection: { a: 1, b: 2 },
+        sequence: [2, 1],
+        options: { enabled: true },
+        paths: ["a.ts"],
+      },
+      {
+        mode: "read",
+        selection: { a: 1, b: 3 },
+        sequence: [1, 2],
+        options: { enabled: true },
+        paths: ["a.ts"],
+      },
     ];
     for (const args of invalidCases) {
       const calls = [{ id: "invalid", name: "structured", argumentsString: JSON.stringify(args) }];
