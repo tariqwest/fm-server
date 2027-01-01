@@ -14,6 +14,7 @@ import type {
   respond as fmRespond,
 } from "fm-serve-anywhere";
 import { FinishReason, FinishReasonResolver } from "../chat/FinishReasonResolver.js";
+import type { ResponseFormat } from "../openai/index.js";
 import type {
   InferenceRespondResult,
   InferenceStreamEvent,
@@ -25,6 +26,9 @@ export interface FmServeRespondOptions {
   maxTokens?: number;
   topP?: number;
   seed?: number;
+  reasoningEffort?: "low" | "medium" | "high";
+  responseFormat?: ResponseFormat;
+  image?: string;
 }
 
 export interface FmServeInferenceClient {
@@ -41,12 +45,17 @@ const liveClient: FmServeInferenceClient = {
     fmServeAnywhere.countTokens(...args)) as typeof fmCountTokens,
 };
 
-function generationOptions(options: FmServeRespondOptions | undefined): GenerationOptions {
+function generationOptions(
+  options: FmServeRespondOptions | undefined,
+): GenerationOptions & Pick<FmServeRespondOptions, "reasoningEffort" | "responseFormat" | "image"> {
   return {
     maxCompletionTokens: options?.maxTokens,
     temperature: options?.temperature,
     topP: options?.topP,
     seed: options?.seed,
+    reasoningEffort: options?.reasoningEffort,
+    responseFormat: options?.responseFormat,
+    image: options?.image,
   };
 }
 

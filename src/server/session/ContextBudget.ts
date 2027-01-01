@@ -13,6 +13,7 @@ export interface ContextBudgetOptions {
   contextWindow: number;
   outputReserve: number;
   maxRecentTurns?: number;
+  currentQuery?: string;
   strategy: ContextStrategy;
   countTokens?: (prompt: string, instructions?: string) => Promise<number>;
 }
@@ -85,7 +86,9 @@ export async function prepareBudgetedContext(
   const system = messages.filter((m) => m.role === "system");
   messages = [...system, ...retained, trailing];
 
-  let summary = dropped.length ? compactHistory(dropped) : undefined;
+  const currentQuery =
+    options.currentQuery ?? messageText(trailing) ?? undefined;
+  let summary = dropped.length ? compactHistory(dropped, currentQuery) : undefined;
   // Keep the most recent turns first; only summarize older turns if those fit.
   prepared = all();
   tokens = await count(prepared.finalPrompt, prepared.instructions);
@@ -114,20 +117,52 @@ export async function prepareBudgetedContext(
   };
 }
 
-function compactHistory(messages: OpenAIMessage[]): string {
-  const lines = messages.flatMap((message) => {
-    const text = messageText(message);
-    if (text) return [`${message.role}: ${text}`];
-    if (message.role === "assistant" && message.tool_calls?.length) {
-      return [
-        `assistant called: ${message.tool_calls.map((call) => call.function.name).join(", ")}`,
-      ];
+function compactHistory(messages: OpenAIMessage[], currentQuery?: string): string {
+  const turns: OpenAIMessage[][] = [];
+  for (const message of messages) {
+    if (message.role === "user" || turns.length === 0) turns.push([]);
+    turns.at(-1)?.push(message);
+  }
+
+  const queryTerms = (currentQuery?.match(/[\p{L}\p{N}_-]+/gu) ?? []).map((term) =>
+    term.toLowerCase(),
+  );
+  const rankedTurns = turns
+    .map((turn, index) => {
+      const text = turn.map((message) => messageText(message) ?? "").join(" ").toLowerCase();
+      const relevance = queryTerms.reduce((score, term) => score + (text.includes(term) ? 1 : 0), 0);
+      return { turn, index, relevance };
+    })
+    .sort((left, right) => right.relevance - left.relevance || right.index - left.index);
+
+  const artifactLines: string[] = [];
+  const ordinaryLines: string[] = [];
+  for (const { turn } of rankedTurns) {
+    for (const message of turn) {
+      const text = messageText(message);
+      if (text) {
+        const artifacts = [...text.matchAll(/artifact\s+([a-f0-9]{64})/giu)].map((match) => match[1]);
+        if (artifacts.length) {
+          for (const id of artifacts) {
+            const pointer = `Earlier context is stored as artifact ${id}`;
+            if (!artifactLines.includes(pointer)) artifactLines.push(pointer);
+          }
+        } else {
+          ordinaryLines.push(`${message.role}: ${text}`);
+        }
+      } else if (message.role === "assistant" && message.tool_calls?.length) {
+        ordinaryLines.push(
+          `assistant called: ${message.tool_calls.map((call) => call.function.name).join(", ")}`,
+        );
+      }
     }
-    return [];
-  });
-  let summary = lines.join("\n").replace(/\s+/g, " ").trim();
-  if (summary.length > SUMMARY_MAX_CHARS) summary = `${summary.slice(0, SUMMARY_MAX_CHARS - 1)}…`;
-  return summary;
+  }
+
+  const pointers = artifactLines.join("\n");
+  const remaining = Math.max(0, SUMMARY_MAX_CHARS - pointers.length - (pointers ? 1 : 0));
+  let ordinary = ordinaryLines.join("\n").replace(/\s+/gu, " ").trim();
+  if (ordinary.length > remaining) ordinary = `${ordinary.slice(0, Math.max(0, remaining - 1))}…`;
+  return [pointers, ordinary].filter(Boolean).join("\n");
 }
 
 function budgetError(tokens: number, capacity: number): Error {

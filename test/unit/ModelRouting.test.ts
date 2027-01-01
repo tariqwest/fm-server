@@ -93,6 +93,47 @@ describe("fm-serve model routing", () => {
     expect(counted).toBe(0);
   });
 
+  it("forwards reasoning effort, response format, and image for buffered and streaming requests", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const usage = { promptTokens: 2, completionTokens: 1, totalTokens: 3 };
+    const service = createFmServeInferenceService({
+      respond: ((_prompt: string, options: Record<string, unknown>) => {
+        calls.push(options);
+        if (options.stream) {
+          return (async function* () {
+            yield { text: "ok", usage, finishReason: "stop" };
+          })();
+        }
+        return Promise.resolve({ text: "ok", usage, finishReason: "stop" });
+      }) as unknown as FmServeInferenceClient["respond"],
+      countTokens: (async () => ({ count: 1 })) as unknown as FmServeInferenceClient["countTokens"],
+    });
+    const options = {
+      maxTokens: 9,
+      reasoningEffort: "high" as const,
+      responseFormat: {
+        type: "json_schema" as const,
+        json_schema: { name: "answer", schema: { type: "object" } },
+      },
+      image: "data:image/png;base64,AA==",
+    } as Parameters<typeof service.respond>[3];
+
+    await service.respond("buffered", undefined, "pcc", options);
+    for await (const _event of service.stream("streamed", undefined, "pcc", options)) {
+      // Drain the stream.
+    }
+
+    expect(calls).toHaveLength(2);
+    for (const call of calls) {
+      expect(call).toMatchObject({
+        maxCompletionTokens: 9,
+        reasoningEffort: "high",
+        responseFormat: options?.responseFormat,
+        image: "data:image/png;base64,AA==",
+      });
+    }
+  });
+
   it("ends an on-device stream with length when it overflows after some text", async () => {
     const usage = { promptTokens: 3, completionTokens: 1, totalTokens: 4 };
     const open = (text: string) =>
