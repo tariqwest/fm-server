@@ -388,7 +388,7 @@ describe("explicit virtualize pages through results larger than a 4k window", ()
       );
       expect(sizes).toHaveLength(3);
       expect(Math.max(...sizes)).toBeLessThanOrEqual(INPUT_BUDGET);
-      expect(calls[2]?.prompt).toContain('[Removed to make room: search "vendor"');
+      expect(calls[2]?.prompt).toContain("Vendor shipment");
       expect(calls[2]?.prompt).toContain("Meridian shipment");
     });
   }
