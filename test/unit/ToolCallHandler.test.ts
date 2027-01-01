@@ -140,7 +140,52 @@ describe("prompted tool call normalization (recorded PCC write loop)", () => {
     ).toContain("missing 'path'");
   });
 
-  test("schema validation accepts normalized calls and still reports real errors", () => {
+  test("rejects enum and nested object or array item violations", () => {
+    const structuredTool: OpenAITool = {
+      type: "function",
+      function: {
+        name: "structured",
+        parameters: {
+          type: "object",
+          properties: {
+            mode: { type: "string", enum: ["read", "write"] },
+            options: {
+              type: "object",
+              required: ["enabled"],
+              properties: { enabled: { type: "boolean" } },
+            },
+            paths: { type: "array", items: { type: "string" } },
+          },
+          required: ["mode", "options", "paths"],
+        },
+      },
+    };
+    const valid = [
+      {
+        id: "valid",
+        name: "structured",
+        argumentsString: JSON.stringify({
+          mode: "read",
+          options: { enabled: true },
+          paths: ["a.ts"],
+        }),
+      },
+    ];
+    expect(invalidToolCallReason("", valid, [structuredTool])).toBeNull();
+
+    const invalidCases = [
+      { mode: "delete", options: { enabled: true }, paths: ["a.ts"] },
+      { mode: "read", options: {}, paths: ["a.ts"] },
+      { mode: "read", options: { enabled: "yes" }, paths: ["a.ts"] },
+      { mode: "read", options: { enabled: true }, paths: [1] },
+    ];
+    for (const args of invalidCases) {
+      const calls = [{ id: "invalid", name: "structured", argumentsString: JSON.stringify(args) }];
+      expect(invalidToolCallReason("", calls, [structuredTool])).not.toBeNull();
+    }
+  });
+
+  test("reports top-level errors and unavailable tool names", () => {
     const reply = envelope("write_file", JSON.stringify(argsJSON), "call_schema");
     const calls = ToolCallHandler.detectToolCall(reply);
     expect(calls).not.toBeNull();
