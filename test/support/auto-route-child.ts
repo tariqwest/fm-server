@@ -14,7 +14,15 @@ import type { InferenceService } from "../../src/server/sdk/InferenceService.js"
 type Model = "system" | "pcc";
 type Reply = (prompt: string, instructions: string) => string;
 
-const calls: Array<{ model: Model; prompt: string; instructions: string; cap?: number }> = [];
+const calls: Array<{
+  model: Model;
+  prompt: string;
+  instructions: string;
+  cap?: number;
+  reasoningEffort?: string;
+  responseFormat?: unknown;
+  image?: string;
+}> = [];
 const replies: Record<Model, Reply> = { system: () => "", pcc: () => "" };
 let pccHealth: Record<string, unknown>;
 let healthProbes = 0;
@@ -31,10 +39,21 @@ mock.module("fm-serve-anywhere", () => ({
       stream?: boolean;
       signal?: AbortSignal;
       maxCompletionTokens?: number;
+      reasoningEffort?: string;
+      responseFormat?: unknown;
+      image?: string;
     },
   ) => {
     const instructions = options.instructions ?? "";
-    calls.push({ model: options.model, prompt, instructions, cap: options.maxCompletionTokens });
+    calls.push({
+      model: options.model,
+      prompt,
+      instructions,
+      cap: options.maxCompletionTokens,
+      reasoningEffort: options.reasoningEffort,
+      responseFormat: options.responseFormat,
+      image: options.image,
+    });
     const finish = async () => ({ text: replies[options.model](prompt, instructions) });
     if (!options.stream) return finish();
     return (async function* () {
@@ -878,10 +897,13 @@ describe("tool schemas appear once in the prompt", () => {
             '"name": "read_file"',
             '"name": "ccr_inspect"',
             '"name": "memory_search"',
-            "warehouse_answer",
           ]) {
             expect(instructions.split(once).length - 1, once).toBe(1);
           }
+          // Structured output is forwarded natively to fm-serve, not duplicated
+          // as prompt instructions.
+          expect(instructions).not.toContain("warehouse_answer");
+          expect(calls[0]?.responseFormat).toEqual(response_format);
           if (messages.length > history.length) {
             for (const { content } of systems) expect(instructions).toContain(content);
           }
