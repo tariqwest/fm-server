@@ -54,12 +54,13 @@ import {
   isMultiFileTurn,
   runAutoRoute,
 } from "./router/escalation.js";
-import type { InferenceService } from "./sdk/InferenceService.js";
+import type { InferenceService, InferenceUsage } from "./sdk/InferenceService.js";
 import { prepareBudgetedContext } from "./session/ContextBudget.js";
 import { type PromptCompressionMode, compressMessages } from "./session/PromptCompressor.js";
 import { type CollectedReply, Session, type SessionOptions } from "./session/Session.js";
 import { JSONFenceStripper } from "./tools/JSONFenceStripper.js";
 import { type ParsedToolCall, ToolCallHandler } from "./tools/ToolCallHandler.js";
+import { invalidToolCallReason, toolCallCorrectionPrompt } from "./tools/ToolCallValidation.js";
 import { ChatRequestValidator } from "./validators/ChatRequestValidator.js";
 import { VERSION } from "./version.js";
 
@@ -344,11 +345,16 @@ export function createApp(config: AppConfig): Hono {
     }
     const resolved = ToolResolution.resolve(request.tools ?? null, mcpTools);
     const effectiveTools = resolved.tools ?? undefined;
+    // Client-supplied tool calls are returned to the client, so validate them
+    // against their schemas and retry once on a broken call.
+    const clientTools = resolved.injected ? undefined : effectiveTools;
 
     const strategy = request.x_context_strategy ?? (autoRoute ? "virtualize" : "compact");
     let instructions: string | undefined;
     /** Window split of a virtualized request; the reserve is what a reply may use. */
     let virtualTier: RouteTier | undefined;
+    /** Input token budget for explicit routes, used to decide whether a retry fits. */
+    let explicitInputBudget: number | undefined;
     /** Output tokens left after the input budget; passed as maxTokens when unset. */
     let outputLimit: number | undefined;
     let finalInstructions: string | undefined;
@@ -461,6 +467,7 @@ export function createApp(config: AppConfig): Hono {
         return c.json({ error: { message, type: "invalid_request_error" } }, 400);
       }
       virtualTier = { contextWindow, outputReserve };
+      explicitInputBudget = contextWindow - outputReserve;
       if (contextTokens + outputReserve > contextWindow) {
         return c.json(
           {
@@ -490,6 +497,7 @@ export function createApp(config: AppConfig): Hono {
           request.max_tokens ??
           config.contextOutputReserve ??
           512;
+        explicitInputBudget = contextWindow - outputReserve;
         const compression: PromptCompressionMode =
           request.x_context_compression === "ccr" || config.contextCompression === "ccr"
             ? "off"
@@ -566,6 +574,36 @@ export function createApp(config: AppConfig): Hono {
       request.response_format?.type === "json_schema";
     const cleanContent = (raw: string): string => (wantsJson ? JSONFenceStripper.strip(raw) : raw);
 
+    /** Whether a corrective prompt still fits the route's input budget. */
+    const correctionFits = async (prompt: string): Promise<boolean> => {
+      if (explicitInputBudget == null) return false;
+      try {
+        const tokens =
+          backend === "onDevice"
+            ? await config.inference.tokenCountForPrompt(prompt, instructions)
+            : await cachedTokenizer.count(prompt, instructions);
+        return tokens <= explicitInputBudget;
+      } catch {
+        return false;
+      }
+    };
+
+    /** Returns a corrective prompt when a client tool call is invalid, else null. */
+    const invalidToolCallCorrection = async (
+      rawContent: string,
+      calls: ParsedToolCall[] | null,
+      finishReason: string,
+    ): Promise<string | null> => {
+      if (!clientTools || clientTools.length === 0) return null;
+      if (finishReason === "length") return null;
+      const reason = invalidToolCallReason(rawContent, calls, clientTools);
+      if (!reason) return null;
+      const correction = toolCallCorrectionPrompt(promptText, reason);
+      if (!(await correctionFits(correction))) return null;
+      debug(`explicit tool call rejected: ${reason}`);
+      return correction;
+    };
+
     const generation: SessionOptions =
       backend === "fmServe"
         ? fmServeGeneration(request, route.model, request.max_tokens ?? outputLimit, image)
@@ -620,10 +658,21 @@ export function createApp(config: AppConfig): Hono {
           onHop,
         });
       const first = await resolvePrompt(promptText);
-      if (!first.clientCalls || !resolved.injected || !config.mcpClients) return first;
-      const executed = await runMcpTools(first.clientCalls, config.mcpClients, debug);
+      const correction = await invalidToolCallCorrection(
+        first.rawContent,
+        first.clientCalls,
+        first.finishReason,
+      );
+      const turn = correction
+        ? await (async () => {
+            const retry = await resolvePrompt(correction);
+            return { ...retry, usage: addUsage(first.usage, retry.usage) };
+          })()
+        : first;
+      if (!turn.clientCalls || !resolved.injected || !config.mcpClients) return turn;
+      const executed = await runMcpTools(turn.clientCalls, config.mcpClients, debug);
       const followup = await resolvePrompt(buildToolFollowupPrompt(promptText, executed));
-      return { ...followup, usage: addUsage(first.usage, followup.usage), clientCalls: null };
+      return { ...followup, usage: addUsage(turn.usage, followup.usage), clientCalls: null };
     };
 
     // MARK: - Streaming branch
@@ -719,6 +768,32 @@ export function createApp(config: AppConfig): Hono {
                 promptTokens = event.usage.promptTokens;
                 finishReason = event.finishReason;
                 if (event.overflow) debug("stream cut off by the context window");
+              }
+            }
+            if (bufferForTools) {
+              const correction = await invalidToolCallCorrection(
+                buffered,
+                ToolCallHandler.detectToolCall(buffered),
+                finishReason,
+              );
+              if (correction) {
+                const firstPromptTokens = promptTokens;
+                const firstCompletionTokens = completionTokens;
+                buffered = "";
+                for await (const event of session.stream(
+                  correction,
+                  generation,
+                  c.req.raw.signal,
+                )) {
+                  if (event.kind === "delta") {
+                    buffered += event.text;
+                  } else {
+                    promptTokens = firstPromptTokens + event.usage.promptTokens;
+                    completionTokens = firstCompletionTokens + event.usage.completionTokens;
+                    finishReason = event.finishReason;
+                    if (event.overflow) debug("stream cut off by the context window");
+                  }
+                }
               }
             }
           }
@@ -821,8 +896,28 @@ export function createApp(config: AppConfig): Hono {
     // MARK: - Non-streaming branch
     try {
       const virtualTurn = strategy === "virtualize" ? await resolveVirtualTurn() : undefined;
-      const { content, finishReason, usage } =
-        virtualTurn ?? (await session.respond(promptText, generation, c.req.raw.signal));
+      let content: string;
+      let finishReason: string;
+      let usage: InferenceUsage;
+      if (virtualTurn) {
+        ({ content, finishReason, usage } = virtualTurn);
+      } else {
+        const reply = await session.respond(promptText, generation, c.req.raw.signal);
+        ({ content, finishReason, usage } = reply);
+        const correction = await invalidToolCallCorrection(
+          content,
+          effectiveTools && effectiveTools.length > 0
+            ? ToolCallHandler.detectToolCall(content)
+            : null,
+          finishReason,
+        );
+        if (correction) {
+          const retry = await session.respond(correction, generation, c.req.raw.signal);
+          usage = addUsage(usage, retry.usage);
+          content = retry.content;
+          finishReason = retry.finishReason;
+        }
+      }
 
       // Tool-call detection: when the model emitted the documented
       // {"tool_calls": ...} envelope, surface it as proper OpenAI

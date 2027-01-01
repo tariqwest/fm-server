@@ -76,9 +76,11 @@ export const ToolCallHandler = {
     )) {
       if (!names.includes(name)) return null;
       try {
-        const argumentsString: unknown = JSON.parse(literal);
-        if (typeof argumentsString !== "string") return null;
-        JSON.parse(argumentsString);
+        const decoded: unknown = JSON.parse(literal);
+        if (typeof decoded !== "string") return null;
+        const argumentsString = unwrapEncodedArgumentsObject(decoded) ?? decoded;
+        const parsed: unknown = JSON.parse(argumentsString);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
         calls.push({ id: `call_${calls.length}`, name, argumentsString });
       } catch {
         return null;
@@ -91,13 +93,14 @@ export const ToolCallHandler = {
    * Ensure an arguments string is valid JSON per OpenAI spec.
    * - Empty -> "{}"
    * - Already an object/array -> returned as-is
+   * - JSON string literal(s) decoding to an object -> canonical object JSON
    * - Plain string -> wrapped as `{"value":"…"}` so consumers can always JSON-parse it.
    */
   ensureJSONArguments(s: string): string {
     const trimmed = s.trim();
     if (trimmed === "") return "{}";
     if (trimmed.startsWith("{") || trimmed.startsWith("[")) return s;
-    return JSON.stringify({ value: trimmed });
+    return unwrapEncodedArgumentsObject(trimmed) ?? JSON.stringify({ value: trimmed });
   },
 
   /** Strip a trailing `{"tool_calls": ...}` block off model text so it never leaks. */
@@ -130,6 +133,44 @@ export const ToolCallHandler = {
 } as const;
 
 // MARK: - Private helpers
+
+/** Bound on nested JSON-string-encoded arguments layers tried before giving up. */
+const MAX_ARGUMENT_ENCODING_LAYERS = 5;
+
+/**
+ * Unwrap arguments that are one or more JSON string literals encoding a JSON
+ * object, returning a canonical object JSON string. Returns null when the text
+ * is not such a chain (or its innermost object is malformed or not an object).
+ */
+function unwrapEncodedArgumentsObject(s: string): string | null {
+  let current = s.trim();
+  for (let layer = 0; layer < MAX_ARGUMENT_ENCODING_LAYERS; layer += 1) {
+    if (!current.startsWith('"')) return null;
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(current);
+    } catch {
+      return null;
+    }
+    if (typeof decoded !== "string") return null;
+    const inner = decoded.trim();
+    if (inner.startsWith("{")) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(inner);
+      } catch {
+        return null;
+      }
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return JSON.stringify(parsed);
+      }
+      return null;
+    }
+    if (inner.startsWith("[")) return null;
+    current = inner;
+  }
+  return null;
+}
 
 function toolCallResponseFormat(functionHint: string): string {
   return [
