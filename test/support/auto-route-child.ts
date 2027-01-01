@@ -984,3 +984,38 @@ test("a tool call cut off by the client's cap does not escalate to pcc", async (
   expect(body).toMatchObject({ model: "system", choices: [{ finish_reason: "length" }] });
   expect(calls.map((call) => call.model)).toEqual(["system"]);
 });
+
+describe("explicit client tool calls validate and retry once", () => {
+  const strategies = [
+    { name: "compact", fields: { model: "system" } },
+    { name: "virtualize", fields: { model: "system", x_context_strategy: "virtualize" } },
+  ];
+  for (const stream of [false, true]) {
+    for (const strategy of strategies) {
+      test(`${strategy.name} stream=${stream}`, async () => {
+        replies.system = (prompt) =>
+          prompt.includes("not a valid tool call")
+            ? toolCall("read_file", { path: "a.ts" })
+            : toolCall("read_file", {});
+        const response = await post({ ...strategy.fields, tools: [READ_FILE_TOOL], stream });
+        const wire = await response.text();
+        expect(response.status, wire).toBe(200);
+        expect(calls).toHaveLength(2);
+        expect(calls[1]?.prompt).toContain("not a valid tool call");
+        const argumentText = stream
+          ? (() => {
+              const line = wire
+                .split("\n")
+                .find((entry) => entry.startsWith("data: ") && entry.includes('"tool_calls"'));
+              const chunk = JSON.parse((line ?? "").slice(6));
+              return chunk.choices[0].delta.tool_calls[0].function.arguments;
+            })()
+          : (() => {
+              const json = JSON.parse(wire);
+              return json.choices[0].message.tool_calls[0].function.arguments;
+            })();
+        expect(JSON.parse(argumentText)).toEqual({ path: "a.ts" });
+      });
+    }
+  }
+});
