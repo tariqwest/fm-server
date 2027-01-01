@@ -224,8 +224,9 @@ describe("virtualize token budget", () => {
     expect(result.text).toContain("new alpha contents");
     expect(result.text).toContain("new beta contents");
 
-    const stored = store.search("old alpha beta", 10, SESSION).map((hit) => hit.body);
-    const artifact = stored.find((body) => body.includes("ALPHA-RESULT"));
+    const hit = store.search("old alpha beta", 10, SESSION).find((entry) => entry.body.includes("ALPHA-RESULT"));
+    expect(hit?.body).toContain("old/alpha.txt");
+    const artifact = hit ? store.get(hit.id, SESSION) : undefined;
     expect(artifact).toContain("BETA-RESULT");
     expect(artifact).toContain("old/alpha.txt");
     expect(artifact).toContain("old/beta.txt");

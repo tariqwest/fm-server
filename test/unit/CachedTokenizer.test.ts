@@ -6,7 +6,9 @@ import Database from "better-sqlite3";
 
 let tokenCountCalls = 0;
 
+const { defaultFmServeSocket } = await import("fm-serve-anywhere");
 mock.module("fm-serve-anywhere", () => ({
+  defaultFmServeSocket,
   countTokens: async (text: string, options?: { instructions?: string }) => {
     tokenCountCalls += 1;
     return { count: text.length + (options?.instructions?.length ?? 0) };

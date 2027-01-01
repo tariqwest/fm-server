@@ -24,7 +24,9 @@ interface RespondCall {
 
 const calls: RespondCall[] = [];
 
+const { defaultFmServeSocket } = await import("fm-serve-anywhere");
 mock.module("fm-serve-anywhere", () => ({
+  defaultFmServeSocket,
   countTokens: async (text: string, options?: { instructions?: string }) => ({
     count: Math.ceil((text.length + (options?.instructions?.length ?? 0)) / 4),
   }),

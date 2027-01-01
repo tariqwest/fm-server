@@ -248,14 +248,6 @@ function specEvictedCase(): ReplayCase {
       RETRY_SPEC_TAIL_FACT,
     ],
     knownLostFacts: [],
-    knownGaps: {
-      "system-4k": {
-        kind: "missing-facts",
-        facts: [RETRY_SPEC_HEAD_FACT],
-        reason:
-          "The excerpts keep the lines the question asks about; the 429 rule is not one of them and no longer fits next to them.",
-      },
-    },
     rawTokenRange: [27_000, 60_000],
     expectBaselineOverflow: true,
   };

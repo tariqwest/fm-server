@@ -117,7 +117,11 @@ export class BoundaryEnclosure {
   }
 
   private search(query: string, maxChars = Number.POSITIVE_INFINITY): Retrieval {
-    const hits = this.store.search(query, 5, this.sessionId);
+    // Rank by passage, then collect bounded matches across the whole artifact.
+    const hits = this.store.search(query, 5, this.sessionId).map((hit) => ({
+      ...hit,
+      body: this.store.get(hit.id, this.sessionId) ?? hit.body,
+    }));
     const limit = Math.min(MAX_HIT_CHARS, Math.floor(maxChars / Math.max(1, hits.length)));
     return {
       text: JSON.stringify(

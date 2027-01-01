@@ -6,7 +6,9 @@ import type { InferenceService } from "../../src/server/sdk/InferenceService.js"
 
 const sentChars: number[] = [];
 
+const { defaultFmServeSocket } = await import("fm-serve-anywhere");
 mock.module("fm-serve-anywhere", () => ({
+  defaultFmServeSocket,
   countTokens: async (text: string, options?: { instructions?: string }) => ({
     count: text.length + (options?.instructions?.length ?? 0),
   }),
