@@ -16,7 +16,7 @@ import { type Turn, groupTurns, renderedChars, spillPointer } from "./turns.js";
 import type { ContextEngineConfig } from "./types.js";
 
 const RETRIEVAL_HINT =
-  "Spilled artifacts can be retrieved with server-private tools. Call ccr_inspect with an artifact id, or memory_search with a query, when the prompt does not already contain the needed fact. These tools are not available to the client.";
+  "Spilled artifacts can be retrieved with server-private tools. Call ccr_inspect with an artifact id, or memory_search with a query, when the prompt does not already contain the needed fact. A similar or partial memory excerpt does not count: if the exact fact is not present, call memory_search with distinctive terms from the question before answering or replying NOT PRESENT. Do not guess from an excerpt; prefer another search with better terms over NOT PRESENT when the answer may be in stored history. These tools are not available to the client.";
 
 const MEMORY_CANDIDATES = 12;
 const MAX_FIT_ATTEMPTS = 6;
@@ -144,6 +144,7 @@ export class VirtualizedRunner {
       withRetrieval.chars -
       renderedChars([...full.compaction.context, ...full.compaction.conversation]);
     let previousChars = -1;
+    let fullest: { candidate: Candidate; chars: number } | undefined;
     for (let attempt = 0; attempt < MAX_FIT_ATTEMPTS; attempt += 1) {
       const chars = (tokens: number) => tokens / tokensPerChar - fixedChars;
       const candidate = assemble({
@@ -156,6 +157,9 @@ export class VirtualizedRunner {
       previousChars = text.chars;
       const tokens = await budget.countTokens(text.prompt, text.instructions);
       if (!smallest || tokens < smallest.tokens) smallest = { candidate, tokens };
+      if (tokens <= hard && (!fullest || text.chars > fullest.chars)) {
+        fullest = { candidate, chars: text.chars };
+      }
       const observed = tokens / text.chars;
       if (tokens > hard) {
         tokensPerChar = Math.max(observed, tokensPerChar) * 1.05;
@@ -165,6 +169,8 @@ export class VirtualizedRunner {
         return this.commit(candidate, sessionId);
       }
     }
+    // Density estimates can oscillate between attempts; keep the most content that still fits.
+    if (fullest) return this.commit(fullest.candidate, sessionId);
     if (smallest && smallest.tokens <= hard) return this.commit(smallest.candidate, sessionId);
     // References cost tokens too, so evicting can be larger than sending it all.
     const minimum = assemble({ soft: 0, active: 0, hard: 0 });

@@ -158,6 +158,34 @@ describe("virtualize forwards suite context to fm-serve", () => {
     expect(call?.prompt).toBe(testCase.query);
     expect(call?.instructions?.split("WH-4417")).toHaveLength(2);
     expect(call?.instructions).not.toMatch(/ccr_inspect|memory_search|artifact|proactive_memory/);
+    expect(call?.instructions).not.toContain("Spilled artifacts");
+    expect(call?.instructions).not.toContain("distinctive terms");
+  });
+
+  test("a spilled history carries the search-before-answer retrieval nudge", async () => {
+    const app = makeApp({
+      contextWindow: 4096,
+      contextOutputReserve: 1100,
+      contextMaxRecentTurns: 1,
+    });
+    const response = await chat(app, {
+      model: "system",
+      messages: [
+        { role: "user", content: `Old note: serial GX-2093. ${"detail ".repeat(700)}` },
+        { role: "assistant", content: "Noted the old serial." },
+        { role: "user", content: "Unrelated recent question." },
+        { role: "assistant", content: "Unrelated recent answer." },
+        { role: "user", content: "What serial did the old note mention?" },
+      ],
+      x_context_strategy: "virtualize",
+    });
+    expect(response.status).toBe(200);
+    expect(calls).toHaveLength(1);
+    const sent = `${calls[0]?.instructions ?? ""}\n${calls[0]?.prompt ?? ""}`;
+    expect(sent).toContain("distinctive terms from the question");
+    expect(sent).toContain("before answering or replying NOT PRESENT");
+    expect(sent).toContain("Do not guess from an excerpt");
+    expect(sent).toContain("These tools are not available to the client.");
   });
 
   // Live, virtualize sent 1.7 to 4.2 times the tokens of the plain request on
