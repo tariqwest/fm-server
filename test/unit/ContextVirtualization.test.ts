@@ -8,6 +8,7 @@ import { excerptForQuery, reducePayload } from "../../src/server/context/preproc
 import { ContextStore } from "../../src/server/context/store.js";
 import { ToolSchemaThinner } from "../../src/server/context/tool-thinner.js";
 import { VirtualizedRunner } from "../../src/server/context/virtualized-runner.js";
+import { messageText } from "../../src/server/openai/index.js";
 import {
   OUTLIER_ID,
   RETRY_SPEC_503_FACT,
@@ -178,6 +179,49 @@ describe("context virtualization", () => {
     expect(
       bodies.some((body) => body.includes("Shipment 8811") && body.includes("Shipment 8847")),
     ).toBe(false);
+    runner.close();
+  });
+
+  test("spilled prompts tell the model to search before answering or replying NOT PRESENT", () => {
+    const { config, store: contextStore } = store();
+    const runner = new VirtualizedRunner(contextStore, { ...config, maxRecentTurns: 1 });
+    const result = runner.prepare([
+      { role: "user", content: `Old note: serial GX-2093. ${"detail ".repeat(700)}` },
+      { role: "assistant", content: "Noted the old serial." },
+      { role: "user", content: "Unrelated recent question." },
+      { role: "assistant", content: "Unrelated recent answer." },
+      { role: "user", content: "What serial did the old note mention?" },
+    ]);
+    expect(result.selfContained).toBe(false);
+    expect(result.compactedMessages).toBeGreaterThan(0);
+    const hint = String(result.messages[0]?.content ?? "");
+    expect(hint).toContain("memory_search");
+    expect(hint).toContain("ccr_inspect");
+    expect(hint).toContain("distinctive terms from the question");
+    expect(hint).toContain("before answering or replying NOT PRESENT");
+    expect(hint).toContain("Do not guess from an excerpt");
+    expect(hint).toContain("prefer another search with better terms over NOT PRESENT");
+    expect(hint).toContain("These tools are not available to the client.");
+    const plain = result.plainMessages.map((message) => messageText(message)).join("\n");
+    expect(plain).not.toMatch(/Spilled artifacts|memory_search|ccr_inspect|distinctive terms/);
+    runner.close();
+  });
+
+  test("self-contained fitting prompts omit the retrieval hint and nudge", () => {
+    const { config, store: contextStore } = store();
+    const runner = new VirtualizedRunner(contextStore, config);
+    const result = runner.prepare([
+      { role: "user", content: "Where is the config?" },
+      { role: "assistant", content: "It is in config.json." },
+      { role: "user", content: "Which port does it set?" },
+    ]);
+    expect(result.selfContained).toBe(true);
+    const effective = result.selfContained ? result.plainMessages : result.messages;
+    const text = effective.map((message) => messageText(message)).join("\n");
+    expect(text).not.toMatch(/Spilled artifacts|memory_search|ccr_inspect|distinctive terms/);
+    expect(text).not.toContain("NOT PRESENT");
+    const plain = result.plainMessages.map((message) => messageText(message)).join("\n");
+    expect(plain).not.toMatch(/Spilled artifacts|memory_search|ccr_inspect/);
     runner.close();
   });
 

@@ -62,7 +62,8 @@ export class BoundaryEnclosure {
         type: "function",
         function: {
           name: "memory_search",
-          description: "Search earlier context artifacts for relevant details.",
+          description:
+            "Search earlier context artifacts for relevant details, using distinctive terms from the question.",
           parameters: {
             type: "object",
             properties: { query: { type: "string" } },
