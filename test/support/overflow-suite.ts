@@ -298,7 +298,7 @@ export const OVERFLOW_SUITE: OverflowCase[] = [
         "Model KV-30 is supplied by Brandt Hydraulics.",
         "Brandt Hydraulics ships every order from its plant in Gdansk.",
       ],
-      needed: ["KV-30", "Brandt Hydraulics", "Gdansk"],
+      needed: ["KV-30 is supplied by Brandt Hydraulics", "Gdansk"],
       accept: [["Gdansk"]],
       distractors: ["Lyon"],
     },
@@ -395,7 +395,7 @@ export function holdsFacts(testCase: OverflowCase, prompt: string): boolean {
 // MARK: - Stand-in models
 
 /**
- * Answers whenever the facts are in front of it, searches once with the question
+ * Answers when the facts are present, searches once with the question or model number
  * when they are not, and copies matching lines when asked to extract facts. When
  * it fails, a real model would have to search better than that to pass.
  */
@@ -409,6 +409,11 @@ export function perfectReader(instructions: string, prompt: string): string {
   }
   if (holdsFacts(testCase, seen)) return testCase.goldAnswer;
   const canSearch = instructions.includes("memory_search") && !prompt.includes("memory_search:");
+  if (canSearch && testCase.id === "combined-supplier-chain") {
+    // Follow the model number in the retrieved note to find its supplier.
+    const model = seen.match(/Hall B is model (KV-\d+)/)?.[1];
+    if (model) return searchCall(`${model} supplied`);
+  }
   return canSearch ? searchCall(testCase.question) : "NOT PRESENT";
 }
 

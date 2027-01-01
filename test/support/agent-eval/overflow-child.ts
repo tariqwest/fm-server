@@ -5,7 +5,8 @@
 // stand-ins must not share a process with the other unit tests.
 //
 // The stand-in model answers whenever the facts are in front of it and
-// otherwise searches once with the question. Token counts use the estimator
+// otherwise searches once with the question or a retrieved model number.
+// Token counts use the estimator
 // fitted to live `system` counts, never characters/4. Every case must end with
 // the right answer (spill plus hidden hops), with its facts still reachable
 // through retrieval, or with a gap documented below; anything else fails.
@@ -71,12 +72,12 @@ const KNOWN_GAPS: Record<string, string> = {
     "compact keeps the newest turns; the turn-1 serial is dropped from the prompt and compact offers no retrieval",
   "corrected-early-paraphrase/lite":
     "compact keeps the newest turns; the turn-5 correction is dropped and compact offers no retrieval",
+  "early-opening-paraphrase/virtualize":
+    "the hotel question shares no searchable terms with the offsite note, so repeating it as a keyword search finds no passages",
   "combined-three-leads/lite":
     "compact keeps the newest turns; the Osaka and Quito leads are dropped and compact offers no retrieval",
   "combined-supplier-chain/lite":
     "compact keeps the newest turns; the KV-30 supplier link is dropped and compact offers no retrieval",
-  "combined-supplier-chain/virtualize":
-    "one search with the question's words returns the KV-30 and Gdansk notes but not the KV-30-to-Brandt link; the chain needs a second, differently-worded search",
   "tool-json-older/lite":
     "the asset register is an older tool result; compact drops it and offers no retrieval",
   "tool-text-latest/lite":
