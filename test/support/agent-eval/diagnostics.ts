@@ -209,7 +209,7 @@ export async function resolveLiveTarget(label: string, defaultModel: FmModel): P
   };
   if (!requested) return target;
   const ledger = name === "pcc" ? evalLedger() : undefined;
-  // The per-run override can never exceed what the daily (midnight EST) ledger has left.
+  // The per-run override can never exceed what the daily (Apple-reported reset or midnight EST) ledger has left.
   const cap = effectiveCap(name, ledger);
   const plan = planRequests(name, selection);
   console.log(`\n${describePlan(name, selection, plan, requestedCap, ledger)}`);

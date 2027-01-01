@@ -122,18 +122,19 @@ export class RecordingStore {
 
 // MARK: - PCC ledger
 
-/** What Tariq approved on 2026-12-30 for calibration/record: 40 prompts in total, 20 per EST calendar day (resets midnight EST). */
+/** What Tariq approved on 2026-12-30 for calibration/record: 40 prompts in total, 20 per quota day. */
 export const APPROVED_PCC_PROMPTS = { perDay: 20, total: 40 };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /**
- * Quota days are assumed to reset at midnight EST (UTC−5, no DST). Every
- * daily budget (calibration 20/day, eval 100/day) counts the sends inside the
- * current EST calendar day, so a full allowance is free again at 05:00 UTC.
+ * A quota period follows Apple's reported `resets_at` when the usage log has
+ * a report that is at most this old. Older (or missing) reports fall back to
+ * a midnight EST (UTC−5, no DST) calendar day.
  */
+export const APPLE_RESET_MAX_AGE_MS = DAY_MS;
 export const QUOTA_RESET_OFFSET_MS = -5 * 60 * 60 * 1000;
 
-/** Start of the quota day (midnight EST) containing `now`, in epoch ms. */
+/** Start of the fallback quota day (midnight EST) containing `now`, in epoch ms. */
 export function quotaDayStart(now: number = Date.now()): number {
   return Math.floor((now + QUOTA_RESET_OFFSET_MS) / DAY_MS) * DAY_MS - QUOTA_RESET_OFFSET_MS;
 }
@@ -141,6 +142,78 @@ export function quotaDayStart(now: number = Date.now()): number {
 /** Next midnight EST after `now`, in epoch ms. */
 export function quotaNextReset(now: number = Date.now()): number {
   return quotaDayStart(now) + DAY_MS;
+}
+
+/** The quota period containing `now`, and where its reset clock came from. */
+export interface QuotaDay {
+  /** Period start (inclusive), epoch ms. */
+  start: number;
+  /** Next reset (exclusive), epoch ms. */
+  end: number;
+  source: "apple" | "est";
+  /** Entry time of the fresh Apple report used as the anchor, epoch ms. */
+  reportedAt?: number;
+}
+
+function freshAppleReset(
+  usagePath: string | undefined,
+  now: number,
+): { at: number; resetsAt: number } | undefined {
+  if (!usagePath || !existsSync(usagePath)) return undefined;
+  let lines: string[];
+  try {
+    lines = readFileSync(usagePath, "utf8").split("\n").filter(Boolean);
+  } catch {
+    return undefined;
+  }
+  let best: { at: number; resetsAt: number } | undefined;
+  for (const line of lines) {
+    let entry: { at?: string; quota?: { resets_at?: string } };
+    try {
+      entry = JSON.parse(line) as { at?: string; quota?: { resets_at?: string } };
+    } catch {
+      continue;
+    }
+    const at = Date.parse(entry.at ?? "");
+    const resetsAt = Date.parse(entry.quota?.resets_at ?? "");
+    if (!Number.isFinite(at) || !Number.isFinite(resetsAt)) continue;
+    const age = now - at;
+    if (age < 0 || age > APPLE_RESET_MAX_AGE_MS) continue;
+    if (!best || at >= best.at) best = { at, resetsAt };
+  }
+  return best;
+}
+
+/**
+ * The quota period containing `now`: Apple's reported reset clock when the
+ * usage log has a `resets_at` report from the past 24 hours, otherwise the
+ * midnight EST calendar day. Apple's daily clock advances by 24 h if the
+ * reported instant has already passed.
+ */
+export function quotaDayBounds(
+  now: number = Date.now(),
+  usagePath?: string,
+): QuotaDay {
+  const report = freshAppleReset(usagePath, now);
+  if (report) {
+    let end = report.resetsAt;
+    if (end <= now) end += Math.ceil((now - end + 1) / DAY_MS) * DAY_MS;
+    return { start: end - DAY_MS, end, source: "apple", reportedAt: report.at };
+  }
+  return { start: quotaDayStart(now), end: quotaNextReset(now), source: "est" };
+}
+
+/** Human wording for a quota reset: Apple's clock when fresh, else midnight EST. */
+export function describeQuotaReset(day: QuotaDay): string {
+  if (day.source === "apple") {
+    return `${new Date(day.end).toISOString().replace(/\.000Z$/, "Z")} (Apple-reported)`;
+  }
+  return "midnight EST";
+}
+
+/** End of the quota period containing `at` (fresh Apple reset, else midnight EST). */
+export function quotaResetAfter(at: number, usagePath?: string): number {
+  return quotaDayBounds(at, usagePath).end;
 }
 
 export interface LedgerLimits {
@@ -151,17 +224,28 @@ export interface LedgerLimits {
 
 /**
  * Remembers every real PCC prompt across runs, so repeating a command cannot
- * pass the approved amount. A day is the EST calendar day: the quota is
- * assumed to reset at midnight EST (05:00 UTC). Defaults to the
- * calibration/record approval; the eval ledger passes its own limits and
- * keeps its own file, so the two budgets never mix.
+ * pass the approved amount. A quota day follows Apple's reported `resets_at`
+ * when the usage log beside it has a report from the past 24 hours; otherwise
+ * it falls back to the EST calendar day (reset at midnight EST, 05:00 UTC).
+ * Defaults to the calibration/record approval; the eval ledger passes its own
+ * limits and keeps its own file, so the two budgets never mix.
  */
 export class PccLedger {
+  private readonly usagePath: string;
+
   constructor(
     private readonly path: string,
     private readonly now: () => number = Date.now,
     private readonly limits: LedgerLimits = APPROVED_PCC_PROMPTS,
-  ) {}
+    usagePath?: string,
+  ) {
+    this.usagePath = usagePath ?? join(dirname(path), "pcc-usage.jsonl");
+  }
+
+  /** The current quota period and where its reset clock came from. */
+  quotaDay(): QuotaDay {
+    return quotaDayBounds(this.now(), this.usagePath);
+  }
 
   remaining(): number {
     const sent = this.sent();
@@ -175,12 +259,12 @@ export class PccLedger {
     return this.sent().length;
   }
 
-  /** When the day's full allowance of prompts is free again: the next midnight EST. */
+  /** When the day's full allowance of prompts is free again: the next quota reset. */
   fullDayAt(): Date {
-    return new Date(quotaNextReset(this.now()));
+    return new Date(this.quotaDay().end);
   }
 
-  /** Requests sent today (since midnight EST), approved and stretch alike. */
+  /** Requests sent in the current quota period, approved and stretch alike. */
   usedToday(): number {
     return this.sentToday(this.sent()).length;
   }
@@ -214,8 +298,8 @@ export class PccLedger {
   }
 
   private sentToday(sent: number[]): number[] {
-    const start = quotaDayStart(this.now());
-    return sent.filter((time) => time >= start);
+    const { start, end } = this.quotaDay();
+    return sent.filter((time) => time >= start && time < end);
   }
 }
 

@@ -3,6 +3,7 @@
 // apfel-plus's Server.swift: /health, /v1/models, /v1/chat/completions.
 // ============================================================================
 
+import { join } from "node:path";
 import { type Context, Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { AUTO_MODEL_ID, ModelBackend, type ModelID } from "./backend/ModelBackend.js";
@@ -105,10 +106,13 @@ export function createApp(config: AppConfig): Hono {
   const contextConfig = resolveContextConfig(config);
   const contextStore = new ContextStore(contextConfig);
   const contextRunner = new VirtualizedRunner(contextStore, contextConfig);
-  const cachedTokenizer = new CachedTokenizer();
+  const cachedTokenizer = new CachedTokenizer(join(contextConfig.cacheDir, "token-counts.sqlite"));
   const quotaUsage = config.quotaUsage ?? createQuotaUsageService();
   const pccGate = new PccGate(config.pccStatus ?? createPccStatusProbe());
-  contextCleanup.set(app, () => contextRunner.close());
+  contextCleanup.set(app, () => {
+    contextRunner.close();
+    cachedTokenizer.close();
+  });
 
   // MARK: - Bearer auth
   app.use("*", async (c, next) => {

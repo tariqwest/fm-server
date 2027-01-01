@@ -28,7 +28,7 @@ export interface PccUsageEntry {
   source: string;
   /** Device label (PCC_DEVICE) when the send went to another device's pool. */
   device?: string;
-  /** Ledger count for the quota day (resets midnight EST) at send time (this send included). */
+  /** Ledger count for the quota day (Apple-reported reset when fresh, else midnight EST) at send time (this send included). */
   windowCount: number;
   /** True when the send went past the approved daily budget. */
   stretch: boolean;

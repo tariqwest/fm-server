@@ -102,7 +102,7 @@ describe("live evaluation request plan", () => {
   });
 });
 
-describe("daily eval ledger (midnight EST reset)", () => {
+describe("daily eval ledger (quota-day reset)", () => {
   const tempDir = () => mkdtempSync(join(tmpdir(), "fm-eval-ledger-"));
 
   test("persists across runs and resets at midnight EST", () => {
@@ -137,6 +137,90 @@ describe("daily eval ledger (midnight EST reset)", () => {
     expect(readFileSync(path, "utf8").trim()).toBe(new Date(now).toISOString());
     now += 60 * 60 * 1000;
     expect(ledger.fullDayAt().toISOString()).toBe("2027-01-01T05:00:00.000Z");
+  });
+
+  test("follows Apple's reported reset when the report is fresh", () => {
+    const dir = tempDir();
+    const path = join(dir, "pcc-eval-ledger.txt");
+    const usagePath = join(dir, "pcc-usage.jsonl");
+    const reportAt = Date.parse("2026-12-31T18:15:50Z");
+    const resetsAt = "2027-01-01T07:47:41Z";
+    recordPccUsage(
+      {
+        source: "test",
+        windowCount: 1,
+        stretch: false,
+        outcome: "reply",
+        quota: { limit_reached: false, resets_at: resetsAt },
+      },
+      usagePath,
+      () => reportAt,
+    );
+    let now = Date.parse("2026-12-31T19:00:00Z");
+    const spendAll = () => {
+      let sent = 0;
+      while (evalLedger(path, () => now).spend()) sent += 1;
+      return sent;
+    };
+    expect(spendAll()).toBe(PCC_EVAL_DAILY_CAP);
+    const ledger = evalLedger(path, () => now);
+    expect(ledger.quotaDay()).toMatchObject({
+      source: "apple",
+      start: Date.parse("2026-12-31T07:47:41Z"),
+      end: Date.parse(resetsAt),
+      reportedAt: reportAt,
+    });
+    // Midnight EST no longer opens the allowance while Apple's fresh reset is later.
+    now = Date.parse("2027-01-01T05:00:00Z");
+    expect(spendAll()).toBe(0);
+    expect(evalLedger(path, () => now).fullDayAt().toISOString()).toBe("2027-01-01T07:47:41.000Z");
+    // Apple's reported reset opens a new period; the next reset is a day later.
+    now = Date.parse(resetsAt);
+    expect(spendAll()).toBe(PCC_EVAL_DAILY_CAP);
+    now = Date.parse("2027-01-01T08:00:00Z");
+    const next = evalLedger(path, () => now);
+    expect(next.quotaDay()).toMatchObject({
+      source: "apple",
+      start: Date.parse(resetsAt),
+      end: Date.parse("2027-01-02T07:47:41Z"),
+    });
+    expect(next.fullDayAt().toISOString()).toBe("2027-01-02T07:47:41.000Z");
+    expect(next.remaining()).toBe(0);
+  });
+
+  test("falls back to midnight EST when the Apple report is older than 24 hours", () => {
+    const dir = tempDir();
+    const path = join(dir, "pcc-eval-ledger.txt");
+    const usagePath = join(dir, "pcc-usage.jsonl");
+    recordPccUsage(
+      {
+        source: "test",
+        windowCount: 1,
+        stretch: false,
+        outcome: "reply",
+        quota: { limit_reached: false, resets_at: "2027-01-01T07:47:41Z" },
+      },
+      usagePath,
+      () => Date.parse("2026-12-31T04:00:00Z"),
+    );
+    let now = Date.parse("2026-12-31T19:00:00Z"); // report is 15 h old: fresh
+    const spendAll = () => {
+      let sent = 0;
+      while (evalLedger(path, () => now).spend()) sent += 1;
+      return sent;
+    };
+    expect(spendAll()).toBe(PCC_EVAL_DAILY_CAP);
+    expect(evalLedger(path, () => now).quotaDay().source).toBe("apple");
+    // At 05:00Z Jan 1 the report is 25 h old: midnight EST (05:00Z) opens the day.
+    now = Date.parse("2027-01-01T05:00:00Z");
+    const fallback = evalLedger(path, () => now);
+    expect(fallback.quotaDay()).toMatchObject({
+      source: "est",
+      start: Date.parse("2027-01-01T05:00:00Z"),
+      end: Date.parse("2027-01-02T05:00:00Z"),
+    });
+    expect(fallback.fullDayAt().toISOString()).toBe("2027-01-02T05:00:00.000Z");
+    expect(spendAll()).toBe(PCC_EVAL_DAILY_CAP);
   });
 
   test("keeps the calibration ledger's numbers and file untouched", () => {
@@ -822,6 +906,31 @@ describe("stretch past the approved budget", () => {
     expect(activeRefusal(usagePath, () => Date.parse("2027-01-01T04:59:59Z"))).toBeDefined();
     expect(activeRefusal(usagePath, () => Date.parse("2027-01-01T05:00:00Z"))).toBeUndefined();
     expect(activeRefusal(usagePath, () => Date.parse("2027-01-01T11:00:00Z"))).toBeUndefined();
+  });
+
+  test("a refusal without its own reset uses a fresh Apple report before midnight EST", () => {
+    const dir = mkdtempSync(join(tmpdir(), "fm-refusal-"));
+    const usagePath = join(dir, "pcc-usage.jsonl");
+    recordPccUsage(
+      {
+        source: "test",
+        windowCount: 1,
+        stretch: true,
+        outcome: "reply",
+        quota: { limit_reached: false, resets_at: "2027-01-01T07:47:41Z" },
+      },
+      usagePath,
+      () => Date.parse("2026-12-31T09:50:00Z"),
+    );
+    recordPccUsage(
+      { source: "test", windowCount: 2, stretch: true, outcome: "refused", error: "quota" },
+      usagePath,
+      () => Date.parse("2026-12-31T10:00:00Z"),
+    );
+    expect(activeRefusal(usagePath, () => Date.parse("2026-12-31T20:00:00Z"))).toBeDefined();
+    // Midnight EST has passed, but Apple's fresh report says the reset is later.
+    expect(activeRefusal(usagePath, () => Date.parse("2027-01-01T05:00:00Z"))).toBeDefined();
+    expect(activeRefusal(usagePath, () => Date.parse("2027-01-01T07:47:41Z"))).toBeUndefined();
   });
 
   test("refusal blocking is per device: a local refusal does not block a remote device", () => {

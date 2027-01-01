@@ -125,8 +125,9 @@ Every reply's model, `system_fingerprint`, provider, and gateway headers are sav
 This checks how closely a stand-in matches real PCC. It sends 40 fixed prompts to PCC
 in two batches of 20 (**batch-1** = slots 1–20; **batch-2** = slots 21–40, including
 8 repeats from batch-1), and 31 of them to a stand-in five times each, then compares the
-scores. **Daily quota ledger (resets midnight EST)**: 20 prompts per EST calendar day,
-40 in total, so the next batch can run as soon as the ledger allows. Status 2026-12-31:
+scores. **Daily quota ledger**: 20 prompts per quota day (Apple's reported `resets_at`
+when the usage log has a report from the past 24 hours, otherwise midnight EST), 40 in
+total, so the next batch can run as soon as the ledger allows. Status 2026-12-31:
 batch-1 complete (20/20 replies); batch-2 8/20 (slots 21–28 replied; slots 29–40
 remain).
 
@@ -138,8 +139,8 @@ remain).
    ```
 
 2. Send batch-1 to **real PCC**, with `fm serve` running in Terminal. Run the same
-   command again after the next midnight EST reset (the quota day resets at 00:00
-   EST) for batch-2:
+   command again after the next quota reset (Apple's reported `resets_at` when fresh,
+   otherwise midnight EST) for batch-2:
 
    ```bash
    bun run calibrate:stand-in --target pcc --send-to-pcc
@@ -161,8 +162,8 @@ What protects the PCC allowance:
 
 - Each of the 40 prompts is sent at most once and never retried. A failed prompt still
   counts as used.
-- At most 20 go out per EST calendar day (resets midnight EST), counted together
-  with `--mode record`.
+- At most 20 go out per quota day (Apple's reported reset when fresh, else
+  midnight EST), counted together with `--mode record`.
 - The quota is checked before every prompt. Sending stops when it is nearly used up or
   `fm serve` doesn't report it.
 - Ctrl-C waits for the current reply. Running a command again goes on where it stopped.
@@ -192,13 +193,13 @@ provider and keeps its files in `.stand-in/fake/`.
   provider reports the cost itself. Set a limit in the provider account as well.
 - A prompt with a path in your home folder, or anything that looks like a key, is
   not sent.
-- `record` stops at 20 prompts per EST calendar day (resets midnight EST) and 40
-  in total, across all runs. It needs `fm serve` already running in Terminal and
-  never starts it.
+- `record` stops at 20 prompts per quota day (Apple's reported reset when fresh,
+  else midnight EST) and 40 in total, across all runs. It needs `fm serve` already
+  running in Terminal and never starts it.
 - Live `pcc` eval runs (`eval:pcc`) draw on a separate daily ledger,
-  `.stand-in/pcc-eval-ledger.txt`: 100 requests per EST calendar day (resets
-  midnight EST) across all eval runs, failed and refused requests included. The
-  two ledgers never mix.
+  `.stand-in/pcc-eval-ledger.txt`: 100 requests per quota day (same reset rule)
+  across all eval runs, failed and refused requests included. The two ledgers
+  never mix.
   `record` also stops at whatever that eval ledger has left, so the combined
   real-PCC spend of eval and record runs stays within 100 a day while the
   calibration budget keeps its own 20/40 numbers.
@@ -229,12 +230,13 @@ are paced at random intervals between 5 and 30 seconds through the shared
 escalating backoff of 15s, 30s, 60s, 90s (four retries). Quota exhaustion is
 never backoff-retried.
 
-The approved budget stays 100 requests per EST calendar day (resets midnight
-EST). Past 100 the balancer keeps sending — each send marked stretch — with
+The approved budget stays 100 requests per quota day (Apple's reported reset when
+fresh, else midnight EST). Past 100 the balancer keeps sending — each send marked
+stretch — with
 **no hard ceiling**: `fm serve`'s quota report is captured before every real
 send, and `limit_reached` stops it. An observed refusal blocks every run on
-this machine until the reported `resets_at` (or the next midnight EST if none
-was reported).
+this machine until the reported `resets_at` (or the next quota reset — fresh
+Apple report, else midnight EST — if none was reported).
 
 Every real send is appended to `.stand-in/pcc-usage.jsonl`: source, quota-day
 ledger count, stretch flag, prompt/completion tokens, outcome, and Apple's

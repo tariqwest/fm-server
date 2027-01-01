@@ -103,6 +103,91 @@ describe("ContextBudget", () => {
     expect(result.promptTokens).toBeLessThanOrEqual(66);
   });
 
+  test("summarizes dropped history newest-first so the tail survives truncation", async () => {
+    const messages = [
+      { role: "user" as const, content: "oldest dropped fact: ORBIT-OLD" },
+      { role: "assistant" as const, content: "oldest acknowledgement" },
+      { role: "user" as const, content: "newest dropped fact: ORBIT-NEW" },
+      { role: "assistant" as const, content: "newest acknowledgement" },
+      { role: "user" as const, content: "retained question" },
+      { role: "assistant" as const, content: "retained answer" },
+      { role: "user" as const, content: "current question" },
+    ];
+    const result = await prepareBudgetedContext({
+      messages,
+      contextWindow: 200,
+      outputReserve: 20,
+      maxRecentTurns: 1,
+      strategy: "compact",
+      countTokens: async (_prompt, instructions) =>
+        instructions?.includes("ORBIT-OLD") && !instructions.includes("Earlier conversation summary:")
+          ? 1000
+          : Math.ceil((instructions?.length ?? 0) / 10),
+    });
+
+    const newestIndex = result.instructions.indexOf("ORBIT-NEW");
+    const oldestIndex = result.instructions.indexOf("ORBIT-OLD");
+    expect(newestIndex).toBeGreaterThanOrEqual(0);
+    expect(oldestIndex).toBeGreaterThanOrEqual(0);
+    expect(newestIndex).toBeLessThan(oldestIndex);
+  });
+
+  test("promotes dropped history matching the current query", async () => {
+    const result = await prepareBudgetedContext({
+      messages: [
+        { role: "user", content: "The archive records QUASAR-771." },
+        { role: "assistant", content: "Saved." },
+        { role: "user", content: "A later note about unrelated inventory." },
+        { role: "assistant", content: "Noted." },
+        { role: "user", content: "retained question" },
+        { role: "assistant", content: "retained answer" },
+        { role: "user", content: "Find QUASAR-771." },
+      ],
+      currentQuery: "Find QUASAR-771",
+      contextWindow: 200,
+      outputReserve: 20,
+      maxRecentTurns: 1,
+      strategy: "compact",
+      countTokens: async (_prompt, instructions) =>
+        instructions?.includes("QUASAR-771") && !instructions.includes("Earlier conversation summary:")
+          ? 1000
+          : Math.ceil((instructions?.length ?? 0) / 10),
+    });
+
+    const relevantIndex = result.instructions.indexOf("QUASAR-771");
+    const unrelatedIndex = result.instructions.indexOf("unrelated inventory");
+    expect(relevantIndex).toBeGreaterThanOrEqual(0);
+    expect(unrelatedIndex).toBeGreaterThanOrEqual(0);
+    expect(relevantIndex).toBeLessThan(unrelatedIndex);
+  });
+
+  test("keeps artifact pointers explicit when compacting their source messages", async () => {
+    const artifactId = "a".repeat(64);
+    const result = await prepareBudgetedContext({
+      messages: [
+        {
+          role: "user",
+          content: `${"ArchivePaddingToken details ".repeat(55)}[full output stored as artifact ${artifactId}]`,
+        },
+        { role: "assistant", content: "Archived." },
+        { role: "user", content: "retained question" },
+        { role: "assistant", content: "retained answer" },
+        { role: "user", content: "current question" },
+      ],
+      contextWindow: 600,
+      outputReserve: 100,
+      maxRecentTurns: 1,
+      strategy: "compact",
+      countTokens: async (_prompt, instructions) => {
+        if (instructions?.includes("ArchivePaddingToken") && !instructions.includes("Earlier conversation summary:"))
+          return 1000;
+        return Math.ceil((instructions?.length ?? 0) / 2);
+      },
+    });
+
+    expect(result.instructions).toContain(`Earlier context is stored as artifact ${artifactId}`);
+  });
+
   test("rejects an oversized mandatory prompt after compaction", async () => {
     await expect(
       prepareBudgetedContext({

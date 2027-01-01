@@ -3,8 +3,8 @@
 //
 // `pcc` draws on a small daily allowance shared with everything else the
 // signed-in Apple ID does. Every real `pcc` request is written to a daily
-// ledger that persists across runs, counted per EST calendar day (the quota
-// is assumed to reset at midnight EST), so repeated runs together stay within
+// ledger that persists across runs, counted per quota day (Apple's reported
+// reset when fresh, else midnight EST), so repeated runs together stay within
 // the approved daily budget. A live run prints how many model requests it
 // plans to make and how much of the daily budget is left, refuses before
 // sending anything when the plan cannot fit, and a counter on the fm-serve
@@ -35,7 +35,7 @@ import {
   readPccUsage,
   recordPccUsage,
 } from "../pcc-stand-in/pcc-usage.js";
-import { PccLedger, quotaNextReset } from "../pcc-stand-in/recordings.js";
+import { PccLedger, describeQuotaReset, quotaResetAfter } from "../pcc-stand-in/recordings.js";
 import type { ModelCall } from "./failure-record.js";
 import {
   type AgentScenario,
@@ -46,8 +46,8 @@ import {
 
 /**
  * What Tariq approved on 2026-12-30 for eval runs: 100 `pcc` requests per day
- * (EST calendar day, resets midnight EST), counted across every eval run
- * together. The ledger only stops the
+ * (Apple's reported reset when fresh, else midnight EST), counted across
+ * every eval run together. The ledger only stops the
  * harness from being the limiter; PCC's own allowance is unpublished and may
  * be as low as about 45 prompts a day, so the quota pre-flight still applies.
  */
@@ -406,8 +406,8 @@ export function describePlan(
     lines.push(
       `  Per-run cap     ${Number.isFinite(cap) ? `${cap} requests${requestCapOverride() ? " (FM_SERVER_EVAL_MAX_REQUESTS)" : ""}` : "none (no hard ceiling; FM_SERVER_EVAL_MAX_REQUESTS can add one)"}`,
       stretching
-        ? `  Left today      ${approved} of ${PCC_EVAL_DAILY_CAP} approved per day (resets midnight EST), across all eval runs (ledger)`
-        : `  Left today      ${approved} of ${PCC_EVAL_DAILY_CAP} per day (resets midnight EST), across all eval runs (ledger)`,
+        ? `  Left today      ${approved} of ${PCC_EVAL_DAILY_CAP} approved per day (resets ${describeQuotaReset(ledger.quotaDay())}), across all eval runs (ledger)`
+        : `  Left today      ${approved} of ${PCC_EVAL_DAILY_CAP} per day (resets ${describeQuotaReset(ledger.quotaDay())}), across all eval runs (ledger)`,
     );
     if (stretching) {
       lines.push(
@@ -458,7 +458,7 @@ export function dailyRefusalReason(
   const stretching = pccPacingEnabled(env);
   if (effective === 0) {
     if (!stretching) {
-      return `the daily eval budget of ${PCC_EVAL_DAILY_CAP} requests per day (resets midnight EST) is used up; it is full again by ${ledger.fullDayAt().toISOString()}`;
+      return `the daily eval budget of ${PCC_EVAL_DAILY_CAP} requests per day (resets ${describeQuotaReset(ledger.quotaDay())}) is used up; it is full again by ${ledger.fullDayAt().toISOString()}`;
     }
     const refusal = activeRefusal(pccUsagePath());
     return refusal?.quota?.resets_at
@@ -468,7 +468,7 @@ export function dailyRefusalReason(
   if (plan.total.expected > effective) {
     return stretching
       ? `the plan needs about ${plan.total.expected} requests but the per-run cap allows ${effective}`
-      : `the plan needs about ${plan.total.expected} requests but only ${effective} of the daily eval budget are left; the full ${PCC_EVAL_DAILY_CAP} are free again at the next midnight EST (${ledger.fullDayAt().toISOString()})`;
+      : `the plan needs about ${plan.total.expected} requests but only ${effective} of the daily eval budget are left; the full ${PCC_EVAL_DAILY_CAP} are free again at ${ledger.fullDayAt().toISOString()} (${describeQuotaReset(ledger.quotaDay())})`;
   }
   return undefined;
 }
@@ -476,9 +476,10 @@ export function dailyRefusalReason(
 /**
  * The active observed refusal, if any: an Apple refusal whose reported
  * resets_at is still in the future blocks every run on this machine until
- * that reset. A refusal without a reported reset falls back to the next
- * midnight EST (05:00 UTC). Once the reset passes, runs are allowed again
- * (the next send re-checks Apple's quota report before going out).
+ * that reset. A refusal without a reported reset falls back to the next quota
+ * reset: Apple's reported reset when fresh, else midnight EST (05:00 UTC).
+ * Once the reset passes, runs are allowed again (the next send re-checks
+ * Apple's quota report before going out).
  */
 export function activeRefusal(
   usagePath: string = pccUsagePath(),
@@ -498,7 +499,7 @@ export function activeRefusal(
     const resetAt = entry.quota?.resets_at ? Date.parse(entry.quota.resets_at) : NaN;
     if (Number.isFinite(resetAt)) {
       if (t < resetAt) return entry;
-    } else if (t < quotaNextReset(Date.parse(entry.at))) {
+    } else if (t < quotaResetAfter(Date.parse(entry.at), usagePath)) {
       return entry;
     }
   }
@@ -534,7 +535,7 @@ export interface RequestBudget {
   refused: boolean;
   /** Every request sent, in order, with the model's unmodified reply. */
   calls: ModelCall[];
-  /** Daily (midnight EST) eval ledger; every real `pcc` request is written to it before sending. */
+  /** Daily (Apple-reported reset or midnight EST) eval ledger; every real `pcc` request is written to it before sending. */
   ledger?: PccLedger;
   /** Why the ledger refused a request, when it did. */
   ledgerRefusal?: string;
@@ -656,7 +657,7 @@ export function enforceBudget(
         budget.refused = true;
         budget.quotaObserved = true;
         budget.ledgerRefusal =
-          "Apple already refused a stretch request in this quota day; waiting for the midnight EST reset";
+          "Apple already refused a stretch request in this quota period; waiting for its reset";
         throw new Error(`${budget.ledgerRefusal}; request not sent`);
       }
       if (!budget.ledger.spend()) {
@@ -672,9 +673,9 @@ export function enforceBudget(
       }
     } else if (budget.ledger && model === "pcc" && !budget.ledger.spend()) {
       budget.refused = true;
-      budget.ledgerRefusal = `the daily eval ledger of ${PCC_EVAL_DAILY_CAP} requests per day (resets midnight EST) is used up`;
+      budget.ledgerRefusal = `the daily eval ledger of ${PCC_EVAL_DAILY_CAP} requests per day (resets ${describeQuotaReset(budget.ledger.quotaDay())}) is used up`;
       throw new Error(
-        `Evaluation daily ledger of ${PCC_EVAL_DAILY_CAP} requests per day (resets midnight EST) is used up; request not sent`,
+        `Evaluation daily ledger of ${PCC_EVAL_DAILY_CAP} requests per day (resets ${describeQuotaReset(budget.ledger.quotaDay())}) is used up; request not sent`,
       );
     }
     budget.sent += 1;
