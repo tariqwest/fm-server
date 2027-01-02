@@ -132,6 +132,13 @@ export interface AutoRouteOptions {
     instructions?: string,
     maxTokens?: number,
   ) => Promise<HopInferenceResult>;
+  /** Hidden hop follow-ups: free text, without the client's response format. */
+  hopInfer?: (
+    model: ModelID,
+    prompt: string,
+    instructions?: string,
+    maxTokens?: number,
+  ) => Promise<HopInferenceResult>;
   /** Like `infer` on `system`, without the client's output cap. */
   inferNotes: (prompt: string, instructions?: string) => Promise<HopInferenceResult>;
   signal?: AbortSignal;
@@ -293,6 +300,7 @@ async function attempt(
   const countTokens = (next: string) => options.countTokens(next, options.instructions);
   const infer = (next: string) =>
     options.infer(model, next, options.instructions, tier.outputReserve);
+  const hopInfer = options.hopInfer ?? options.infer;
   if ((await countTokens(prompt)) > inputBudget) {
     throw { kind: "contextOverflow" } satisfies AfmError;
   }
@@ -307,7 +315,7 @@ async function attempt(
         return result;
       },
     },
-    infer,
+    infer: (next) => hopInfer(model, next, options.instructions, tier.outputReserve),
     inputBudget,
     countTokens,
     final: {
