@@ -104,7 +104,7 @@ export interface UsageSummary {
   lastHour: WindowUsage;
   lastMinute: WindowUsage;
   /** Usage in the current quota period, anchored on the latest resets_at when known. */
-  quotaPeriod: WindowUsage & { resetsAt?: string; start?: string };
+  quotaPeriod?: WindowUsage & { resetsAt?: string; start?: string };
   /** Highest quota-period usage that still got a reply: at least this much is allowed. */
   provenReach: { requests: number; totalTokens: number };
   /** Lowest quota-period usage at which Apple refused: at most this much is allowed. */

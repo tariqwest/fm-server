@@ -183,10 +183,12 @@ test("MCP-injected tools auto-execute on virtualize", async () => {
       }),
     });
     expect(response.status).toBe(200);
-    const body = await response.json();
+    const body = (await response.json()) as {
+      choices: Array<{ finish_reason: string; message: { content: string } }>;
+    };
     expect(executed).toEqual(['read_file:{"path":"fixture.txt"}']);
-    expect(body.choices[0].finish_reason).toBe("stop");
-    expect(body.choices[0].message.content).toBe("virtualized answer");
+    expect(body.choices[0]?.finish_reason).toBe("stop");
+    expect(body.choices[0]?.message.content).toBe("virtualized answer");
     expect(respondCalls.length).toBeGreaterThanOrEqual(2);
   } finally {
     mcpFollowup = false;
@@ -200,16 +202,18 @@ test("AbortSignal cancels an in-flight virtualize call", async () => {
   const { app, contextCacheDir } = makeApp();
   const controller = new AbortController();
   try {
-    const pending = app.request("/v1/chat/completions", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        model: "system",
-        messages: [{ role: "user", content: "hello" }],
-        x_context_strategy: "virtualize",
+    const pending = Promise.resolve(
+      app.request("/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "system",
+          messages: [{ role: "user", content: "hello" }],
+          x_context_strategy: "virtualize",
+        }),
+        signal: controller.signal,
       }),
-      signal: controller.signal,
-    });
+    );
     const started = Date.now();
     while (respondCalls.length === 0 && Date.now() - started < 1000) {
       await Bun.sleep(10);
@@ -232,8 +236,10 @@ test("AbortSignal cancels an in-flight virtualize call", async () => {
     if (outcome.kind === "response") {
       expect(outcome.status).toBeGreaterThanOrEqual(400);
       expect(outcome.body).toMatch(/abort/i);
-    } else {
+    } else if (outcome.kind === "error") {
       expect(outcome.message).toMatch(/abort/i);
+    } else {
+      throw new Error("request timed out before aborting");
     }
   } finally {
     holdUntilAbort = false;
