@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FmServeInferenceService } from "../../src/server/fm-serve/FmServeInferenceService.js";
@@ -303,6 +303,49 @@ describe("daily eval ledger (quota-day reset)", () => {
     const selection = selectEvals("pcc", { FM_SERVER_EVAL_CASE: "decisive-diff-hunk" });
     const plan = planRequests("pcc", selection, {});
     expect(dailyRefusalReason(plan, effectiveCap("pcc", ledger, standInPlanEnv()), ledger, standInPlanEnv())).toBeUndefined();
+  });
+});
+
+describe("memory pressure calibration wait", () => {
+  test("a unit-test adapter double never waits on system memory pressure", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fm-calm-"));
+    const fakeSysctl = join(dir, "sysctl");
+    writeFileSync(fakeSysctl, "#!/bin/sh\necho 2\n", { mode: 0o755 });
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${dir}:${previousPath ?? ""}`;
+    try {
+      let reached = 0;
+      const adapter = {
+        respond: async () => {
+          reached += 1;
+          return { content: "ok", usage: { promptTokens: 1 } };
+        },
+      } as unknown as Pick<typeof FmServeInferenceService, "respond" | "stream">;
+      const budget: RequestBudget = { model: "pcc", cap: 2, sent: 0, refused: false, calls: [] };
+      const restore = enforceBudget(budget, adapter);
+      await adapter.respond("p", undefined, "pcc");
+      expect(reached).toBe(1);
+      restore();
+    } finally {
+      process.env.PATH = previousPath;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("an explicit calm gate is injectable", async () => {
+    let waits = 0;
+    const adapter = {
+      respond: async () => ({ content: "ok", usage: { promptTokens: 1 } }),
+    } as unknown as Pick<typeof FmServeInferenceService, "respond" | "stream">;
+    const budget: RequestBudget = { model: "pcc", cap: 2, sent: 0, refused: false, calls: [] };
+    const restore = enforceBudget(budget, adapter, {
+      calm: async () => {
+        waits += 1;
+      },
+    });
+    await adapter.respond("p", undefined, "pcc");
+    expect(waits).toBe(1);
+    restore();
   });
 });
 

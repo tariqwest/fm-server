@@ -30,6 +30,7 @@ import { CONTEXT_SUITE, type ContextCase } from "../context-suite.js";
 import { standInHome } from "../pcc-stand-in/config.js";
 import {
   type PccQuotaReport,
+  type PccUsageEntry,
   pccUsagePath,
   readPccQuota,
   readPccUsage,
@@ -587,6 +588,8 @@ export function enforceBudget(
     pacing?: boolean;
     sleep?: (ms: number) => Promise<void>;
     now?: () => number;
+    /** Memory-pressure wait; defaults to calm() for the live adapter and no-op for test doubles. */
+    calm?: () => Promise<void>;
     /** Cross-agent pace marker; defaults to .stand-in/pcc-pace.txt. */
     pacePath?: string;
     /** Usage-log path; defaults to .stand-in/pcc-usage.jsonl. */
@@ -614,6 +617,8 @@ export function enforceBudget(
   // write the real usage log or honor ambient remote env flags.
   const stretchEnabled =
     options.stretch ?? (adapter === FmServeInferenceService && pccPacingEnabled());
+  const calmGate =
+    options.calm ?? (adapter === FmServeInferenceService ? calm : async () => {});
   const source = budget.source ?? "eval";
   /** Wait out the random 5–30 s pace (or a 429 backoff) before a send. */
   const paceGate = async () => {
@@ -738,7 +743,7 @@ export function enforceBudget(
     return quota;
   };
   adapter.respond = async (...args) => {
-    await calm();
+    await calmGate();
     for (;;) {
       await paceGate();
       const { call, stretch, windowCount } = spend(args[0], args[1], args[2]);
@@ -780,7 +785,7 @@ export function enforceBudget(
     }
   };
   adapter.stream = async function* (...args) {
-    await calm();
+    await calmGate();
     for (;;) {
       await paceGate();
       const { call, stretch, windowCount } = spend(args[0], args[1], args[2]);

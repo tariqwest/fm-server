@@ -615,6 +615,12 @@ export function createApp(config: AppConfig): Hono {
             topP: request.top_p,
             seed: request.seed,
           };
+    const hiddenGeneration: SessionOptions =
+      backend === "fmServe"
+        ? fmServeGeneration(request, route.model, request.max_tokens ?? outputLimit, image, {
+            responseFormat: false,
+          })
+        : generation;
 
     /**
      * Resolve hidden hops, and MCP calls when the server injected those tools.
@@ -636,6 +642,14 @@ export function createApp(config: AppConfig): Hono {
           if (reply.overflow && isCutHiddenCall(reply.content)) throw reply.overflow;
           return reply;
         }, generation.maxTokens);
+      const inferHidden = (prompt: string) =>
+        inferWithinCap<CollectedReply>(async (maxTokens) => {
+          const options = { ...hiddenGeneration, maxTokens };
+          if (!request.stream) return session.respond(prompt, options, signal);
+          const reply = await session.collect(prompt, options, signal);
+          if (reply.overflow && isCutHiddenCall(reply.content)) throw reply.overflow;
+          return reply;
+        }, hiddenGeneration.maxTokens);
       const inferFinal = (prompt: string) =>
         Session.open(config.inference, backend, finalInstructions, route.model).respond(
           prompt,
@@ -650,7 +664,7 @@ export function createApp(config: AppConfig): Hono {
           enclosure: retriever,
           inputBudget,
           countTokens: (next) => cachedTokenizer.count(next, instructions),
-          infer,
+          infer: inferHidden,
           final: {
             infer: inferFinal,
             countTokens: (next) => cachedTokenizer.count(next, finalInstructions),
@@ -1080,6 +1094,24 @@ export function createApp(config: AppConfig): Hono {
         await session.close();
       }
     };
+    const cappedInfer = (
+      model: ModelID,
+      prompt: string,
+      instructions: string | undefined,
+      maxTokens: number | undefined,
+      responseFormat: boolean,
+    ) =>
+      inferWithinCap(
+        (retryTokens) =>
+          infer(
+            model,
+            prompt,
+            instructions,
+            request.max_tokens ?? retryTokens ?? maxTokens,
+            responseFormat,
+          ),
+        request.max_tokens,
+      );
     const base: Omit<AutoRouteOptions, "onProgress"> = {
       startModel: turn.startModel,
       messages: virtual.messages,
@@ -1098,11 +1130,9 @@ export function createApp(config: AppConfig): Hono {
       sessionId: turn.sessionId,
       countTokens: (text, instructions) => cachedTokenizer.count(text, instructions),
       infer: (model, prompt, instructions, maxTokens) =>
-        inferWithinCap(
-          (retryTokens) =>
-            infer(model, prompt, instructions, request.max_tokens ?? retryTokens ?? maxTokens),
-          request.max_tokens,
-        ),
+        cappedInfer(model, prompt, instructions, maxTokens, true),
+      hopInfer: (model, prompt, instructions, maxTokens) =>
+        cappedInfer(model, prompt, instructions, maxTokens, false),
       inferNotes: (prompt, instructions) => infer("system", prompt, instructions, undefined, false),
       signal,
       debug,

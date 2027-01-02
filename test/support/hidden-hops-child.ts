@@ -11,10 +11,32 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InferenceService } from "../../src/server/sdk/InferenceService.js";
 
-type Script = "inspect-then-answer" | "always-inspect" | "always-new" | "mixed-tools" | "plain" | "long";
+type Script =
+  | "inspect-then-answer"
+  | "always-inspect"
+  | "always-new"
+  | "mixed-tools"
+  | "plain"
+  | "long";
+
+type CompletionBody = {
+  choices: Array<{
+    finish_reason: string;
+    message: {
+      content: string | null;
+      tool_calls?: Array<{ function: { name: string; arguments: string } }>;
+    };
+  }>;
+};
+type ErrorBody = { error: { type: string; message: string } };
 
 let script: Script = "plain";
-const respondCalls: Array<{ prompt: string; instructions?: string }> = [];
+const respondCalls: Array<{
+  prompt: string;
+  instructions?: string;
+  responseFormat?: unknown;
+  hasResponseFormat: boolean;
+}> = [];
 
 function inspectCall(id: string): string {
   return JSON.stringify({
@@ -66,8 +88,16 @@ mock.module("fm-serve-anywhere", () => ({
   countTokens: async (text: string, options?: { instructions?: string }) => ({
     count: Math.ceil((text.length + (options?.instructions?.length ?? 0)) / 4),
   }),
-  respond: (prompt: string, options?: { instructions?: string; stream?: boolean }) => {
-    respondCalls.push({ prompt, instructions: options?.instructions });
+  respond: (
+    prompt: string,
+    options?: { instructions?: string; stream?: boolean; responseFormat?: unknown },
+  ) => {
+    respondCalls.push({
+      prompt,
+      instructions: options?.instructions,
+      responseFormat: options?.responseFormat,
+      hasResponseFormat: Boolean(options && "responseFormat" in options),
+    });
     const payload = `${options?.instructions ?? ""}\n${prompt}`;
     const id = artifactId(payload) ?? "0".repeat(64);
     const finish = async () => {
@@ -147,6 +177,14 @@ const READ_FILE_TOOL = {
   },
 };
 
+const RESPONSE_FORMAT = {
+  type: "json_schema",
+  json_schema: {
+    name: "answer",
+    schema: { type: "object", properties: { answer: { type: "string" } } },
+  },
+};
+
 test("inspect hop returns one HTTP answer and never leaks internal tools", async () => {
   script = "inspect-then-answer";
   respondCalls.length = 0;
@@ -162,14 +200,67 @@ test("inspect hop returns one HTTP answer and never leaks internal tools", async
       }),
     });
     expect(response.status).toBe(200);
-    const body = await response.json();
+    const body = (await response.json()) as CompletionBody;
     const wire = JSON.stringify(body);
-    expect(body.choices[0].message.content).toBe("hop recovered answer");
+    expect(body.choices[0]?.message.content).toBe("hop recovered answer");
     expect(wire).not.toContain("ccr_inspect");
     expect(wire).not.toContain("memory_search");
     expect(respondCalls.length).toBe(2);
     expect(`${respondCalls[0]?.instructions}\n${respondCalls[0]?.prompt}`).toContain("ccr_inspect");
     expect(respondCalls[1]?.prompt).toContain("Internal retrieval results:");
+  } finally {
+    closeAppContext(app);
+    rmSync(contextCacheDir, { recursive: true, force: true });
+  }
+});
+
+test("hidden virtualize hops omit the client's response_format", async () => {
+  script = "inspect-then-answer";
+  respondCalls.length = 0;
+  const { app, contextCacheDir } = makeApp();
+  try {
+    const response = await app.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "pcc",
+        messages: HISTORY,
+        response_format: RESPONSE_FORMAT,
+        x_context_strategy: "virtualize",
+      }),
+    });
+    expect(response.status).toBe(200);
+    expect(respondCalls).toHaveLength(2);
+    expect(respondCalls[0]?.responseFormat).toEqual(RESPONSE_FORMAT);
+    expect(respondCalls[1]?.responseFormat).toBeUndefined();
+    expect(respondCalls[1]?.hasResponseFormat).toBe(false);
+  } finally {
+    closeAppContext(app);
+    rmSync(contextCacheDir, { recursive: true, force: true });
+  }
+});
+
+test("the final virtualize call keeps response_format after a repeated retrieval", async () => {
+  script = "always-inspect";
+  respondCalls.length = 0;
+  const { app, contextCacheDir } = makeApp();
+  try {
+    const response = await app.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "pcc",
+        messages: HISTORY,
+        response_format: RESPONSE_FORMAT,
+        x_context_strategy: "virtualize",
+      }),
+    });
+    expect(response.status).toBe(500);
+    expect(respondCalls).toHaveLength(3);
+    expect(respondCalls[0]?.responseFormat).toEqual(RESPONSE_FORMAT);
+    expect(respondCalls[1]?.responseFormat).toBeUndefined();
+    expect(respondCalls[1]?.hasResponseFormat).toBe(false);
+    expect(respondCalls[2]?.responseFormat).toEqual(RESPONSE_FORMAT);
   } finally {
     closeAppContext(app);
     rmSync(contextCacheDir, { recursive: true, force: true });
@@ -221,11 +312,11 @@ test("mixed internal and client tools return only the client call", async () => 
       }),
     });
     expect(response.status).toBe(200);
-    const body = await response.json();
+    const body = (await response.json()) as CompletionBody;
     const wire = JSON.stringify(body);
-    expect(body.choices[0].finish_reason).toBe("tool_calls");
-    expect(body.choices[0].message.tool_calls).toHaveLength(1);
-    expect(body.choices[0].message.tool_calls[0].function.name).toBe("read_file");
+    expect(body.choices[0]?.finish_reason).toBe("tool_calls");
+    expect(body.choices[0]?.message.tool_calls).toHaveLength(1);
+    expect(body.choices[0]?.message.tool_calls?.[0]?.function.name).toBe("read_file");
     expect(wire).not.toContain("ccr_inspect");
     expect(wire).not.toContain("memory_search");
     expect(respondCalls.length).toBe(1);
@@ -320,7 +411,7 @@ test("hop cap returns a structured 500 instead of looping", async () => {
       }),
     });
     expect(response.status).toBe(500);
-    const body = await response.json();
+    const body = (await response.json()) as ErrorBody;
     expect(body.error.type).toBe("server_error");
     expect(body.error.message).toContain("hop limit");
     expect(JSON.stringify(body)).not.toContain("ccr_inspect");
@@ -372,7 +463,7 @@ test("the output reserve is passed as maxTokens when the request sets none", asy
   respondCalls.length = 0;
   const { app, contextCacheDir } = makeApp(4, { contextOutputReserve: 512 });
   try {
-    const body = await (
+    const body = (await (
       await app.request("/v1/chat/completions", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -382,11 +473,11 @@ test("the output reserve is passed as maxTokens when the request sets none", asy
           x_context_strategy: "virtualize",
         }),
       })
-    ).json();
-    expect(body.choices[0].finish_reason).toBe("length");
+    ).json()) as CompletionBody;
+    expect(body.choices[0]?.finish_reason).toBe("length");
 
     // A client max_tokens can be larger than the reserve, so 600 tokens stop.
-    const capped = await (
+    const capped = (await (
       await app.request("/v1/chat/completions", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -397,8 +488,8 @@ test("the output reserve is passed as maxTokens when the request sets none", asy
           x_context_strategy: "virtualize",
         }),
       })
-    ).json();
-    expect(capped.choices[0].finish_reason).toBe("stop");
+    ).json()) as CompletionBody;
+    expect(capped.choices[0]?.finish_reason).toBe("stop");
   } finally {
     closeAppContext(app);
     rmSync(contextCacheDir, { recursive: true, force: true });

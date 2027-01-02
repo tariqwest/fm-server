@@ -424,7 +424,10 @@ describe("explicit virtualize pages through results larger than a 4k window", ()
       return paging(prompt, instructions);
     };
     const response = await post({ model: "system", x_context_strategy: "virtualize", messages });
-    expect((await response.json()).choices[0].message.content).toBe("gave up");
+    const pagingBody = (await response.json()) as {
+      choices: Array<{ message: { content: string } }>;
+    };
+    expect(pagingBody.choices[0]?.message.content).toBe("gave up");
     expect(notices).toHaveLength(4);
     expect(notices[0]).toContain("3 retrieval calls left");
     expect(notices[0]).toContain('"query"');
@@ -737,7 +740,9 @@ test("when nothing fits, the client gets the reason pcc was refused", async () =
   pccHealth = { available: true, quota: { limit_reached: true } };
   const limited = await post({ messages });
   expect(limited.status).toBe(429);
-  expect((await limited.json()).error.type).toBe("rate_limit_error");
+  expect(((await limited.json()) as { error: { type: string } }).error.type).toBe(
+    "rate_limit_error",
+  );
 
   pccHealth = { available: false, reason: "offline" };
   expect((await post({ messages })).status).toBe(503);
@@ -913,6 +918,33 @@ describe("tool schemas appear once in the prompt", () => {
   }
 });
 
+test("auto hidden hop follow-ups omit response_format while visible calls keep it", async () => {
+  replies.system = (prompt) =>
+    prompt.includes("Internal retrieval results:")
+      ? "found WH-4417"
+      : toolCall("memory_search", { query: "warehouse" });
+  const response_format = { type: "json_object" };
+  const { model, choice } = await answer({ messages: HELLO, response_format });
+  expect(model).toBe("system");
+  expect(choice.message.content).toBe("found WH-4417");
+  expect(calls).toHaveLength(2);
+  expect(calls[0]?.responseFormat).toEqual(response_format);
+  expect(calls[1]?.responseFormat).toBeUndefined();
+});
+
+test("auto map-reduce notes omit response_format while the reduced answer keeps it", async () => {
+  pccHealth = { available: false };
+  replies.system = mapReply;
+  const response_format = { type: "json_object" };
+  const { model, choice } = await answer({ messages: LONG, response_format });
+  expect(model).toBe("system");
+  expect(choice.message.content).toBe("reduced: WH-4417");
+  const notes = calls.filter((call) => call.prompt.endsWith("Facts:"));
+  expect(notes.length).toBeGreaterThan(0);
+  for (const note of notes) expect(note.responseFormat).toBeUndefined();
+  expect(calls.at(-1)?.responseFormat).toEqual(response_format);
+});
+
 test("an aborted request does not fall through to pcc", async () => {
   const controller = new AbortController();
   replies.system = () => {
@@ -932,13 +964,10 @@ test("an aborted request does not fall through to pcc", async () => {
 });
 
 test("models lists auto, and contradictory routing fields are rejected", async () => {
-  const models = await (await app.request("/v1/models")).json();
-  const windows = Object.fromEntries(
-    models.data.map((entry: { id: string; context_window: number }) => [
-      entry.id,
-      entry.context_window,
-    ]),
-  );
+  const models = (await (await app.request("/v1/models")).json()) as {
+    data: Array<{ id: string; context_window: number }>;
+  };
+  const windows = Object.fromEntries(models.data.map((entry) => [entry.id, entry.context_window]));
   expect(Object.keys(windows)).toEqual(["system", "pcc", "auto"]);
   expect(windows.auto).toBe(windows.pcc);
 

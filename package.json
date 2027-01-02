@@ -30,7 +30,7 @@
     "calibrate:stand-in": "bun test/support/pcc-stand-in/calibrate.ts",
     "pcc:bridge": "bun test/support/pcc-stand-in/remote-bridge.ts",
     "pcc:usage": "bun test/support/pcc-stand-in/pcc-usage-report.ts",
-    "typecheck": "tsc --build",
+    "typecheck": "tsc --build && tsc --noEmit -p tsconfig.test.json",
     "clean": "tsc --build --clean && rm -rf dist",
     "format": "biome format --write .",
     "lint": "biome lint .",
